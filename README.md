@@ -1,0 +1,28 @@
+# openJiuwen-sync
+
+GitHub ↔ GitCode 镜像同步流水线：三个 bot 协同完成 PR 镜像、CI 回写与合入后分支同步。
+
+| Bot | 目录 | 职责 |
+|-----|------|------|
+| Bot 0 | [`bot0/`](bot0/) | GitCode MR 合入 → 同步 target branch 到 GitHub |
+| Bot 1 | [`bot1/`](bot1/) | GitHub PR → GitCode 镜像 MR + CI |
+| Bot 2 | [`bot2/`](bot2/) | GitCode CI 结果 → GitHub PR 评论/标签回写 |
+
+共享配置与工具见 [`shared/`](shared/)。更完整的技术说明见 [`PIPELINE-TECHNICAL-REPORT.md`](PIPELINE-TECHNICAL-REPORT.md)。
+
+## 部署
+
+各 bot 的 K8s 部署文档：
+
+- [bot0/DEPLOY-UBUNTU-K8S.md](bot0/DEPLOY-UBUNTU-K8S.md)
+- [bot1/DEPLOY-UBUNTU-K8S.md](bot1/DEPLOY-UBUNTU-K8S.md)
+- [bot2/DEPLOY-UBUNTU-K8S.md](bot2/DEPLOY-UBUNTU-K8S.md)
+
+## Acknowledgments
+
+本仓库 vendored 了 [GitCode-API](GitCode-API/) Python SDK，用于与 GitCode REST API 交互。上游项目：
+
+- **Repository:** [https://github.com/Trenza1ore/GitCode-API](https://github.com/Trenza1ore/GitCode-API)
+- **Clone:** `git@github.com:Trenza1ore/GitCode-API.git`
+
+感谢上游维护者的工作。`GitCode-API/` 目录中的代码遵循其原有许可证（见 [GitCode-API/LICENSE](GitCode-API/LICENSE)）。
