@@ -24,6 +24,7 @@ class WritebackPayload:
     review_line: int = 0
     review_start_line: int = 0
     review_commit_sha: str = ""
+    review_side: str = "RIGHT"
     gitcode_author: str = ""
     gitcode_author_id: str = ""
     gitcode_created_at: str = ""
@@ -39,6 +40,7 @@ class WritebackResult:
     status: CIStatus
     comment_id: Optional[int] = None
     comment_kind: str = "issue"
+    review_comment_fallback: bool = False
     labels_applied: list[str] = field(default_factory=list)
     check_run_id: Optional[int] = None
 

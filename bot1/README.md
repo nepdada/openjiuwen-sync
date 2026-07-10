@@ -163,3 +163,4 @@ PYTHONPATH=.. pytest -q
 
 - [DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md) — 打包、Docker、K8s、Ingress、与 Bot 3 共用 Secret
 - [bot1.env.example](./bot1.env.example) — 生产配置模板
+- [../PIPELINE-TECHNICAL-REPORT.md](../PIPELINE-TECHNICAL-REPORT.md) — 三 bot 端到端流程

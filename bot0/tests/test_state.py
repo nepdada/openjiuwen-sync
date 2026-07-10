@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from bot0_gitcode_sync.state.store import StateStore, SyncRecord
+from bot0_gitcode_sync.state.store import NativeExportRecord, StateStore, SyncRecord
 
 
 def test_mark_processed_persists(tmp_path: Path) -> None:
@@ -35,3 +35,33 @@ def test_mark_processed_persists(tmp_path: Path) -> None:
     record = reloaded.get_record(key)
     assert record is not None
     assert record.github_pr == 42
+
+
+def test_native_export_persists(tmp_path: Path) -> None:
+    path = tmp_path / "bot0-state.json"
+    store = StateStore(path)
+    key = StateStore.dedup_key(
+        repo="openJiuwen/test-sync",
+        mr_id=123,
+        merge_sha="abc123def4567890abcdef1234567890abcdef12",
+    )
+    store.mark_native_export(
+        key,
+        NativeExportRecord(
+            gitcode_repo="openJiuwen/test-sync",
+            merge_request_id=123,
+            merge_commit_sha="abc123def4567890abcdef1234567890abcdef12",
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr_number=99,
+            github_export_branch="gitcode-mr-123-abc123d",
+            export_status="merged",
+            merge_method="merge",
+        ),
+    )
+    store.save()
+
+    reloaded = StateStore(path)
+    record = reloaded.get_native_export(key)
+    assert record is not None
+    assert record.github_pr_number == 99
+    assert record.export_status == "merged"

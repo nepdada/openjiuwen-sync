@@ -17,6 +17,13 @@ The corresponding GitCode Pull Request has been merged successfully.
 
 The latest code has already been synchronized from GitCode to GitHub."""
 
+NATIVE_EXPORT_COMMENT_BODY = (
+    "This PR was exported from GitCode MR #{mr_id}. "
+    "GitCode is the source of truth; the target branch has been synchronized from GitCode."
+)
+
+GITCODE_MIRROR_LABEL = "gitcode-mirror"
+
 
 class GitHubSyncClient:
     def __init__(self, token: str, *, timeout: float = 60.0) -> None:
@@ -46,9 +53,113 @@ class GitHubSyncClient:
         owner, repo = full_name.split("/", 1)
         return owner, repo
 
+    def get_repo(self, github_repo: str) -> dict[str, Any]:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.get(f"/repos/{owner}/{repo}")
+        response.raise_for_status()
+        return response.json()
+
+    def repo_owner_login(self, github_repo: str) -> str:
+        data = self.get_repo(github_repo)
+        owner = data.get("owner") or {}
+        login = owner.get("login")
+        if not login:
+            raise ValueError(f"unable to resolve owner login for {github_repo}")
+        return str(login)
+
+    def repo_parent_full_name(self, github_repo: str) -> str:
+        data = self.get_repo(github_repo)
+        parent = data.get("parent") or {}
+        full_name = parent.get("full_name")
+        return str(full_name).strip() if full_name else ""
+
+    def branch_exists(self, github_repo: str, branch: str) -> bool:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.get(f"/repos/{owner}/{repo}/branches/{branch}")
+        if response.status_code == 404:
+            return False
+        response.raise_for_status()
+        return True
+
+    def get_branch_sha(self, github_repo: str, branch: str) -> str | None:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.get(f"/repos/{owner}/{repo}/branches/{branch}")
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        commit = response.json().get("commit") or {}
+        sha = commit.get("sha")
+        return normalize_sha(str(sha)) if sha else None
+
+    def find_pull_request_by_head(
+        self,
+        github_repo: str,
+        head: str,
+        *,
+        state: str = "all",
+    ) -> int | None:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.get(
+            f"/repos/{owner}/{repo}/pulls",
+            params={"head": head, "state": state, "per_page": 1},
+        )
+        response.raise_for_status()
+        items = response.json()
+        if not isinstance(items, list) or not items:
+            return None
+        number = items[0].get("number")
+        return int(number) if number is not None else None
+
+    @staticmethod
+    def http_error_detail(exc: httpx.HTTPStatusError) -> str:
+        response = exc.response
+        if response is None:
+            return str(exc)
+        return GitHubSyncClient._response_json_message(response, fallback=str(exc))
+
+    @staticmethod
+    def _response_json_message(response: httpx.Response, *, fallback: str = "") -> str:
+        try:
+            payload = response.json()
+        except ValueError:
+            return (response.text or fallback).strip()
+        message = payload.get("message") or fallback
+        errors = payload.get("errors")
+        if errors:
+            return f"{message}; errors={errors}"
+        return str(message)
+
     def get_pull_request(self, github_repo: str, github_pr: int) -> dict[str, Any]:
         owner, repo = self.split_repo(github_repo)
         response = self._http.get(f"/repos/{owner}/{repo}/pulls/{github_pr}")
+        response.raise_for_status()
+        return response.json()
+
+    def repo_exists(self, github_repo: str) -> bool:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.get(f"/repos/{owner}/{repo}")
+        if response.status_code == 404:
+            return False
+        response.raise_for_status()
+        return True
+
+    def create_fork(
+        self,
+        upstream_repo: str,
+        *,
+        organization: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        owner, repo = self.split_repo(upstream_repo)
+        payload: dict[str, Any] = {}
+        if organization:
+            payload["organization"] = organization
+        if name:
+            payload["name"] = name
+        response = self._http.post(
+            f"/repos/{owner}/{repo}/forks",
+            json=payload or None,
+        )
         response.raise_for_status()
         return response.json()
 
@@ -103,6 +214,59 @@ class GitHubSyncClient:
         assert last_exc is not None
         raise last_exc
 
+    def merge_pull_request_single_method(
+        self,
+        github_repo: str,
+        github_pr: int,
+        *,
+        merge_method: str = "merge",
+    ) -> str:
+        """Merge using only ``merge_method``; no fallback to squash/rebase."""
+        try:
+            self._merge_pull_request_once(github_repo, github_pr, merge_method=merge_method)
+            return merge_method
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if status in _MERGE_FALLBACK_STATUS and self.is_pr_merged(github_repo, github_pr):
+                return merge_method
+            raise
+
+    def create_pull_request(
+        self,
+        github_repo: str,
+        *,
+        title: str,
+        body: str,
+        head: str,
+        base: str,
+    ) -> int:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.post(
+            f"/repos/{owner}/{repo}/pulls",
+            json={"title": title, "head": head, "body": body, "base": base},
+        )
+        if response.status_code == 422:
+            detail = self._pull_create_error_detail(response)
+            raise httpx.HTTPStatusError(
+                detail,
+                request=response.request,
+                response=response,
+            )
+        response.raise_for_status()
+        return int(response.json()["number"])
+
+    @staticmethod
+    def _pull_create_error_detail(response: httpx.Response) -> str:
+        try:
+            payload = response.json()
+        except ValueError:
+            return (response.text or "GitHub pull create failed").strip()
+        message = str(payload.get("message") or "GitHub pull create failed")
+        errors = payload.get("errors")
+        if errors:
+            return f"{message}; errors={errors}"
+        return message
+
     def _merge_pull_request_once(
         self,
         github_repo: str,
@@ -128,11 +292,90 @@ class GitHubSyncClient:
             return
         response.raise_for_status()
 
-    def create_pr_comment(self, github_repo: str, github_pr: int, body: str) -> int:
+    def compare_refs(self, github_repo: str, *, base: str, head: str) -> dict[str, Any]:
         owner, repo = self.split_repo(github_repo)
+        response = self._http.get(f"/repos/{owner}/{repo}/compare/{base}...{head}")
+        response.raise_for_status()
+        return response.json()
+
+    def commits_ahead(self, github_repo: str, *, base: str, head: str) -> int:
+        try:
+            data = self.compare_refs(github_repo, base=base, head=head)
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return 0
+            raise
+        return int(data.get("ahead_by") or 0)
+
+    def list_issue_comments(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
+        owner, repo = self.split_repo(github_repo)
+        page = 1
+        comments: list[dict[str, Any]] = []
+        while True:
+            response = self._http.get(
+                f"/repos/{owner}/{repo}/issues/{github_pr}/comments",
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            comments.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return comments
+
+    def create_pr_comment(
+        self,
+        github_repo: str,
+        github_pr: int,
+        body: str,
+        *,
+        in_reply_to: int | None = None,
+    ) -> int:
+        owner, repo = self.split_repo(github_repo)
+        payload: dict[str, Any] = {"body": body}
+        if in_reply_to is not None:
+            payload["in_reply_to"] = in_reply_to
         response = self._http.post(
             f"/repos/{owner}/{repo}/issues/{github_pr}/comments",
-            json={"body": body},
+            json=payload,
+        )
+        response.raise_for_status()
+        return int(response.json()["id"])
+
+    def create_pull_review_comment(
+        self,
+        github_repo: str,
+        github_pr: int,
+        body: str,
+        *,
+        commit_id: str,
+        path: str,
+        line: int,
+        start_line: int = 0,
+        in_reply_to: int | None = None,
+    ) -> int:
+        owner, repo = self.split_repo(github_repo)
+        payload: dict[str, Any] = {"body": body}
+        if in_reply_to is not None:
+            payload["in_reply_to"] = in_reply_to
+        else:
+            payload.update(
+                {
+                    "commit_id": commit_id,
+                    "path": path,
+                    "line": line,
+                    "side": "RIGHT",
+                },
+            )
+            if start_line and start_line < line:
+                payload["start_line"] = start_line
+                payload["start_side"] = "RIGHT"
+        response = self._http.post(
+            f"/repos/{owner}/{repo}/pulls/{github_pr}/comments",
+            json=payload,
         )
         response.raise_for_status()
         return int(response.json()["id"])
@@ -156,6 +399,21 @@ class GitHubSyncClient:
         response.raise_for_status()
         applied = response.json()
         return [str(item.get("name") or "") for item in applied if item.get("name")]
+
+    def delete_branch(self, github_repo: str, branch: str) -> bool:
+        """Delete a branch ref. Returns True when the branch is gone."""
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.delete(f"/repos/{owner}/{repo}/git/refs/heads/{branch}")
+        if response.status_code == 204:
+            return True
+        if response.status_code == 404:
+            return True
+        if response.status_code == 422:
+            detail = self._response_json_message(response).lower()
+            if "reference does not exist" in detail:
+                return True
+        response.raise_for_status()
+        return True
 
     @staticmethod
     def head_sha_from_pr(data: dict[str, Any]) -> str | None:

@@ -1,8 +1,8 @@
 from bot2_ci_writeback.scanner.ci_comment import GitCodeComment, collect_syncable_comments, comment_sort_key
-from bot2_ci_writeback.scanner.gitcode_scanner import (
-    GitCodeScanner,
+from shared.gitcode_comments.loader import (
     _format_v4_note_body,
     _merge_comment,
+    _parse_v4_discussion_notes,
     _parse_v4_note,
 )
 
@@ -40,7 +40,7 @@ def test_parse_v4_note_reply_links_to_root() -> None:
             },
         ],
     }
-    comments = GitCodeScanner._parse_v4_discussion_notes(discussion, source="discussions-v4")
+    comments = _parse_v4_discussion_notes(discussion, source="discussions-v4")
     assert len(comments) == 2
     root, reply = comments
     assert root.comment_id == "100"

@@ -28,6 +28,7 @@ def _config(tmp_path) -> Bot0Config:
     )
     return Bot0Config(
         github_token="gh-token",
+        github_fork_token="gh-token",
         gitcode_token="gc-token",
         mirror_map=mirror,
         github_clone_url_template="https://github.com/{owner}/{repo}.git",
@@ -47,6 +48,22 @@ def _config(tmp_path) -> Bot0Config:
         github_pr_merge_method="merge",
         poll_interval_seconds=60,
         poll_merged_limit=50,
+        export_gitcode_native_pr=False,
+        native_pr_branch_prefix="gitcode-mr-",
+        native_pr_merge_method="merge",
+        export_native_pr_non_fatal=True,
+        native_pr_mirror_label="gitcode-mirror",
+        delete_exported_branch_after_merge=True,
+        comment_sync_enabled=False,
+        comment_sync_worker_enabled=True,
+        comment_sync_interval_seconds=60,
+        comment_sync_batch_size=20,
+        comment_sync_max_attempts=20,
+        comment_sync_include_bot_comments=True,
+        comment_sync_skip_system_messages=True,
+        comment_sync_transport_filters=True,
+        comment_sync_marker="<!-- bot0-gitcode-comment-sync -->",
+        comment_sync_mode="denylist",
     )
 
 

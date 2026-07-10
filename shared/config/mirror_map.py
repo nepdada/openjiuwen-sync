@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -53,16 +53,29 @@ class MirrorMap:
     When ``default`` is set (legacy single-target mode), unlisted GitHub repos
     fall back to that one GitCode mirror. When ``default`` is None, only mapped
     repos are accepted.
+
+  ``github_fork_repos`` maps upstream GitHub repos to fork repos used by Bot 0
+  when exporting GitCode-native MRs (``upstream@fork_owner/fork_repo`` syntax
+  or ``BOT0_NATIVE_PR_FORK_REPO``).
     """
 
     entries: dict[str, MirrorTarget]
     default: Optional[MirrorTarget] = None
+    github_fork_repos: dict[str, str] = field(default_factory=dict)
 
     def resolve(self, github_repo: str) -> Optional[MirrorTarget]:
         key = normalize_github_repo(github_repo)
         if key in self.entries:
             return self.entries[key]
         return self.default
+
+    def resolve_github_fork(self, github_repo: str) -> Optional[str]:
+        key = normalize_github_repo(github_repo)
+        if key in self.github_fork_repos:
+            return self.github_fork_repos[key]
+        if self.default is not None:
+            return self.github_fork_repos.get("__default__")
+        return None
 
     def unique_gitcode_targets(self) -> list[MirrorTarget]:
         seen: set[tuple[str, str]] = set()
@@ -135,24 +148,60 @@ def _apply_global_branch_repo(entries: dict[str, MirrorTarget]) -> dict[str, Mir
     return updated
 
 
-def parse_mirror_map_raw(raw: str) -> dict[str, MirrorTarget]:
+def _apply_global_github_fork_repo(
+    entries: dict[str, MirrorTarget],
+    forks: dict[str, str],
+) -> dict[str, str]:
+    raw = os.getenv("BOT0_NATIVE_PR_FORK_REPO", "").strip()
+    if not raw:
+        return forks
+    fork_full = normalize_github_repo(raw)
+    if "/" not in fork_full:
+        raise ValueError(f"invalid BOT0_NATIVE_PR_FORK_REPO (expected org/repo): {raw!r}")
+    updated = dict(forks)
+    for github_key in entries:
+        updated.setdefault(github_key, fork_full)
+    return updated
+
+
+def parse_github_repo_with_fork(spec: str) -> tuple[str, Optional[str]]:
+    """Parse ``upstream_org/repo@fork_org/fork_repo`` or ``upstream_org/repo``."""
+    cleaned = strip_quotes(spec.strip())
+    if "@" not in cleaned:
+        return normalize_github_repo(cleaned), None
+    upstream_spec, fork_spec = cleaned.rsplit("@", 1)
+    upstream = normalize_github_repo(upstream_spec)
+    fork = normalize_github_repo(fork_spec)
+    if not upstream or not fork:
+        raise ValueError(f"invalid github repo mapping: {spec!r}")
+    return upstream, fork
+
+
+def parse_mirror_map_raw(raw: str) -> tuple[dict[str, MirrorTarget], dict[str, str]]:
     """Parse ``BOT_MIRROR_MAP`` value.
 
     Format (space-separated pairs)::
 
         github_org/repo:gitcode_org/gitcode_repo github_org/repo2:gitcode_org/repo2
+
+    GitHub upstream may include an export fork repo::
+
+        github_org/upstream@fork_org/fork_repo:gitcode_org/gitcode_repo
     """
     mapping: dict[str, MirrorTarget] = {}
+    forks: dict[str, str] = {}
     for entry in (raw or "").split():
         entry = entry.strip()
         if not entry or ":" not in entry:
             continue
         github_repo, target_spec = entry.split(":", 1)
-        github_key = normalize_github_repo(github_repo)
+        github_key, fork_full = parse_github_repo_with_fork(github_repo)
         if not github_key:
             continue
         mapping[github_key] = parse_mirror_target_with_branch(target_spec)
-    return mapping
+        if fork_full:
+            forks[github_key] = fork_full
+    return mapping, forks
 
 
 def parse_ci_mirror_from_prow(path: Path) -> dict[str, MirrorTarget]:
@@ -185,10 +234,13 @@ def parse_ci_mirror_from_prow(path: Path) -> dict[str, MirrorTarget]:
 def load_mirror_map(*, prow_path: Optional[Path] = None) -> MirrorMap:
     """Load mirror map from env and optional prow-config."""
     entries: dict[str, MirrorTarget] = {}
+    github_forks: dict[str, str] = {}
 
     env_raw = os.getenv("BOT_MIRROR_MAP", "").strip()
     if env_raw:
-        entries.update(parse_mirror_map_raw(env_raw))
+        parsed_entries, parsed_forks = parse_mirror_map_raw(env_raw)
+        entries.update(parsed_entries)
+        github_forks.update(parsed_forks)
 
     prow = prow_path or Path(os.getenv("PROW_CONFIG", ""))
     if _safe_is_file(prow):
@@ -196,7 +248,13 @@ def load_mirror_map(*, prow_path: Optional[Path] = None) -> MirrorMap:
             entries.setdefault(key, target)
 
     if entries:
-        return MirrorMap(entries=_apply_global_branch_repo(entries), default=None)
+        applied_entries = _apply_global_branch_repo(entries)
+        applied_forks = _apply_global_github_fork_repo(applied_entries, github_forks)
+        return MirrorMap(
+            entries=applied_entries,
+            default=None,
+            github_fork_repos=applied_forks,
+        )
 
     gitcode_owner = os.getenv("GITCODE_OWNER", "").strip()
     gitcode_repo = os.getenv("GITCODE_REPO", "").strip()
@@ -210,7 +268,8 @@ def load_mirror_map(*, prow_path: Optional[Path] = None) -> MirrorMap:
     if gitcode_owner and gitcode_repo:
         default = MirrorTarget(gitcode_owner=gitcode_owner, gitcode_repo=gitcode_repo)
         applied = _apply_global_branch_repo({"__default__": default})
-        return MirrorMap(entries={}, default=applied["__default__"])
+        forks = _apply_global_github_fork_repo(applied, {})
+        return MirrorMap(entries={}, default=applied["__default__"], github_fork_repos=forks)
 
     raise ValueError(
         "Configure BOT_MIRROR_MAP or GITCODE_OWNER/GITCODE_REPO (legacy single mirror)"

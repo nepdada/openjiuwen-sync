@@ -11,6 +11,7 @@ from typing import Callable, Optional
 
 from bot0_gitcode_sync.handler import MergeEventHandler
 from bot0_gitcode_sync.models.events import MergeEvent
+from bot0_gitcode_sync.repo_queue import enqueue_repo_merge
 from bot0_gitcode_sync.webhook import parse_webhook_request
 from shared.logging.console import log
 
@@ -138,29 +139,25 @@ class WebhookServer:
                     )
                     return
 
-                def _run_async(merge_event: MergeEvent) -> None:
+                def _work() -> None:
                     try:
                         with handler_factory() as handler:
-                            result = handler.handle(merge_event)
+                            result = handler.handle(event)
                         log(
                             "bot0",
-                            f"webhook done dedup={merge_event.dedup_key} "
+                            f"webhook done dedup={event.dedup_key} "
                             f"reason={result.reason} skipped={result.skipped}",
                         )
                     except Exception:
                         log(
                             "bot0",
-                            f"webhook handler failed dedup={merge_event.dedup_key}\n"
+                            f"webhook handler failed dedup={event.dedup_key}\n"
                             f"{traceback.format_exc()}",
                         )
                     finally:
-                        _release_delivery(merge_event.delivery_id or merge_event.dedup_key)
+                        _release_delivery(event.delivery_id or event.dedup_key)
 
-                threading.Thread(
-                    target=_run_async,
-                    args=(event,),
-                    daemon=True,
-                ).start()
+                enqueue_repo_merge(event.gitcode_repo_full, _work)
                 self._json(
                     202,
                     {

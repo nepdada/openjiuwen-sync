@@ -7,11 +7,13 @@ import json
 import sys
 from pathlib import Path
 
+from bot0_gitcode_sync.comment_sync import CommentSyncWorker
 from bot0_gitcode_sync.config import Bot0Config, load_config
 from bot0_gitcode_sync.handler import MergeEventHandler
 from bot0_gitcode_sync.health import HealthServer
 from bot0_gitcode_sync.models.events import parse_merge_event
 from bot0_gitcode_sync.poller import MergeSyncPoller
+from bot0_gitcode_sync.repo_queue import run_repo_merge
 from bot0_gitcode_sync.server import WebhookServer
 from bot0_gitcode_sync.state import StateStore
 from shared.logging.console import log
@@ -21,8 +23,23 @@ def _handler_factory(config: Bot0Config) -> MergeEventHandler:
     return MergeEventHandler(config, StateStore(config.state_file))
 
 
+def _log_startup_config(config: Bot0Config) -> None:
+    fork_token_separate = config.github_fork_token != config.github_token
+    log(
+        "bot0",
+        "startup config "
+        f"export_gitcode_native_pr={config.export_gitcode_native_pr} "
+        f"delete_exported_branch_after_merge={config.delete_exported_branch_after_merge} "
+        f"comment_sync_enabled={config.comment_sync_enabled} "
+        f"github_fork_token_separate={fork_token_separate} "
+        f"comment_sync_transport_filters={config.comment_sync_transport_filters}",
+    )
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     config = load_config()
+    _log_startup_config(config)
+    CommentSyncWorker(config).start()
 
     def handler_factory() -> MergeEventHandler:
         return _handler_factory(config)
@@ -43,6 +60,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_poll(args: argparse.Namespace) -> int:
     config = load_config()
+    _log_startup_config(config)
+    CommentSyncWorker(config).start()
     health = HealthServer(host=config.listen_host, port=config.listen_port)
     health.start_background()
     poller = MergeSyncPoller(config)
@@ -76,7 +95,7 @@ def cmd_handle(args: argparse.Namespace) -> int:
         print("unsupported or invalid merge event", file=sys.stderr)
         return 2
     with _handler_factory(config) as handler:
-        result = handler.handle(event)
+        result = run_repo_merge(event.gitcode_repo_full, lambda: handler.handle(event))
     print(json.dumps(result.to_audit_dict(), indent=2, ensure_ascii=False))
     return 0
 

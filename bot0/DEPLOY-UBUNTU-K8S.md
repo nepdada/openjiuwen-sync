@@ -13,9 +13,12 @@ Bot 0 与 Bot 1 类似，**必须** 公网 HTTPS 供 GitCode 投递 Merge Reques
 | --------------------------------------------- | ----------------------------------------------------- |
 | 监听 GitCode MR/PR **merged** webhook           | **必须** 公网 HTTPS；无域名可用 §8a `IP.nip.io` + Let's Encrypt |
 | 按 **target_branch** 将 GitCode 同步到 GitHub 同名分支 | 默认 JSON 状态文件，**仅支持 replicas: 1**                      |
-| 幂等去重（`repo:mr_id:merge_sha`）                  | Pod 无 PVC 时，重建会丢 `bot0-state.json` 与 git 缓存           |
-| 可选：关闭来源 GitHub PR + 评论                        | git push 可能耗时数分钟，HTTP 立即返回 **202**                    |
+| 镜像 MR：Merge/Close 来源 GitHub PR + 评论 + 标签     | git push 可能耗时数分钟，HTTP 立即返回 **202**                    |
+| 原生 MR 导出（可选）：fork 分支 → GitHub PR → merge   | 个人 fork 删分支需 `GITHUB_FORK_TOKEN`（§4）                 |
+| 原生 MR 后台评论同步（可选，与 Bot2 共用黑白名单）        | **不**同步 Bot1 镜像 MR 评论（由 Bot2 负责）                      |
+| 同 GitCode 仓串行处理（`repo_queue`）               | Pod 无 PVC 时，重建会丢状态与 git 缓存                            |
 | `/health` 探针（8082）                            | 与 Bot 1 同 host 时建议用路径 `/gitcode/webhook`              |
+| 不区分 GitCode squash / merge 合入方式            | 原生导出默认推 MR head，不读 webhook `squash` 字段              |
 
 
 **前置条件**：
@@ -112,14 +115,17 @@ cd /opt/github-gitcode-pr-src
 
 | 文件                           | Bot 0 用途                               |
 | ---------------------------- | -------------------------------------- |
-| `github-token`               | GitHub API + `git push`                |
+| `github-token`               | GitHub API + upstream `git push`       |
 | `gitcode-token`              | GitCode API + `git fetch`              |
+| （可选）`bot0-github-fork`       | 个人 fork 仓 push/删 export 分支（原生 MR 导出）   |
 | （新建）`gitcode-webhook-secret` | 与 GitCode Webhook 配置中的 Secret 一致，一行字符串 |
 
 
 ```bash
 sudo mkdir -p /opt/prowx-secrets
 sudo nano /opt/prowx-secrets/gitcode-webhook-secret
+# 若使用个人 fork 仓（如 openjiuwenai/bot0-branches-*），另建 fork 所有者 PAT：
+sudo nano /opt/prowx-secrets/bot0-github-fork
 sudo chmod 600 /opt/prowx-secrets/*
 ```
 
@@ -150,10 +156,18 @@ BOT0_MERGE_GITHUB_PR=true
 # openJiuwen-ai/* 若仅 allow_rebase_merge=true，必须设为 rebase
 BOT0_GITHUB_PR_MERGE_METHOD=rebase
 
+# --- 原生 GitCode MR 导出（按需开启）---
+# BOT0_EXPORT_GITCODE_NATIVE_PR=true
+# BOT0_NATIVE_PR_FORK_REPO=openjiuwenai/bot0-branches-test-sync
+# BOT0_DELETE_EXPORTED_BRANCH_AFTER_MERGE=true   # 需 bot0-github-fork Secret
+# BOT0_COMMENT_SYNC_ENABLED=true
+# BOT0_COMMENT_SYNC_TRANSPORT_FILTERS=false      # 仅用 Bot2 黑白名单
+
 # legacy 单仓模式（仅 GITCODE_OWNER/GITCODE_REPO 时）需指定对应 GitHub 仓：
 # BOT0_DEFAULT_GITHUB_REPO=openJiuwen-ai/test-sync
 ```
 
+**env 布尔值**请单独一行，勿写 `true # 注释`（会被解析为 false）。  
 **不要**在 `bot0.env` 里写明文 token。  
 Webhook Secret 推荐只放在 K8s Secret `bot0-webhook`（见 §7.3），**不要**在 `bot0-env` ConfigMap 里重复写 `GITCODE_WEBHOOK_SECRET`。
 
@@ -215,6 +229,10 @@ kubectl -n prow create secret generic github-token \
   --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n prow create secret generic gitcode-token \
   --from-file=token=/opt/prowx-secrets/gitcode-token \
+  --dry-run=client -o yaml | kubectl apply -f -
+# Bot 0 原生 MR 导出：fork 仓 push/删分支（openjiuwenai 个人 PAT，可选）
+kubectl -n prow create secret generic bot0-github-fork-token \
+  --from-file=token=/opt/prowx-secrets/bot0-github-fork \
   --dry-run=client -o yaml | kubectl apply -f -
 
 # 7.3 Webhook Secret（Bot 0 专用）
@@ -459,9 +477,6 @@ kubectl -n prow get pod -l app=bot0-gitcode-sync-studio \
   -o jsonpath='{.items[0].spec.containers[0].image}'; echo
 ```
 
-  
-
-
 只改配置时：
 
 ```bash
@@ -528,19 +543,19 @@ GitHub PR → Bot 1 镜像 → GitCode MR + CI → 人工/门禁合入 GitCode
 ## 14. 常见问题
 
 
-| 现象                            | 处理                                                                       |
-| ----------------------------- | ------------------------------------------------------------------------ |
-| GitCode Webhook 401           | `GITCODE_WEBHOOK_SECRET` 与 GitCode 后台不一致；或请求未带 `X-Gitcode-Token`         |
-| Webhook 202 后 GitHub 未更新      | 看 `kubectl logs` 中 `github push failed`；检查 PAT push 权限                   |
-| `no_github_mapping`           | `BOT_MIRROR_MAP` 未包含该 GitCode 仓；或 legacy 模式未设 `BOT0_DEFAULT_GITHUB_REPO` |
-| GitHub 分支领先 GitCode           | 确认 `BOT0_FORCE_PUSH=true`                                                |
-| 重复 push / 重复关 PR              | 是否 `replicas > 1`；或 PVC 未挂载                                              |
-| 与 Bot 1 `/webhook` 冲突         | 改用 `/gitcode/webhook` 路径（§8b）                                            |
-| CrashLoop `ValueError: token` | Secret 未挂载或 `GITHUB_TOKEN_FILE` 路径错误                                     |
-| ImagePullBackOff              | 多节点未 push 镜像到仓库                                                          |
-| 关 PR 失败但分支已同步                 | 正常：同步成功优先；查日志 `WARN: Bot0 failed to close GitHub PR`                     |
+| 现象                                              | 处理                                                                             |
+| ----------------------------------------------- | ------------------------------------------------------------------------------ |
+| GitCode Webhook 401                             | `GITCODE_WEBHOOK_SECRET` 与 GitCode 后台不一致；或请求未带 `X-Gitcode-Token`               |
+| Webhook 202 后 GitHub 未更新                        | 看 `kubectl logs` 中 `github push failed`；检查 PAT push 权限                         |
+| `no_github_mapping`                             | `BOT_MIRROR_MAP` 未包含该 GitCode 仓；或 legacy 模式未设 `BOT0_DEFAULT_GITHUB_REPO`       |
+| GitHub 分支领先 GitCode                             | 确认 `BOT0_FORCE_PUSH=true`                                                      |
+| 重复 push / 重复关 PR                                | 是否 `replicas > 1`；或 PVC 未挂载                                                    |
+| 与 Bot 1 `/webhook` 冲突                           | 改用 `/gitcode/webhook` 路径（§8b）                                                  |
+| CrashLoop `ValueError: token`                   | Secret 未挂载或 `GITHUB_TOKEN_FILE` 路径错误                                           |
+| ImagePullBackOff                                | 多节点未 push 镜像到仓库                                                                |
+| 关 PR 失败但分支已同步                                   | 正常：同步成功优先；查日志 `WARN: Bot0 failed to close GitHub PR`                           |
 | Merge API 405 / `Merge commits are not allowed` | 查 `allow_*_merge`；设 `BOT0_GITHUB_PR_MERGE_METHOD=rebase`（或 squash/merge 与仓库一致） |
-| Merge API `mergeable_state: blocked` | ruleset / CI 未满足；org admin token 可 bypass，或先跑绿 checks                         |
+| Merge API `mergeable_state: blocked`            | ruleset / CI 未满足；org admin token 可 bypass，或先跑绿 checks                          |
 
 
 ---

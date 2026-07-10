@@ -21,10 +21,12 @@ class GitCodeToGitHubSync:
         workdir: Path,
         github_remote_url: str,
         gitcode_remote_url: str,
+        github_fork_remote_url: str | None = None,
     ) -> None:
         self._workdir = workdir
         self._github_url = github_remote_url
         self._gitcode_url = gitcode_remote_url
+        self._github_fork_url = github_fork_remote_url
 
     def _run(self, args: list[str], *, cwd: Optional[Path] = None) -> str:
         result = subprocess.run(
@@ -39,15 +41,33 @@ class GitCodeToGitHubSync:
             raise GitSyncError(f"git {' '.join(args)} failed: {stderr}")
         return (result.stdout or "").strip()
 
+    def _ensure_remote(self, name: str, url: str) -> None:
+        result = subprocess.run(
+            ["git", "remote"],
+            cwd=self._workdir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        remotes = {line.strip() for line in (result.stdout or "").splitlines() if line.strip()}
+        if name in remotes:
+            self._run(["remote", "set-url", name, url])
+        else:
+            self._run(["remote", "add", name, url])
+
     def ensure_repo(self) -> None:
         self._workdir.mkdir(parents=True, exist_ok=True)
         if not (self._workdir / ".git").exists():
             self._run(["init"], cwd=self._workdir)
             self._run(["remote", "add", "github", self._github_url])
             self._run(["remote", "add", "gitcode", self._gitcode_url])
+            if self._github_fork_url:
+                self._run(["remote", "add", "github-fork", self._github_fork_url])
         else:
             self._run(["remote", "set-url", "github", self._github_url])
             self._run(["remote", "set-url", "gitcode", self._gitcode_url])
+            if self._github_fork_url:
+                self._ensure_remote("github-fork", self._github_fork_url)
 
     def _is_shallow(self) -> bool:
         return (self._workdir / ".git" / "shallow").exists()
@@ -70,3 +90,28 @@ class GitCodeToGitHubSync:
         sha = normalize_sha(self._run(["rev-parse", "HEAD"]))
         log("bot0", f"synced gitcode:{branch} -> github:{branch} ({sha[:7]})")
         return sha
+
+    def push_gitcode_ref_to_github_branch(
+        self,
+        *,
+        fetch_spec: str,
+        commit_sha: str,
+        github_branch: str,
+        force_push: bool = True,
+        push_remote: str = "github",
+    ) -> str:
+        """Fetch a GitCode ref and push its tip commit to a GitHub branch."""
+        self.ensure_repo()
+        self._ensure_not_shallow()
+        self._run(["fetch", "gitcode", fetch_spec])
+        normalized = normalize_sha(commit_sha)
+        self._run(["cat-file", "-e", f"{normalized}^{{commit}}"])
+        push_args = ["push", push_remote, f"{normalized}:refs/heads/{github_branch}"]
+        if force_push:
+            push_args.insert(1, "--force")
+        self._run(push_args)
+        log(
+            "bot0",
+            f"pushed gitcode:{fetch_spec} ({normalized[:7]}) -> {push_remote}:{github_branch}",
+        )
+        return normalized

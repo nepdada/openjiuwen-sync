@@ -22,6 +22,7 @@ def test_parse_gitlab_style_merge_event() -> None:
     assert event.gitcode_repo == "test-sync"
     assert event.merge_request_id == 123
     assert event.target_branch == "develop"
+    assert event.source_branch == "github-pr-42-abc1234"
     assert event.merge_commit_sha == "abc123def4567890abcdef1234567890abcdef12"
 
 

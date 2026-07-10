@@ -50,3 +50,51 @@ def test_sync_branch_without_force_push(syncer: GitCodeToGitHubSync) -> None:
     syncer._run = fake_run  # type: ignore[method-assign]
     syncer.sync_branch("master", force_push=False)
     assert ["push", "github", "master"] in calls
+
+
+def test_push_gitcode_ref_to_github_branch(syncer: GitCodeToGitHubSync) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], *, cwd: Path | None = None) -> str:
+        calls.append(args)
+        return ""
+
+    syncer._run = fake_run  # type: ignore[method-assign]
+    sha = syncer.push_gitcode_ref_to_github_branch(
+        fetch_spec="feature/foo",
+        commit_sha="abc123def4567890abcdef1234567890abcdef12",
+        github_branch="gitcode-mr-123-abc123d",
+        force_push=True,
+    )
+    assert sha == "abc123def4567890abcdef1234567890abcdef12"
+    assert ["fetch", "gitcode", "feature/foo"] in calls
+    assert ["push", "--force", "github", "abc123def4567890abcdef1234567890abcdef12:refs/heads/gitcode-mr-123-abc123d"] in calls
+
+
+def test_push_gitcode_ref_to_github_fork_branch(tmp_path: Path) -> None:
+    syncer = GitCodeToGitHubSync(
+        workdir=tmp_path / "repo",
+        github_remote_url="https://github.com/org/upstream.git",
+        gitcode_remote_url="https://gitcode.com/org/repo.git",
+        github_fork_remote_url="https://github.com/org/fork.git",
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], *, cwd: Path | None = None) -> str:
+        calls.append(args)
+        return ""
+
+    syncer._run = fake_run  # type: ignore[method-assign]
+    syncer.push_gitcode_ref_to_github_branch(
+        fetch_spec="feature/foo",
+        commit_sha="abc123def4567890abcdef1234567890abcdef12",
+        github_branch="gitcode-mr-123-abc123d",
+        force_push=True,
+        push_remote="github-fork",
+    )
+    assert [
+        "push",
+        "--force",
+        "github-fork",
+        "abc123def4567890abcdef1234567890abcdef12:refs/heads/gitcode-mr-123-abc123d",
+    ] in calls

@@ -163,6 +163,7 @@ python -m bot2_ci_writeback poll
 | `BOT2_WRITEBACK_RETRY_ATTEMPTS` | GitHub 回写重试次数 | `3` |
 | `BOT2_ENABLE_CHECK_RUN` | 是否创建 GitHub Check Run | `false` |
 | `BOT2_ENABLE_CLEANUP` | 回写成功后清理镜像 MR | `true` |
+| `BOT2_COMMENT_SYNC_MODE` | 评论过滤：`blacklist` / `whitelist`（见 `shared/gitcode_comments/`） | `blacklist` |
 
 ## 审计日志
 
@@ -197,3 +198,9 @@ pytest -q
 | Bot 2 | GitCode → GitHub | 读取 CI 结果、校验 SHA、回写 GitHub PR |
 
 Bot 2 **不依赖** Bot 1 本地状态文件；仅从镜像 MR 元数据反查 GitHub PR。
+
+## 镜像 MR 评论同步
+
+除 CI 结果回写外，Bot 2 会按增量方式同步镜像 MR 上的**普通讨论评论**到 GitHub PR（见 `processor.py` / `gitcode_scanner.py`）。过滤规则在 **`shared/gitcode_comments/rules.py`**，由 `BOT2_COMMENT_SYNC_MODE` 控制 blacklist/whitelist。调试可用 `python -m bot2_ci_writeback probe-comments`（需指定 GitHub PR 与 GitCode MR），或见 `bot2/scripts/probe_comment_sync.py`。
+
+Bot 0 **仅**为原生 GitCode MR（无 Bot1 metadata）做评论同步；镜像 MR 评论由本 bot 负责。

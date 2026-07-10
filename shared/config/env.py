@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from .defaults import DEFAULT_ENV_FILES
+from .defaults import DEFAULT_ENV_FILES, DEFAULT_GITHUB_FORK_TOKEN_FILES
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -24,6 +24,26 @@ def strip_quotes(value: str) -> str:
     return value
 
 
+def strip_inline_env_comment(value: str) -> str:
+    """Drop a trailing inline comment (`` # ...``) from env values."""
+    value = value.strip()
+    for sep in (" #", "\t#"):
+        if sep in value:
+            return value.split(sep, 1)[0].rstrip()
+    return value
+
+
+def normalize_env_value(value: str) -> str:
+    return strip_quotes(strip_inline_env_comment(value.strip()))
+
+
+def parse_env_bool(raw: str, *, default: bool = False) -> bool:
+    value = normalize_env_value(raw).lower()
+    if not value:
+        return default
+    return value in {"1", "true", "yes", "on"}
+
+
 def read_token_file(path: Optional[str]) -> str:
     if not path:
         return ""
@@ -38,6 +58,17 @@ def resolve_gitcode_branch_token(*, fallback: str) -> str:
     token = os.getenv("GITCODE_BRANCH_TOKEN", "").strip()
     if not token:
         token = read_token_file(os.getenv("GITCODE_BRANCH_TOKEN_FILE", "").strip())
+    return token or fallback
+
+
+def resolve_github_fork_token(*, fallback: str) -> str:
+    """Return fork-repo GitHub token, or ``fallback`` when unset."""
+    token = os.getenv("GITHUB_FORK_TOKEN", "").strip()
+    if not token:
+        token = read_token_file(
+            os.getenv("GITHUB_FORK_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITHUB_FORK_TOKEN_FILES)
+        )
     return token or fallback
 
 
@@ -75,4 +106,4 @@ def load_env_file_into_os(env_file: Path) -> None:
         key = key.strip()
         value = value.strip()
         if key and key not in os.environ:
-            os.environ[key] = strip_quotes(value)
+            os.environ[key] = normalize_env_value(value)

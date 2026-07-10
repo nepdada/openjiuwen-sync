@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Optional
+
+import httpx
 
 from bot2_ci_writeback.models.ci_state import CIStatus
 from bot2_ci_writeback.models.writeback import WritebackPayload, WritebackResult
 from bot2_ci_writeback.writeback.comment import format_writeback_comment
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
+from bot2_ci_writeback.writeback.review_anchor import (
+    is_unresolved_line_error,
+    nearest_commentable_line,
+)
 from shared.logging.console import log
 from shared.retry import is_transient_github_error, retry_call
 
@@ -55,6 +62,100 @@ class GitHubWritebackService:
         )
         return self._client.add_labels(payload.github_repo, payload.github_pr, labels)
 
+    def _remap_review_line(self, payload: WritebackPayload) -> Optional[int]:
+        if not payload.review_path or payload.review_line <= 0:
+            return None
+        patch = self._client.get_pull_file_patch(
+            payload.github_repo,
+            payload.github_pr,
+            payload.review_path,
+        )
+        if not patch:
+            return None
+        return nearest_commentable_line(
+            patch,
+            payload.review_line,
+            side=payload.review_side or "RIGHT",
+        )
+
+    def _create_review_comment(self, payload: WritebackPayload, comment_body: str) -> int:
+        commit_id = payload.head_sha
+        side = payload.review_side or "RIGHT"
+        if payload.in_reply_to is not None:
+            return self._client.create_pull_review_comment(
+                payload.github_repo,
+                payload.github_pr,
+                comment_body,
+                commit_id=commit_id,
+                path=payload.review_path,
+                line=payload.review_line,
+                start_line=payload.review_start_line,
+                in_reply_to=payload.in_reply_to,
+                side=side,
+            )
+        if not payload.review_path or payload.review_line <= 0:
+            raise ValueError("review comment requires review_path and review_line")
+        return self._client.create_pull_review_comment(
+            payload.github_repo,
+            payload.github_pr,
+            comment_body,
+            commit_id=commit_id,
+            path=payload.review_path,
+            line=payload.review_line,
+            start_line=payload.review_start_line,
+            side=side,
+        )
+
+    def _post_comment(self, payload: WritebackPayload, comment_body: str) -> tuple[int, str, bool]:
+        if not payload.use_review_comment:
+            comment_id = self._client.create_pr_comment(
+                payload.github_repo,
+                payload.github_pr,
+                comment_body,
+                in_reply_to=payload.in_reply_to,
+            )
+            return comment_id, "issue", False
+
+        try:
+            comment_id = self._create_review_comment(payload, comment_body)
+            return comment_id, "review", False
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 422:
+                raise
+            remapped_line: Optional[int] = None
+            if payload.in_reply_to is None and is_unresolved_line_error(exc):
+                remapped_line = self._remap_review_line(payload)
+                if remapped_line is not None and remapped_line != payload.review_line:
+                    remapped = replace(payload, review_line=remapped_line)
+                    try:
+                        comment_id = self._create_review_comment(remapped, comment_body)
+                        log(
+                            "bot2",
+                            f"review comment remapped {payload.github_repo}#{payload.github_pr} "
+                            f"path={payload.review_path!r} "
+                            f"line {payload.review_line}->{remapped_line} "
+                            f"side={payload.review_side} gc_comment={payload.gitcode_comment_id}",
+                        )
+                        return comment_id, "review", False
+                    except httpx.HTTPStatusError as retry_exc:
+                        if retry_exc.response.status_code != 422:
+                            raise
+                        exc = retry_exc
+            log(
+                "bot2",
+                f"review comment rejected {payload.github_repo}#{payload.github_pr} "
+                f"path={payload.review_path!r} line={payload.review_line} side={payload.review_side} "
+                f"remapped_line={remapped_line} "
+                f"gc_comment={payload.gitcode_comment_id} — falling back to issue comment",
+            )
+            comment_id = self._client.create_pr_comment(
+                payload.github_repo,
+                payload.github_pr,
+                comment_body,
+                in_reply_to=payload.in_reply_to,
+            )
+            return comment_id, "issue", True
+
     def writeback(self, payload: WritebackPayload) -> WritebackResult:
         def _do_writeback() -> WritebackResult:
             if not payload.comment_body.strip():
@@ -68,42 +169,7 @@ class GitHubWritebackService:
                 gitcode_author_id=payload.gitcode_author_id,
                 gitcode_created_at=payload.gitcode_created_at,
             )
-            if payload.use_review_comment:
-                commit_id = payload.review_commit_sha or payload.head_sha
-                if payload.in_reply_to is not None:
-                    comment_id = self._client.create_pull_review_comment(
-                        payload.github_repo,
-                        payload.github_pr,
-                        comment_body,
-                        commit_id=commit_id,
-                        path=payload.review_path,
-                        line=payload.review_line,
-                        start_line=payload.review_start_line,
-                        in_reply_to=payload.in_reply_to,
-                    )
-                else:
-                    if not payload.review_path or payload.review_line <= 0:
-                        raise ValueError(
-                            "review comment requires review_path and review_line"
-                        )
-                    comment_id = self._client.create_pull_review_comment(
-                        payload.github_repo,
-                        payload.github_pr,
-                        comment_body,
-                        commit_id=commit_id,
-                        path=payload.review_path,
-                        line=payload.review_line,
-                        start_line=payload.review_start_line,
-                    )
-                comment_kind = "review"
-            else:
-                comment_id = self._client.create_pr_comment(
-                    payload.github_repo,
-                    payload.github_pr,
-                    comment_body,
-                    in_reply_to=payload.in_reply_to,
-                )
-                comment_kind = "issue"
+            comment_id, comment_kind, review_fallback = self._post_comment(payload, comment_body)
             applied = self.sync_labels(payload, stale=payload.stale)
 
             check_run_id: Optional[int] = None
@@ -128,7 +194,8 @@ class GitHubWritebackService:
                 "bot2",
                 f"writeback ok {payload.github_repo}#{payload.github_pr} "
                 f"head_sha={payload.head_sha} gc_comment={payload.gitcode_comment_id} "
-                f"kind={'review' if payload.use_review_comment else 'issue'} "
+                f"kind={comment_kind} "
+                f"review_fallback={review_fallback} "
                 f"in_reply_to={payload.in_reply_to} "
                 f"status={payload.status.value} stale={payload.stale}",
             )
@@ -139,6 +206,7 @@ class GitHubWritebackService:
                 status=payload.status,
                 comment_id=comment_id,
                 comment_kind=comment_kind,
+                review_comment_fallback=review_fallback,
                 labels_applied=applied,
                 check_run_id=check_run_id,
             )

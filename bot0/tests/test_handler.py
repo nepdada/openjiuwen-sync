@@ -32,6 +32,7 @@ def _config(tmp_path: Path, **overrides: object) -> Bot0Config:
     )
     defaults = dict(
         github_token="gh-token",
+        github_fork_token="gh-token",
         gitcode_token="gc-token",
         mirror_map=mirror,
         github_clone_url_template="https://github.com/{owner}/{repo}.git",
@@ -51,6 +52,22 @@ def _config(tmp_path: Path, **overrides: object) -> Bot0Config:
         github_pr_merge_method="merge",
         poll_interval_seconds=60,
         poll_merged_limit=50,
+        export_gitcode_native_pr=False,
+        native_pr_branch_prefix="gitcode-mr-",
+        native_pr_merge_method="merge",
+        export_native_pr_non_fatal=True,
+        native_pr_mirror_label="gitcode-mirror",
+        delete_exported_branch_after_merge=True,
+        comment_sync_enabled=False,
+        comment_sync_worker_enabled=True,
+        comment_sync_interval_seconds=60,
+        comment_sync_batch_size=20,
+        comment_sync_max_attempts=20,
+        comment_sync_include_bot_comments=True,
+        comment_sync_skip_system_messages=True,
+        comment_sync_transport_filters=True,
+        comment_sync_marker="<!-- bot0-gitcode-comment-sync -->",
+        comment_sync_mode="denylist",
     )
     defaults.update(overrides)
     return Bot0Config(**defaults)
@@ -151,7 +168,7 @@ def test_native_gitcode_pr_only_syncs(tmp_path: Path) -> None:
     event = parse_merge_event(payload)
     assert event is not None
 
-    config = _config(tmp_path)
+    config = _config(tmp_path, export_gitcode_native_pr=False)
     store = StateStore(config.state_file)
     handler = MergeEventHandler(config, store)
     handler._gitcode.pulls.get = MagicMock(return_value=SimpleNamespace(body="Native GitCode PR"))  # type: ignore[method-assign]
@@ -165,6 +182,35 @@ def test_native_gitcode_pr_only_syncs(tmp_path: Path) -> None:
     handler._github.create_pr_comment.assert_not_called()
     handler._github.close_pull_request.assert_not_called()
     handler._github.add_labels.assert_not_called()
+
+
+def test_native_gitcode_pr_exports_when_enabled(tmp_path: Path) -> None:
+    payload = json.loads((FIXTURES / "merge_request_merged.json").read_text(encoding="utf-8"))
+    event = parse_merge_event(payload)
+    assert event is not None
+
+    config = _config(tmp_path, export_gitcode_native_pr=True)
+    store = StateStore(config.state_file)
+    handler = MergeEventHandler(config, store)
+    handler._gitcode.pulls.get = MagicMock(return_value=SimpleNamespace(body="Native GitCode PR"))  # type: ignore[method-assign]
+    handler._try_export_native_pr = MagicMock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(
+            github_pr_number=88,
+            github_export_branch="gitcode-mr-123-deadbee",
+            github_fork_repo="openJiuwen-bot/bot0-branches",
+            export_status="merged",
+            merge_method="merge",
+            skipped=False,
+            merge_request_id=123,
+        )
+    )
+    handler._github.is_pr_merged = MagicMock(return_value=True)  # type: ignore[method-assign]
+    handler._github.create_pr_comment = MagicMock(return_value=1)  # type: ignore[method-assign]
+    handler._github.add_labels = MagicMock(return_value=["merged"])  # type: ignore[method-assign]
+
+    result = handler.handle(event)
+    assert result.github_pr == 88
+    handler._try_export_native_pr.assert_called_once()
 
 
 def _github_status_error(status: int, message: str = "error") -> httpx.HTTPStatusError:

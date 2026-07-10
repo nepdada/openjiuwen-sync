@@ -76,6 +76,7 @@ class CIResult:
     line: int = 0
     start_line: int = 0
     commit_sha: str = ""
+    review_side: str = "RIGHT"
     has_suggestion: bool = False
     use_review_comment: bool = False
     note_type: str = ""

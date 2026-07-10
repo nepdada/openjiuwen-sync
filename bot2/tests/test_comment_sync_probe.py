@@ -16,6 +16,13 @@ from bot2_ci_writeback.scanner.ci_comment import (
 def test_denylist_block_reason_snippets() -> None:
     assert denylist_block_reason("/lgtm") == "denylist_command_only"
     assert denylist_block_reason("欢迎来到 openJiuwen 社区") == "denylist_snippet:欢迎来到"
+    assert (
+        denylist_block_reason(
+            'PR Merge Failed\n\nreason: {"message":"The MR can not be merged, '
+            'because of CodeReview discussion not resolved"}'
+        )
+        == "denylist_snippet:pr merge failed"
+    )
     assert denylist_block_reason("普通讨论") is None
 
 

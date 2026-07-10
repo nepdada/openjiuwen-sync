@@ -177,7 +177,11 @@ class CIResultProcessor:
         label_tuple: tuple[str, ...],
     ) -> WritebackPayload:
         parent_is_review = self._parent_is_review_comment(sync_key, ci.parent_gitcode_comment_id)
+        in_reply_to = self._resolve_github_reply_target(sync_key, ci.parent_gitcode_comment_id)
         use_review = should_use_github_review_comment(ci, parent_is_review=parent_is_review)
+        # Parent stored as issue comment (e.g. review 422 fallback) — reply on conversation.
+        if ci.parent_gitcode_comment_id and in_reply_to is not None and not parent_is_review:
+            use_review = False
         return WritebackPayload(
             github_repo=snapshot.metadata.github_repo,
             github_pr=snapshot.metadata.github_pr,
@@ -187,12 +191,13 @@ class CIResultProcessor:
             labels=label_tuple,
             gitcode_comment_id=ci.gitcode_comment_id,
             parent_gitcode_comment_id=ci.parent_gitcode_comment_id,
-            in_reply_to=self._resolve_github_reply_target(sync_key, ci.parent_gitcode_comment_id),
+            in_reply_to=in_reply_to,
             use_review_comment=use_review,
             review_path=ci.file_path if use_review else "",
             review_line=ci.line if use_review else 0,
             review_start_line=ci.start_line if use_review else 0,
             review_commit_sha=ci.commit_sha if use_review else "",
+            review_side=ci.review_side if use_review else "RIGHT",
             gitcode_author=ci.author,
             gitcode_author_id=ci.author_id,
             gitcode_created_at=ci.created_at,

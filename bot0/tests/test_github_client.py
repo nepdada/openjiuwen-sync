@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 
 from bot0_gitcode_sync.github_client import GitHubSyncClient
 
@@ -68,4 +69,81 @@ def test_merge_pull_request_falls_back_to_squash_after_merge_405() -> None:
         "/repos/org/repo/pulls/42/merge",
         json={"merge_method": "squash"},
     )
+    client.close()
+
+
+def test_create_pull_request_returns_number() -> None:
+    client = GitHubSyncClient("token")
+    response = httpx.Response(
+        201,
+        json={"number": 99},
+        request=httpx.Request("POST", "https://api.github.com/repos/org/repo/pulls"),
+    )
+    client._http.post = MagicMock(return_value=response)  # type: ignore[method-assign]
+    assert client.create_pull_request(
+        "org/repo",
+        title="title",
+        body="body",
+        head="feature",
+        base="main",
+    ) == 99
+    client._http.post.assert_called_once_with(
+        "/repos/org/repo/pulls",
+        json={"title": "title", "head": "feature", "body": "body", "base": "main"},
+    )
+    client.close()
+
+
+def test_merge_pull_request_single_method_no_fallback() -> None:
+    client = GitHubSyncClient("token")
+    merge_fail = httpx.Response(
+        405,
+        request=httpx.Request("PUT", "https://api.github.com/repos/org/repo/pulls/42/merge"),
+        json={"message": "not mergeable"},
+    )
+    client._http.put = MagicMock(return_value=merge_fail)  # type: ignore[method-assign]
+    client.get_pull_request = MagicMock(  # type: ignore[method-assign]
+        return_value={"merged": False, "state": "open"}
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.merge_pull_request_single_method("org/repo", 42, merge_method="merge")
+
+    assert client._http.put.call_count == 1
+    client.close()
+
+
+def test_delete_branch_treats_404_as_success() -> None:
+    client = GitHubSyncClient("token")
+    response = httpx.Response(
+        404,
+        request=httpx.Request("DELETE", "https://api.github.com/repos/org/repo/git/refs/heads/x"),
+    )
+    client._http.delete = MagicMock(return_value=response)  # type: ignore[method-assign]
+    assert client.delete_branch("org/repo", "feature") is True
+    client.close()
+
+
+def test_delete_branch_treats_missing_reference_422_as_success() -> None:
+    client = GitHubSyncClient("token")
+    response = httpx.Response(
+        422,
+        request=httpx.Request("DELETE", "https://api.github.com/repos/org/repo/git/refs/heads/x"),
+        json={"message": "Reference does not exist"},
+    )
+    client._http.delete = MagicMock(return_value=response)  # type: ignore[method-assign]
+    assert client.delete_branch("org/repo", "feature") is True
+    client.close()
+
+
+def test_delete_branch_raises_on_other_422() -> None:
+    client = GitHubSyncClient("token")
+    response = httpx.Response(
+        422,
+        request=httpx.Request("DELETE", "https://api.github.com/repos/org/repo/git/refs/heads/x"),
+        json={"message": "Cannot delete the default branch"},
+    )
+    client._http.delete = MagicMock(return_value=response)  # type: ignore[method-assign]
+    with pytest.raises(httpx.HTTPStatusError):
+        client.delete_branch("org/repo", "feature")
     client.close()

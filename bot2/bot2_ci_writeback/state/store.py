@@ -236,6 +236,7 @@ class StateStore:
                 for item in self._state.pending
                 if str(item.payload.get("gitcode_comment_id") or "") != comment_id
             ]
+        self.save()
         return github_comment_id
 
     def is_cleaned_up(self, gitcode_pr_key: str) -> bool:

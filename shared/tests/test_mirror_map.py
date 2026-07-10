@@ -17,18 +17,27 @@ def test_parse_mirror_map_raw() -> None:
         "openJiuwen-ai/test-sync:openJiuwen/test-sync "
         "openJiuwen-ai/agent-core:openJiuwen/agent-core"
     )
-    mapping = parse_mirror_map_raw(raw)
+    mapping, forks = parse_mirror_map_raw(raw)
     assert mapping["openJiuwen-ai/test-sync"] == MirrorTarget("openJiuwen", "test-sync")
     assert mapping["openJiuwen-ai/agent-core"] == MirrorTarget("openJiuwen", "agent-core")
+    assert forks == {}
 
 
 def test_parse_mirror_map_raw_with_external_branch_repo() -> None:
     raw = "openJiuwen-ai/test-sync:openJiuwen/test-sync@openJiuwen/bot1-ci-branches"
-    mapping = parse_mirror_map_raw(raw)
+    mapping, forks = parse_mirror_map_raw(raw)
     target = mapping["openJiuwen-ai/test-sync"]
     assert target.full_name == "openJiuwen/test-sync"
     assert target.branch_full_name == "openJiuwen/bot1-ci-branches"
     assert target.uses_external_branch_repo is True
+    assert forks == {}
+
+
+def test_parse_mirror_map_raw_with_github_fork_repo() -> None:
+    raw = "openJiuwen-ai/test-sync@openJiuwen-bot/bot0-branches:openJiuwen/test-sync"
+    mapping, forks = parse_mirror_map_raw(raw)
+    assert mapping["openJiuwen-ai/test-sync"].full_name == "openJiuwen/test-sync"
+    assert forks["openJiuwen-ai/test-sync"] == "openJiuwen-bot/bot0-branches"
 
 
 def test_load_mirror_map_applies_global_branch_repo(monkeypatch) -> None:
@@ -40,6 +49,16 @@ def test_load_mirror_map_applies_global_branch_repo(monkeypatch) -> None:
     target = load_mirror_map().resolve("openJiuwen-ai/test-sync")
     assert target.full_name == "openJiuwen/test-sync"
     assert target.branch_full_name == "openJiuwen/bot1-ci-branches"
+
+
+def test_load_mirror_map_applies_global_github_fork_repo(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "BOT_MIRROR_MAP",
+        "openJiuwen-ai/test-sync:openJiuwen/test-sync",
+    )
+    monkeypatch.setenv("BOT0_NATIVE_PR_FORK_REPO", "openJiuwen-bot/bot0-branches")
+    mirror_map = load_mirror_map()
+    assert mirror_map.resolve_github_fork("openJiuwen-ai/test-sync") == "openJiuwen-bot/bot0-branches"
 
 
 def test_mirror_map_resolve_and_unique_targets() -> None:

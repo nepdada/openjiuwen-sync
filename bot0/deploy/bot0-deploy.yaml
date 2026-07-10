@@ -45,6 +45,8 @@ spec:
               value: /data/bot0
             - name: GITHUB_TOKEN_FILE
               value: /secrets/github-token/token
+            - name: GITHUB_FORK_TOKEN_FILE
+              value: /secrets/github-fork-token/token
             - name: GITCODE_TOKEN_FILE
               value: /secrets/gitcode-token/token
             - name: PROW_CONFIG
@@ -67,6 +69,9 @@ spec:
               mountPath: /data/bot0
             - name: github-token
               mountPath: /secrets/github-token
+              readOnly: true
+            - name: github-fork-token
+              mountPath: /secrets/github-fork-token
               readOnly: true
             - name: gitcode-token
               mountPath: /secrets/gitcode-token
@@ -99,6 +104,10 @@ spec:
         - name: github-token
           secret:
             secretName: bot0-github-token
+        - name: github-fork-token
+          secret:
+            secretName: bot0-github-fork-token
+            optional: true
         - name: gitcode-token
           secret:
             secretName: bot0-gitcode-token

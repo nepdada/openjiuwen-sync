@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Optional
-from urllib.parse import quote
+from typing import Callable, Iterator, Optional
 
 from gitcode_api import GitCode
 
@@ -26,11 +25,8 @@ from bot2_ci_writeback.scanner.ci_comment import (
     is_openlibing_ci_author,
     should_sync_comment,
 )
-from bot2_ci_writeback.scanner.review_comment import (
-    has_suggestion_payload,
-    is_review_comment_target,
-    parse_review_anchor,
-)
+from bot2_ci_writeback.scanner.review_comment import is_review_comment_target
+from shared.gitcode_comments.loader import list_merge_request_comments
 from bot2_ci_writeback.scanner.mirror_filter import (
     has_ci_signal,
     is_bot1_mirror_body,
@@ -491,25 +487,12 @@ class GitCodeScanner:
         return str(title or "").strip()
 
     def _list_comments(self, pr_number: int) -> list[GitCodeComment]:
-        merged: dict[str, GitCodeComment] = {}
-
-        for source, batch in (
-            ("issues", self._fetch_issue_comments(pr_number)),
-            ("pulls", self._fetch_pull_comments(pr_number, comment_type="pr_comment")),
-            ("pulls-diff", self._fetch_pull_comments(pr_number, comment_type="diff_comment")),
-            ("pulls-all", self._fetch_pull_comments(pr_number)),
-            ("discussions-v4", self._fetch_v4_discussion_notes(pr_number)),
-        ):
-            for comment in batch:
-                existing = merged.get(comment.comment_id)
-                if existing is None:
-                    merged[comment.comment_id] = comment
-                    continue
-                merged[comment.comment_id] = _merge_comment(existing, comment)
-            if batch:
-                log("bot2", f"gitcode PR #{pr_number}: loaded {len(batch)} comment(s) from {source}")
-
-        comments = list(merged.values())
+        comments = list_merge_request_comments(
+            self._client,
+            owner=self._target.gitcode_owner,
+            repo=self._target.gitcode_repo,
+            mr_number=pr_number,
+        )
         if comments:
             ci_matches = sum(
                 1 for item in comments if should_sync_comment(item, mode=self._comment_sync_mode)
@@ -521,177 +504,6 @@ class GitCodeScanner:
                 f"{ci_matches} syncable CI comment(s), {reply_matches} threaded reply note(s)",
             )
         return comments
-
-    def _fetch_issue_comments(self, pr_number: int) -> list[GitCodeComment]:
-        try:
-            raw_comments = self._client.issues.list_comments(
-                number=pr_number,
-                owner=self._target.gitcode_owner,
-                repo=self._target.gitcode_repo,
-                per_page=100,
-            )
-        except Exception as exc:
-            if _is_issue_not_found(exc):
-                return []
-            log("bot2", f"gitcode PR #{pr_number} issues.list_comments failed: {exc}")
-            return []
-        return self._normalize_comments(raw_comments, source="issues")
-
-    def _fetch_pull_comments(
-        self,
-        pr_number: int,
-        *,
-        comment_type: Optional[str] = None,
-    ) -> list[GitCodeComment]:
-        params: dict[str, object] = {"per_page": 100}
-        if comment_type:
-            params["comment_type"] = comment_type
-        source = f"pulls:{comment_type or 'all'}"
-        try:
-            path = self._client._repo_path(  # noqa: SLF001
-                "pulls",
-                pr_number,
-                "comments",
-                owner=self._target.gitcode_owner,
-                repo=self._target.gitcode_repo,
-            )
-            raw_comments = self._client.request("GET", path, params=params)
-        except Exception as exc:
-            log("bot2", f"gitcode PR #{pr_number} pulls comments ({source}) failed: {exc}")
-            return []
-        if not isinstance(raw_comments, list):
-            return []
-        return self._normalize_comments(raw_comments, source=source)
-
-    def _fetch_v4_discussion_notes(self, pr_number: int) -> list[GitCodeComment]:
-        """Load threaded MR notes via GitCode's GitLab-compatible v4 discussions API."""
-        host = self._client.base_url.split("/api/", maxsplit=1)[0]
-        project = quote(
-            f"{self._target.gitcode_owner}/{self._target.gitcode_repo}",
-            safe="",
-        )
-        path = f"{host}/api/v4/projects/{project}/merge_requests/{pr_number}/discussions"
-        comments: list[GitCodeComment] = []
-        end_id: Optional[str] = None
-        while True:
-            params: dict[str, object] = {"per_page": 100}
-            if end_id:
-                params["end_id"] = end_id
-            try:
-                raw = self._client.request("GET", path, params=params)
-            except Exception as exc:
-                log("bot2", f"gitcode PR #{pr_number} v4 discussions failed: {exc}")
-                break
-            if not isinstance(raw, dict):
-                break
-            discussions = raw.get("data")
-            if not isinstance(discussions, list) or not discussions:
-                break
-            for discussion in discussions:
-                comments.extend(
-                    self._parse_v4_discussion_notes(discussion, source="discussions-v4")
-                )
-            next_end_id = raw.get("end_id")
-            if not next_end_id or next_end_id == end_id or len(discussions) < 100:
-                break
-            end_id = str(next_end_id)
-        return comments
-
-    @staticmethod
-    def _parse_v4_discussion_notes(discussion: object, *, source: str) -> list[GitCodeComment]:
-        if not isinstance(discussion, dict):
-            return []
-        discussion_id = str(discussion.get("id") or "").strip()
-        notes = discussion.get("notes")
-        if not isinstance(notes, list):
-            return []
-
-        root_id = ""
-        parsed: list[GitCodeComment] = []
-        for note in notes:
-            if not isinstance(note, dict):
-                continue
-            if note.get("system"):
-                continue
-            comment = _parse_v4_note(
-                note,
-                source=source,
-                discussion_id=discussion_id,
-                root_id=root_id,
-            )
-            if comment is None:
-                continue
-            if not root_id:
-                root_id = comment.comment_id
-            parsed.append(comment)
-        return parsed
-
-    def _normalize_comments(self, raw_comments: Iterable[object], *, source: str) -> list[GitCodeComment]:
-        if not isinstance(raw_comments, list):
-            raw_comments = list(raw_comments)
-        comments: list[GitCodeComment] = []
-        for comment in raw_comments:
-            parsed = self._parse_comment(comment, source=source)
-            if parsed is not None:
-                comments.append(parsed)
-        return comments
-
-    @staticmethod
-    def _parse_comment(comment: object, *, source: str) -> Optional[GitCodeComment]:
-        raw: dict[str, object] = {}
-        if isinstance(comment, dict):
-            raw = comment
-            body = comment.get("body") or comment.get("note") or comment.get("content") or ""
-            comment_id = comment.get("id")
-            created_at = comment.get("created_at") or ""
-            author = _comment_author(comment.get("author")) or _comment_author(comment.get("user"))
-            author_id = _comment_author_fields(comment.get("author"))[1] or _comment_author_fields(
-                comment.get("user")
-            )[1]
-            discussion_id = str(comment.get("discussion_id") or "").strip()
-            note_type = str(comment.get("comment_type") or comment.get("type") or "").strip()
-        else:
-            body = getattr(comment, "body", None) or getattr(comment, "note", None) or ""
-            comment_id = getattr(comment, "id", None)
-            created_at = getattr(comment, "created_at", None) or ""
-            author = _comment_author(getattr(comment, "author", None)) or _comment_author(
-                getattr(comment, "user", None)
-            )
-            author_id = _comment_author_fields(getattr(comment, "author", None))[1] or _comment_author_fields(
-                getattr(comment, "user", None)
-            )[1]
-            discussion_id = str(getattr(comment, "discussion_id", None) or "").strip()
-            note_type = str(getattr(comment, "comment_type", None) or getattr(comment, "type", None) or "").strip()
-            position = getattr(comment, "position", None)
-            if position is not None:
-                raw["position"] = position
-            for key in ("diff_file", "file_path", "line", "new_line", "start_new_line", "commit_id", "commit_sha"):
-                value = getattr(comment, key, None)
-                if value is not None:
-                    raw[key] = value
-
-        if not body or comment_id is None:
-            return None
-
-        file_path, line, start_line, commit_sha, has_suggestion = _review_fields_from_raw(
-            raw,
-            body=str(body),
-        )
-        return GitCodeComment(
-            comment_id=str(comment_id),
-            body=str(body),
-            created_at=str(created_at),
-            source=source,
-            author=author,
-            author_id=author_id,
-            discussion_id=discussion_id,
-            note_type=note_type,
-            file_path=file_path,
-            line=line,
-            start_line=start_line,
-            commit_sha=commit_sha,
-            has_suggestion=has_suggestion,
-        )
 
     def _collect_ci_results(
         self,
@@ -759,6 +571,7 @@ class GitCodeScanner:
                 line=comment.line,
                 start_line=comment.start_line,
                 commit_sha=comment.commit_sha,
+                review_side=comment.review_side,
                 has_suggestion=comment.has_suggestion,
                 use_review_comment=is_review_comment_target(comment),
                 note_type=comment.note_type,
@@ -795,6 +608,7 @@ class GitCodeScanner:
             line=comment.line,
             start_line=comment.start_line,
             commit_sha=comment.commit_sha,
+            review_side=comment.review_side,
             has_suggestion=comment.has_suggestion,
             use_review_comment=is_review_comment_target(comment),
             note_type=comment.note_type,
@@ -804,139 +618,6 @@ class GitCodeScanner:
             created_at=comment.created_at,
             is_openlibing_ci=openlibing,
         )
-
-
-def _review_fields_from_raw(
-    raw: dict[str, object],
-    *,
-    body: str,
-) -> tuple[str, int, int, str, bool]:
-    anchor = parse_review_anchor(
-        position=raw.get("position"),
-        diff_file=str(raw.get("diff_file") or raw.get("file_path") or ""),
-        line=raw.get("line"),
-        new_line=raw.get("new_line"),
-        start_new_line=raw.get("start_new_line"),
-        commit_id=str(raw.get("commit_id") or raw.get("commit_sha") or ""),
-    )
-    has_suggestion = has_suggestion_payload(body, raw.get("suggestions"))
-    if anchor is None:
-        return "", 0, 0, "", has_suggestion
-    return (
-        anchor.file_path,
-        anchor.line,
-        anchor.start_line,
-        anchor.commit_sha,
-        has_suggestion,
-    )
-
-
-def _merge_comment(existing: GitCodeComment, incoming: GitCodeComment) -> GitCodeComment:
-    """Prefer richer thread metadata while keeping the longest body."""
-    body = existing.body
-    if len(incoming.body) > len(body):
-        body = incoming.body
-    return GitCodeComment(
-        comment_id=existing.comment_id,
-        body=body,
-        created_at=existing.created_at or incoming.created_at,
-        source=existing.source or incoming.source,
-        author=existing.author or incoming.author,
-        author_id=existing.author_id or incoming.author_id,
-        discussion_id=existing.discussion_id or incoming.discussion_id,
-        parent_comment_id=existing.parent_comment_id or incoming.parent_comment_id,
-        is_reply=existing.is_reply or incoming.is_reply,
-        note_type=existing.note_type or incoming.note_type,
-        file_path=existing.file_path or incoming.file_path,
-        line=existing.line or incoming.line,
-        start_line=existing.start_line or incoming.start_line,
-        commit_sha=existing.commit_sha or incoming.commit_sha,
-        has_suggestion=existing.has_suggestion or incoming.has_suggestion,
-    )
-
-
-def _parse_v4_note(
-    note: dict[str, object],
-    *,
-    source: str,
-    discussion_id: str,
-    root_id: str,
-) -> Optional[GitCodeComment]:
-    body = _format_v4_note_body(note)
-    comment_id = note.get("id")
-    if not body or comment_id is None:
-        return None
-    is_reply = bool(note.get("is_reply"))
-    parent_comment_id = root_id if is_reply and root_id else ""
-    file_path, line, start_line, commit_sha, has_suggestion = _review_fields_from_raw(
-        note,
-        body=body,
-    )
-    author, author_id = _comment_author_fields(note.get("author"))
-    return GitCodeComment(
-        comment_id=str(comment_id),
-        body=body,
-        created_at=str(note.get("created_at") or ""),
-        source=source,
-        author=author,
-        author_id=author_id,
-        discussion_id=discussion_id or str(note.get("discussion_id") or "").strip(),
-        parent_comment_id=parent_comment_id,
-        is_reply=is_reply,
-        note_type=str(note.get("type") or "").strip(),
-        file_path=file_path,
-        line=line,
-        start_line=start_line,
-        commit_sha=commit_sha,
-        has_suggestion=has_suggestion,
-    )
-
-
-def _format_v4_note_body(note: dict[str, object]) -> str:
-    body = str(note.get("body") or "").strip()
-    suggestions = note.get("suggestions")
-    if not isinstance(suggestions, list) or not suggestions:
-        return body
-    blocks: list[str] = []
-    if body:
-        blocks.append(body)
-    for item in suggestions:
-        if not isinstance(item, dict):
-            continue
-        suggested = str(item.get("to") or item.get("from") or "").strip()
-        if not suggested:
-            continue
-        blocks.append(f"```suggestion\n{suggested}\n```")
-    return "\n\n".join(blocks)
-
-
-def _comment_author_fields(raw: object | None) -> tuple[str, str]:
-    if raw is None:
-        return "", ""
-    if isinstance(raw, str):
-        return raw.strip(), ""
-    if isinstance(raw, dict):
-        username = ""
-        for key in ("username", "name", "login"):
-            value = raw.get(key)
-            if value:
-                username = str(value).strip()
-                break
-        user_id = raw.get("id")
-        return username, str(user_id).strip() if user_id is not None else ""
-    username = ""
-    for attr in ("username", "name", "login"):
-        value = getattr(raw, attr, None)
-        if value:
-            username = str(value).strip()
-            break
-    user_id = getattr(raw, "id", None)
-    return username, str(user_id).strip() if user_id is not None else ""
-
-
-def _comment_author(raw: object | None) -> str:
-    username, _ = _comment_author_fields(raw)
-    return username
 
 
 def _pull_state(pull: object) -> str:
@@ -966,8 +647,3 @@ def _is_gitcode_open(state: str) -> bool:
 def _terminal_labels(labels: list[str]) -> tuple[str, ...]:
     terminal = [label for label in labels if label in {"ci-successful", "ci-failed", "ci-running"}]
     return tuple(terminal)
-
-
-def _is_issue_not_found(exc: Exception) -> bool:
-    text = str(exc).lower()
-    return "404" in text and ("issue not found" in text or "not found" in text)

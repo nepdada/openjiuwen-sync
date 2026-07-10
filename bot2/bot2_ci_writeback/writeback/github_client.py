@@ -10,6 +10,25 @@ from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
 
+def _log_github_response_error(
+    response: httpx.Response,
+    *,
+    context: str,
+    github_repo: str,
+    github_pr: int,
+) -> None:
+    if response.status_code not in {403, 422}:
+        return
+    try:
+        detail = response.json()
+    except Exception:
+        detail = response.text
+    log(
+        "bot2",
+        f"github {context} {response.status_code} {github_repo}#{github_pr}: {detail}",
+    )
+
+
 class GitHubWritebackClient:
     def __init__(self, token: str, *, timeout: float = 60.0) -> None:
         self._http = httpx.Client(
@@ -74,6 +93,27 @@ class GitHubWritebackClient:
         sha = head.get("sha")
         return normalize_sha(str(sha)) if sha else None
 
+    def get_pull_file_patch(self, github_repo: str, github_pr: int, path: str) -> str:
+        owner, repo = self.split_repo(github_repo)
+        page = 1
+        while True:
+            response = self._http.get(
+                f"/repos/{owner}/{repo}/pulls/{github_pr}/files",
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list) or not batch:
+                return ""
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("filename") or "") == path:
+                    return str(item.get("patch") or "")
+            if len(batch) < 100:
+                return ""
+            page += 1
+
     def create_pr_comment(
         self,
         github_repo: str,
@@ -110,9 +150,13 @@ class GitHubWritebackClient:
         line: int,
         start_line: int = 0,
         in_reply_to: Optional[int] = None,
+        side: str = "RIGHT",
     ) -> int:
         owner, repo = self.split_repo(github_repo)
         payload: dict[str, Any] = {"body": body}
+        resolved_side = (side or "RIGHT").strip().upper()
+        if resolved_side not in {"LEFT", "RIGHT"}:
+            resolved_side = "RIGHT"
         if in_reply_to is not None:
             payload["in_reply_to"] = in_reply_to
         else:
@@ -121,12 +165,12 @@ class GitHubWritebackClient:
                     "commit_id": commit_id,
                     "path": path,
                     "line": line,
-                    "side": "RIGHT",
+                    "side": resolved_side,
                 }
             )
             if start_line and start_line < line:
                 payload["start_line"] = start_line
-                payload["start_side"] = "RIGHT"
+                payload["start_side"] = resolved_side
         response = self._http.post(
             f"/repos/{owner}/{repo}/pulls/{github_pr}/comments",
             json=payload,
@@ -136,6 +180,13 @@ class GitHubWritebackClient:
                 "bot2",
                 f"github review comment 403 {github_repo}#{github_pr}: token may lack "
                 f"pull-request write permission on this repo, or org SSO authorization is missing",
+            )
+        if response.status_code == 422:
+            _log_github_response_error(
+                response,
+                context="review comment",
+                github_repo=github_repo,
+                github_pr=github_pr,
             )
         response.raise_for_status()
         return int(response.json()["id"])

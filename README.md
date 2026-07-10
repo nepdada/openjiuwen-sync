@@ -4,11 +4,11 @@ GitHub ↔ GitCode 镜像同步流水线：三个 bot 协同完成 PR 镜像、C
 
 | Bot | 目录 | 职责 |
 |-----|------|------|
-| Bot 0 | [`bot0/`](bot0/) | GitCode MR 合入 → 同步 target branch 到 GitHub |
+| Bot 0 | [`bot0/`](bot0/) | GitCode MR 合入 → GitHub 分支同步；镜像 MR 收尾；**原生 MR** 可导出 GitHub PR + 评论同步 |
 | Bot 1 | [`bot1/`](bot1/) | GitHub PR → GitCode 镜像 MR + CI |
-| Bot 2 | [`bot2/`](bot2/) | GitCode CI 结果 → GitHub PR 评论/标签回写 |
+| Bot 2 | [`bot2/`](bot2/) | GitCode CI 结果 → GitHub PR 评论/标签；镜像 MR 评论同步 |
 
-共享配置与工具见 [`shared/`](shared/)。更完整的技术说明见 [`PIPELINE-TECHNICAL-REPORT.md`](PIPELINE-TECHNICAL-REPORT.md)。
+共享配置与工具见 [`shared/`](shared/)（含 [`shared/gitcode_comments/`](shared/gitcode_comments/)，Bot 0 / Bot 2 评论过滤共用）。更完整的技术说明见 [`PIPELINE-TECHNICAL-REPORT.md`](PIPELINE-TECHNICAL-REPORT.md)。
 
 ## 部署
 

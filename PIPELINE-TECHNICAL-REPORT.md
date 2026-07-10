@@ -211,6 +211,10 @@ Production runs in **poll mode** (`python -m bot2_ci_writeback poll`, default in
    - **Deduplication**: a persistent dedup key prevents re-posting the same result.
 5. **Cleanup** (optional, `BOT2_ENABLE_CLEANUP=true`): after a successful writeback, close
    the mirror MR and delete its branch.
+6. **Incremental comment sync** (when enabled in scanner/processor): non-CI discussion
+   comments on mirror MRs are filtered via **`shared/gitcode_comments/`**
+   (`BOT2_COMMENT_SYNC_MODE`: blacklist/whitelist) and posted to the linked GitHub PR.
+   Bot 0 does **not** sync comments for mirror MRs.
 
 Bot 2 also flips GitCode-side CLA labels on mirror MRs (`cla_labels.py`) during polling.
 
@@ -242,46 +246,78 @@ Bot 0 supports both a **GitCode merge webhook** (`serve`, `POST /webhook` or
 `/gitcode/webhook`) and a **poll mode** (`poll`, scanning recently merged MRs). It reacts
 to a **GitCode MR/PR being merged**.
 
+### Two merge paths
+
+After parsing the merge event (`merge_request_id`, `target_branch`, `merge_commit_sha`),
+Bot 0 branches on whether the GitCode MR carries **Bot 1 mirror metadata**
+(`<!-- bot1-mirror-meta -->` in the description):
+
+| Path | Detection | GitHub PR actions | Comment sync |
+|------|-----------|-------------------|--------------|
+| **Mirror MR** | Bot 1 metadata present | Merge or close linked GitHub PR + label | **Bot 2** (not Bot 0) |
+| **Native GitCode MR** | No metadata + `BOT0_EXPORT_GITCODE_NATIVE_PR=true` | Export fork branch → create PR → merge → optional fork branch delete | **Bot 0** background worker (optional) |
+
+Both paths always run **code sync** (GitCode `target_branch` → GitHub same branch, force-push
+by default).
+
 ### Core flow (`handler.py::handle`)
 
-1. Parse the merge event: repository, `merge_request_id`, `target_branch`,
-   `merge_commit_sha`.
-2. **Idempotency check** — dedup key `repo:mr_id:merge_sha`.
-3. **Resolve the GitHub PR** from the merged GitCode MR's metadata block
-   (`_load_github_mirror_ref`, falling back to the GitCode API).
-4. **(Optional, merge mode) merge the GitHub PR first** — if
-   `BOT0_MERGE_GITHUB_PR=true`, Bot 0 merges the linked GitHub PR before pushing.
-5. **Sync code** — `git fetch gitcode <target_branch>` → `reset --hard` →
-   `git push github <target_branch>` (force-push by default, `BOT0_FORCE_PUSH=true`). This
-   makes the GitHub branch match the merged GitCode tip.
-6. **Finalize the GitHub PR**:
-   - **Default (close mode, `BOT0_MERGE_GITHUB_PR=false`)**: comment → **close** the PR (if
-     still open) → add the `merged` label.
-   - **Merge mode (`BOT0_MERGE_GITHUB_PR=true`)**: the PR was already merged in step 4, so
-     Bot 0 only comments and labels (it does **not** close).
-7. Native GitCode PRs without Bot 1 metadata are code-synced only (no GitHub PR actions).
+1. **Idempotency** — dedup key `repo:mr_id:merge_sha`.
+2. **Per-repo serial queue** (`repo_queue.py`) — same GitCode repo processes merges
+   sequentially; different repos may run in parallel.
+3. **Mirror MR** (`_load_github_mirror_ref`):
+   - If `BOT0_MERGE_GITHUB_PR=true`, merge the linked GitHub PR **before** push.
+   - Code sync: `git fetch gitcode <target>` → `reset --hard` → `git push github <target>`.
+   - Post-sync: comment + `merged` label; close PR if still open (close mode).
+4. **Native MR** (`native_pr_exporter.py`, when enabled):
+   - Push export branch to **GitHub fork** (`GITHUB_FORK_TOKEN` for personal forks).
+   - Default push SHA is **MR head** (`resolve_export_push_sha`); falls back to
+     `merge_commit_sha` when head is already in base (avoids empty PR / extra merge commit).
+   - Create upstream PR, merge via GitHub API (`BOT0_NATIVE_PR_MERGE_METHOD`).
+   - Optionally delete fork export branch (`BOT0_DELETE_EXPORTED_BRANCH_AFTER_MERGE`).
+   - Export failure is **non-fatal** by default (`BOT0_EXPORT_NATIVE_PR_NON_FATAL=true`).
+   - Enqueue **comment sync job** only for this path (not mirror MRs).
+5. **Code sync** runs for both paths (native export may run before or in parallel with sync
+   depending on config; merge finalization is non-fatal on API errors).
 
-### Merge method with fallback
+### GitHub merge method with fallback (mirror + native export PR)
 
 `github_client.py::merge_pull_request` **always tries `merge` first**, and on `405`/`422`
 (e.g. repo disallows merge commits, or "this branch can't be rebased") **falls back to
-`BOT0_GITHUB_PR_MERGE_METHOD`** (`squash` or `rebase`). The method that actually succeeded
-is logged, e.g. `merged github PR ...#15 (method=squash)`. A `405` that turns out to be
-"already merged" is treated as success.
+`BOT0_GITHUB_PR_MERGE_METHOD`** (mirror) or configured native method. A `405` that turns out
+to be "already merged" is treated as success.
 
 > Note: Merge/close failures are **non-fatal** — Bot 0 logs a WARN and still completes the
 > code sync. Code consistency (force-push from GitCode) is prioritized over PR state.
 
+### GitCode squash vs merge commit
+
+Bot 0 **does not currently read** how GitCode merged the MR (squash / merge / rebase).
+`MergeEvent` only carries `merge_commit_sha` and branch fields. The GitCode REST API returns
+`squash: bool` on `PullRequest` after merge; webhook `object_attributes` may include similar
+fields, but Bot 0 does not parse them yet. Native export pushes **MR head** by default so
+GitHub PR commits align with GitCode MR commits; squash merges on GitCode collapse history
+and are not specially handled.
+
+### Background comment sync (`comment_sync/`)
+
+When `BOT0_COMMENT_SYNC_ENABLED=true`, a worker polls GitCode MR comments and posts them to
+the exported GitHub PR. Filtering uses **`shared/gitcode_comments/`** (same denylist/allowlist
+as Bot 2). `BOT0_COMMENT_SYNC_TRANSPORT_FILTERS=true` (default) adds Bot0-specific skips
+(issue comments, system messages, bot authors); set `false` to use only shared rules.
+
 ### State
 
-`StateStore` at `BOT0_DATA_DIR` (K8s PVC): processed dedup records keyed by
-`repo:mr_id:merge_sha`, plus a per-repo Git working directory for fetch/push.
+`StateStore` at `BOT0_DATA_DIR` (K8s PVC): processed dedup records, comment-sync job queue,
+plus a per-repo Git working directory for fetch/push.
 
 ### Reliability
 
 - **Push retry** (`BOT0_PUSH_RETRY_ATTEMPTS`) on transient git errors.
 - **GitHub API retry** (`BOT0_API_RETRY_ATTEMPTS`) on transient errors for
   comment/label/merge/close, via `shared/retry.retry_call`.
+- **Fork operations** use `GITHUB_FORK_TOKEN` / `GITHUB_FORK_TOKEN_FILE` when set (required
+  for deleting branches on personal fork repos).
 - Bot 0 does **not** currently rotate `GITHUB_POLL_TOKENS` (single-token retry).
 
 ---
@@ -312,13 +348,18 @@ Contributor opens GitHub PR #123 (agent-core, base=main)
         │
         ▼  human/automation merges the GitCode MR
         ▼  Bot 0 (webhook or poll on GitCode merge)
-   resolve GitHub PR #123 from merged MR metadata
-   (merge mode) merge PR #123  [try merge → fallback squash]
-   git push merged target branch  GitCode → GitHub main
-   comment + label 'merged'  (+ close if in close mode)
+   mirror MR? ──yes──► resolve GitHub PR #123 from metadata
+   │                    (merge mode) merge PR #123  [try merge → fallback]
+   │                    git push target branch  GitCode → GitHub main
+   │                    comment + label 'merged'  (+ close if close mode)
+   │
+   └── native MR + export enabled ──► push head to fork → GitHub export PR
+                                        merge export PR → delete fork branch (opt)
+                                        git push target branch
+                                        enqueue comment sync (opt, Bot0 worker)
         │
         ▼
-   GitHub PR #123 closed/merged; GitHub main == GitCode main
+   GitHub main == GitCode main; mirror PR closed/merged; native export PR merged
 ```
 
 If the PR is **updated** while CI is running, Bot 1 creates a **new** mirror branch/MR for
@@ -352,7 +393,8 @@ Shared conventions:
   vars alone is insufficient for behavior implemented in code.
 
 Shared libraries live at repo root: `shared/` (config, retry, logging, mirror map,
-GitHub/GitCode helpers) and `GitCode-API/` (GitCode SDK).
+GitHub/GitCode helpers, **`gitcode_comments/`** — comment sync rules shared by Bot 0 and
+Bot 2) and `GitCode-API/` (GitCode SDK).
 
 ---
 
@@ -362,9 +404,10 @@ GitHub/GitCode helpers) and `GitCode-API/` (GitCode SDK).
 |-----------|-------|-------|-------|
 | Event/result dedup | `repo:mr_id:merge_sha` | delivery id + `head_sha` | dedup set on result |
 | In-request retry | push + API (`retry_call`) | `call_github_with_retry` | `retry_call` |
-| Cross-cycle retry | next poll (merged scan) | pending queue + active scan | **pending queue** |
+| Cross-cycle retry | comment-sync worker + poll | pending queue + active scan | **pending queue** |
 | Token rotation | ✗ (single token) | ✓ `GITHUB_POLL_TOKENS` | ✗ (single token) |
-| Persistent state | processed records | snapshots + pending | dedup + pending |
+| Persistent state | processed + comment jobs | snapshots + pending | dedup + pending |
+| Per-repo serialization | ✓ `repo_queue` | — | — |
 
 Key idempotency guarantees:
 
@@ -431,9 +474,16 @@ Bot 0:
 
 - `BOT0_FORCE_PUSH` (true).
 - `BOT0_MERGE_GITHUB_PR` (false = close mode; true = merge mode).
-- `BOT0_GITHUB_PR_MERGE_METHOD` (fallback method after plain `merge` fails: `squash`/`rebase`).
+- `BOT0_GITHUB_PR_MERGE_METHOD` (fallback after plain `merge` fails: `squash`/`rebase`).
+- `BOT0_EXPORT_GITCODE_NATIVE_PR` (false), `BOT0_NATIVE_PR_MERGE_METHOD` (merge).
+- `BOT0_DELETE_EXPORTED_BRANCH_AFTER_MERGE` (true), `GITHUB_FORK_TOKEN(_FILE)`.
+- `BOT0_COMMENT_SYNC_ENABLED` (false), `BOT0_COMMENT_SYNC_TRANSPORT_FILTERS` (true).
 - `BOT0_MERGED_LABEL` (`merged`), `BOT0_PUSH_RETRY_ATTEMPTS` (3), `BOT0_API_RETRY_ATTEMPTS` (3).
 - `BOT0_DATA_DIR=/data/bot0`, `GITCODE_WEBHOOK_SECRET`.
+
+Bot 2 (comment rules shared with Bot 0):
+
+- `BOT2_COMMENT_SYNC_MODE` (`blacklist` / `whitelist`) — same rule module as Bot 0 comment sync.
 
 ---
 

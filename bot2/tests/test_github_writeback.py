@@ -1,6 +1,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
+
 from bot2_ci_writeback.models.ci_state import CIStatus
 from bot2_ci_writeback.models.writeback import WritebackPayload
 from bot2_ci_writeback.writeback.comment import META_START
@@ -32,8 +34,91 @@ def test_writeback_posts_review_comment_when_requested() -> None:
 
     client.create_pr_comment.assert_not_called()
     client.create_pull_review_comment.assert_called_once()
+    kwargs = client.create_pull_review_comment.call_args.kwargs
+    assert kwargs["commit_id"] == "abc1234567890abcdef1234567890abcdef12345678"
     assert result.comment_kind == "review"
     assert result.comment_id == 42
+
+
+def test_writeback_falls_back_to_issue_comment_on_review_422() -> None:
+    client = MagicMock()
+    request = httpx.Request(
+        "POST",
+        "https://api.github.com/repos/acme/demo/pulls/1/comments",
+    )
+    review_error = httpx.HTTPStatusError(
+        "422",
+        request=request,
+        response=httpx.Response(
+            422,
+            request=request,
+            json={
+                "message": "Validation Failed",
+                "errors": [{"resource": "PullRequestReview", "code": "invalid"}],
+            },
+        ),
+    )
+    client.create_pull_review_comment.side_effect = review_error
+    client.create_pr_comment.return_value = 77
+    client.add_labels.return_value = []
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    result = service.writeback(
+        WritebackPayload(
+            github_repo="acme/demo",
+            github_pr=1,
+            head_sha="abc1234567890abcdef1234567890abcdef12345678",
+            status=CIStatus.UNKNOWN,
+            comment_body="diff note on missing line",
+            gitcode_comment_id="178963856",
+            use_review_comment=True,
+            review_path="openjiuwen/foo.py",
+            review_line=42,
+            review_commit_sha="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        )
+    )
+
+    client.create_pull_review_comment.assert_called_once()
+    client.create_pr_comment.assert_called_once()
+    assert client.create_pr_comment.call_args.kwargs.get("in_reply_to") is None
+    assert result.comment_kind == "issue"
+    assert result.comment_id == 77
+
+
+def test_writeback_falls_back_to_issue_reply_when_review_reply_422() -> None:
+    client = MagicMock()
+    request = httpx.Request(
+        "POST",
+        "https://api.github.com/repos/acme/demo/pulls/1/comments",
+    )
+    review_error = httpx.HTTPStatusError(
+        "422",
+        request=request,
+        response=httpx.Response(422, request=request, json={"message": "Validation Failed"}),
+    )
+    client.create_pull_review_comment.side_effect = review_error
+    client.create_pr_comment.return_value = 88
+    client.add_labels.return_value = []
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    result = service.writeback(
+        WritebackPayload(
+            github_repo="acme/demo",
+            github_pr=1,
+            head_sha="abc1234567890abcdef1234567890abcdef12345678",
+            status=CIStatus.UNKNOWN,
+            comment_body="thread reply",
+            gitcode_comment_id="178729877",
+            use_review_comment=True,
+            in_reply_to=9001,
+            review_path="src/foo.py",
+            review_line=10,
+        )
+    )
+
+    assert client.create_pr_comment.call_args.kwargs["in_reply_to"] == 9001
+    assert result.comment_kind == "issue"
+    assert result.comment_id == 88
 
 
 def test_writeback_posts_gitcode_comment_verbatim() -> None:

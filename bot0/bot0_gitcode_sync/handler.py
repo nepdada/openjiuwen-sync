@@ -11,12 +11,14 @@ from typing import Optional
 from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeHTTPStatusError
 
+from bot0_gitcode_sync.comment_sync.enqueue import enqueue_comment_sync_job_safe
 from bot0_gitcode_sync.config import Bot0Config
 from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
 from bot0_gitcode_sync.github_client import MERGE_COMMENT_BODY, GitHubSyncClient
 from bot0_gitcode_sync.metadata import GitHubMirrorRef, parse_github_mirror_ref
 from bot0_gitcode_sync.models.events import MergeEvent
 from bot0_gitcode_sync.models import SyncResult
+from bot0_gitcode_sync.native_pr_exporter import NativeExportResult, NativePrExporter
 from bot0_gitcode_sync.state import StateStore
 from bot0_gitcode_sync.state.store import SyncRecord
 from shared.logging.console import log
@@ -97,6 +99,19 @@ class MergeEventHandler:
 
         mirror_ref = self._load_github_mirror_ref(event)
         github_pr = mirror_ref.github_pr if mirror_ref else None
+        export_result: NativeExportResult | None = None
+
+        if (
+            not mirror_ref
+            and self._config.export_gitcode_native_pr
+        ):
+            export_result = self._try_export_native_pr(
+                event=event,
+                github_repo=github_repo,
+                target=target,
+            )
+            if export_result and export_result.github_pr_number:
+                github_pr = export_result.github_pr_number
 
         if (
             mirror_ref
@@ -118,6 +133,23 @@ class MergeEventHandler:
 
         if mirror_ref:
             self._post_sync_github_actions(mirror_ref)
+        elif export_result is not None:
+            NativePrExporter(
+                self._config,
+                self._store,
+                gitcode=self._gitcode,
+                github=self._github,
+            ).post_sync_actions(github_repo, export_result)
+
+        # Bot2 syncs comments for Bot1 mirror MRs; Bot0 only syncs native GitCode MR exports.
+        if export_result and export_result.github_pr_number:
+            enqueue_comment_sync_job_safe(
+                self._store,
+                self._config,
+                event=event,
+                github_repo=github_repo,
+                github_pr=export_result.github_pr_number,
+            )
 
         duration = time.monotonic() - started
         processed_at = datetime.now(timezone.utc).isoformat()
@@ -183,6 +215,37 @@ class MergeEventHandler:
     def _repo_workdir(self, owner: str, repo: str) -> Path:
         safe = f"{owner}__{repo}".replace("/", "_")
         return self._config.git_workdir / safe
+
+    def _try_export_native_pr(
+        self,
+        event: MergeEvent,
+        *,
+        github_repo: str,
+        target,
+    ) -> NativeExportResult | None:
+        exporter = NativePrExporter(
+            self._config,
+            self._store,
+            gitcode=self._gitcode,
+            github=self._github,
+        )
+        try:
+            return exporter.export(
+                event,
+                github_repo=github_repo,
+                workdir=self._repo_workdir(event.gitcode_owner, event.gitcode_repo),
+                target=target,
+            )
+        except Exception:
+            log(
+                "bot0",
+                f"WARN: native export unexpected error "
+                f"gitcode_repo={event.gitcode_repo_full} gitcode_mr_id={event.merge_request_id}\n"
+                f"{traceback.format_exc()}",
+            )
+            if not self._config.export_native_pr_non_fatal:
+                raise
+            return None
 
     def _load_github_mirror_ref(self, event: MergeEvent) -> Optional[GitHubMirrorRef]:
         ref = self._mirror_ref_from_body(event.pr_description, event)

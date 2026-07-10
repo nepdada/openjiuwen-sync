@@ -16,6 +16,7 @@ class MergeEvent:
     merge_request_id: int
     target_branch: str
     merge_commit_sha: str
+    source_branch: str = ""
     pr_description: str = ""
     pr_lookup_numbers: tuple[int, ...] = ()
 
@@ -118,6 +119,21 @@ def _target_branch_from_attrs(attrs: dict[str, Any]) -> str:
     raise ValueError("target_branch missing from webhook payload")
 
 
+def _source_branch_from_attrs(attrs: dict[str, Any]) -> str:
+    branch = attrs.get("source_branch")
+    if branch:
+        text = str(branch).strip()
+        if ":" in text:
+            return text.rsplit(":", 1)[-1].strip()
+        return text
+    head = attrs.get("head") or {}
+    if isinstance(head, dict):
+        ref = head.get("ref")
+        if ref:
+            return str(ref).strip()
+    return ""
+
+
 def _is_merged_event(payload: dict[str, Any]) -> bool:
     object_kind = str(payload.get("object_kind") or payload.get("event_type") or "").lower()
     if object_kind in {"merge_request", "pull_request"}:
@@ -206,6 +222,25 @@ def _target_branch_from_pull(pull: object) -> str:
     raise ValueError("target_branch missing from gitcode pull")
 
 
+def _source_branch_from_pull_event(pull: object) -> str:
+    branch = _pull_field(pull, "source_branch")
+    if branch:
+        text = str(branch).strip()
+        if ":" in text:
+            return text.rsplit(":", 1)[-1].strip()
+        return text
+    head = _pull_field(pull, "head")
+    if isinstance(head, dict):
+        ref = head.get("ref")
+        if ref:
+            return str(ref).strip()
+    elif head is not None:
+        ref = _pull_field(head, "ref")
+        if ref:
+            return str(ref).strip()
+    return ""
+
+
 def _pr_description_from_pull(pull: object) -> str:
     for key in ("description", "body"):
         value = _pull_field(pull, key)
@@ -240,6 +275,7 @@ def merge_event_from_pull(
         merge_request_id=lookup_numbers[0],
         target_branch=_target_branch_from_pull(pull),
         merge_commit_sha=merge_sha,
+        source_branch=_source_branch_from_pull_event(pull),
         pr_description=_pr_description_from_pull(pull),
         pr_lookup_numbers=lookup_numbers,
     )
@@ -266,6 +302,7 @@ def parse_merge_event(payload: dict[str, Any], *, delivery_id: str = "") -> Opti
         merge_request_id=_mr_id_from_attrs(attrs),
         target_branch=_target_branch_from_attrs(attrs),
         merge_commit_sha=_merge_sha_from_attrs(attrs),
+        source_branch=_source_branch_from_attrs(attrs),
         pr_description=_pr_description_from_attrs(attrs),
         pr_lookup_numbers=_mr_lookup_numbers(attrs),
     )

@@ -47,6 +47,8 @@ def test_clear_probe_comment_record(tmp_path: Path) -> None:
     assert "100" not in store.get_synced_comment_ids(sync_key)
     assert store.get_github_comment_id(sync_key, "100") is None
     assert not store.is_duplicate(payload)
+    reloaded = StateStore(tmp_path / "probe.json")
+    assert "100" not in reloaded.get_synced_comment_ids(sync_key)
 
 
 def test_undo_probe_comments_deletes_github_and_clears_state(tmp_path: Path) -> None:

@@ -16,9 +16,12 @@ from shared.config import (
     first_existing_file,
     load_env_file_into_os,
     load_mirror_map,
+    parse_env_bool,
     read_token_file,
     resolve_env_file,
+    resolve_github_fork_token,
 )
+from shared.gitcode_comments.rules import SYNC_MODE_DENYLIST, normalize_sync_mode
 
 DEFAULT_BOT0_ENV_FILES = (
     "/opt/prowx-deploy/bot0.env",
@@ -34,6 +37,7 @@ DEFAULT_GITCODE_WEBHOOK_SECRET_FILES = (
 @dataclass(frozen=True)
 class Bot0Config:
     github_token: str
+    github_fork_token: str
     gitcode_token: str
     mirror_map: MirrorMap
     github_clone_url_template: str
@@ -53,6 +57,22 @@ class Bot0Config:
     github_pr_merge_method: str
     poll_interval_seconds: int
     poll_merged_limit: int
+    export_gitcode_native_pr: bool
+    native_pr_branch_prefix: str
+    native_pr_merge_method: str
+    export_native_pr_non_fatal: bool
+    native_pr_mirror_label: str
+    delete_exported_branch_after_merge: bool
+    comment_sync_enabled: bool
+    comment_sync_worker_enabled: bool
+    comment_sync_interval_seconds: int
+    comment_sync_batch_size: int
+    comment_sync_max_attempts: int
+    comment_sync_include_bot_comments: bool
+    comment_sync_skip_system_messages: bool
+    comment_sync_transport_filters: bool
+    comment_sync_marker: str
+    comment_sync_mode: str
 
     def gitcode_remote_url(self, target: MirrorTarget) -> str:
         return self.gitcode_clone_url_template.format(
@@ -65,6 +85,14 @@ class Bot0Config:
         owner, repo = github_repo.split("/", 1)
         return self.github_clone_url_template.format(
             token=self.github_token,
+            owner=owner,
+            repo=repo,
+        )
+
+    def github_fork_remote_url(self, github_fork_repo: str) -> str:
+        owner, repo = github_fork_repo.split("/", 1)
+        return self.github_clone_url_template.format(
+            token=self.github_fork_token,
             owner=owner,
             repo=repo,
         )
@@ -96,12 +124,12 @@ class Bot0Config:
                 return next(iter(self.mirror_map.entries))
         return None
 
+    def resolve_github_fork_repo(self, github_repo: str) -> Optional[str]:
+        return self.mirror_map.resolve_github_fork(github_repo)
+
 
 def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name, "").strip().lower()
-    if not raw:
-        return default
-    return raw in {"1", "true", "yes", "on"}
+    return parse_env_bool(os.getenv(name, ""), default=default)
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -176,6 +204,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
 
     return Bot0Config(
         github_token=github_token,
+        github_fork_token=resolve_github_fork_token(fallback=github_token),
         gitcode_token=gitcode_token,
         mirror_map=mirror_map,
         github_clone_url_template=os.getenv(
@@ -204,4 +233,41 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
         github_pr_merge_method=os.getenv("BOT0_GITHUB_PR_MERGE_METHOD", "merge").strip() or "merge",
         poll_interval_seconds=int(os.getenv("BOT0_POLL_INTERVAL_SECONDS", "60")),
         poll_merged_limit=int(os.getenv("BOT0_POLL_MERGED_LIMIT", "50")),
+        export_gitcode_native_pr=_env_bool("BOT0_EXPORT_GITCODE_NATIVE_PR", False),
+        native_pr_branch_prefix=os.getenv("BOT0_NATIVE_PR_BRANCH_PREFIX", "gitcode-mr-").strip()
+        or "gitcode-mr-",
+        native_pr_merge_method=os.getenv("BOT0_NATIVE_PR_MERGE_METHOD", "merge").strip() or "merge",
+        export_native_pr_non_fatal=_env_bool("BOT0_EXPORT_NATIVE_PR_NON_FATAL", True),
+        native_pr_mirror_label=os.getenv("BOT0_NATIVE_PR_MIRROR_LABEL", "gitcode-mirror").strip()
+        or "gitcode-mirror",
+        delete_exported_branch_after_merge=_env_bool(
+            "BOT0_DELETE_EXPORTED_BRANCH_AFTER_MERGE",
+            True,
+        ),
+        comment_sync_enabled=_env_bool("BOT0_COMMENT_SYNC_ENABLED", False),
+        comment_sync_worker_enabled=_env_bool("BOT0_COMMENT_SYNC_WORKER_ENABLED", True),
+        comment_sync_interval_seconds=int(os.getenv("BOT0_COMMENT_SYNC_INTERVAL_SECONDS", "60")),
+        comment_sync_batch_size=int(os.getenv("BOT0_COMMENT_SYNC_BATCH_SIZE", "20")),
+        comment_sync_max_attempts=int(os.getenv("BOT0_COMMENT_SYNC_MAX_ATTEMPTS", "20")),
+        comment_sync_include_bot_comments=_env_bool(
+            "BOT0_COMMENT_SYNC_INCLUDE_BOT_COMMENTS",
+            True,
+        ),
+        comment_sync_skip_system_messages=_env_bool(
+            "BOT0_COMMENT_SYNC_SKIP_SYSTEM_MESSAGES",
+            True,
+        ),
+        comment_sync_transport_filters=_env_bool(
+            "BOT0_COMMENT_SYNC_TRANSPORT_FILTERS",
+            True,
+        ),
+        comment_sync_marker=os.getenv(
+            "BOT0_COMMENT_SYNC_MARKER",
+            "<!-- bot0-gitcode-comment-sync -->",
+        ).strip()
+        or "<!-- bot0-gitcode-comment-sync -->",
+        comment_sync_mode=normalize_sync_mode(
+            os.getenv("BOT0_COMMENT_SYNC_MODE", "").strip()
+            or os.getenv("BOT2_COMMENT_SYNC_MODE", SYNC_MODE_DENYLIST),
+        ),
     )

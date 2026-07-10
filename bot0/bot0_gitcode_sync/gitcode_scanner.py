@@ -11,6 +11,7 @@ from bot0_gitcode_sync.config import Bot0Config
 from bot0_gitcode_sync.handler import MergeEventHandler
 from bot0_gitcode_sync.models.events import merge_event_from_pull
 from bot0_gitcode_sync.models.result import SyncResult
+from bot0_gitcode_sync.repo_queue import run_repo_merge
 from bot0_gitcode_sync.state import StateStore
 from shared.config.mirror_map import MirrorTarget
 from shared.logging.console import log
@@ -93,5 +94,10 @@ class GitCodeMergeScanner:
                 continue
             if store.is_processed(event.dedup_key):
                 continue
-            results.append(handler.handle(event))
+            results.append(
+                run_repo_merge(
+                    event.gitcode_repo_full,
+                    lambda event=event: handler.handle(event),
+                ),
+            )
         return results
