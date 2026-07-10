@@ -1,0 +1,34 @@
+{
+  "action": "opened",
+  "number": 456,
+  "pull_request": {
+    "number": 456,
+    "title": "Fork contribution",
+    "html_url": "https://github.com/acme/demo/pull/456",
+    "merged": false,
+    "user": { "login": "alice" },
+    "head": {
+      "sha": "fedcba9876543210fedcba9876543210fedcba98",
+      "ref": "alice-feature",
+      "repo": {
+        "full_name": "alice/demo",
+        "name": "demo",
+        "owner": { "login": "alice" }
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "2222222222222222222222222222222222222222",
+      "repo": {
+        "full_name": "acme/demo",
+        "name": "demo",
+        "owner": { "login": "acme" }
+      }
+    }
+  },
+  "repository": {
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" }
+  }
+}

@@ -1,0 +1,94 @@
+from pathlib import Path
+
+import pytest
+
+from shared.config.mirror_map import (
+    MirrorMap,
+    MirrorTarget,
+    load_mirror_map,
+    parse_mirror_map_raw,
+    parse_ci_mirror_from_prow,
+    parse_mirror_target,
+)
+
+
+def test_parse_mirror_map_raw() -> None:
+    raw = (
+        "openJiuwen-ai/test-sync:openJiuwen/test-sync "
+        "openJiuwen-ai/agent-core:openJiuwen/agent-core"
+    )
+    mapping = parse_mirror_map_raw(raw)
+    assert mapping["openJiuwen-ai/test-sync"] == MirrorTarget("openJiuwen", "test-sync")
+    assert mapping["openJiuwen-ai/agent-core"] == MirrorTarget("openJiuwen", "agent-core")
+
+
+def test_parse_mirror_map_raw_with_external_branch_repo() -> None:
+    raw = "openJiuwen-ai/test-sync:openJiuwen/test-sync@openJiuwen/bot1-ci-branches"
+    mapping = parse_mirror_map_raw(raw)
+    target = mapping["openJiuwen-ai/test-sync"]
+    assert target.full_name == "openJiuwen/test-sync"
+    assert target.branch_full_name == "openJiuwen/bot1-ci-branches"
+    assert target.uses_external_branch_repo is True
+
+
+def test_load_mirror_map_applies_global_branch_repo(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "BOT_MIRROR_MAP",
+        "openJiuwen-ai/test-sync:openJiuwen/test-sync",
+    )
+    monkeypatch.setenv("BOT1_MIRROR_BRANCH_REPO", "openJiuwen/bot1-ci-branches")
+    target = load_mirror_map().resolve("openJiuwen-ai/test-sync")
+    assert target.full_name == "openJiuwen/test-sync"
+    assert target.branch_full_name == "openJiuwen/bot1-ci-branches"
+
+
+def test_mirror_map_resolve_and_unique_targets() -> None:
+    mirror_map = MirrorMap(
+        entries={
+            "openJiuwen-ai/test-sync": MirrorTarget("openJiuwen", "test-sync"),
+            "openJiuwen-ai/agent-core": MirrorTarget("openJiuwen", "agent-core"),
+        }
+    )
+    assert mirror_map.resolve("openJiuwen-ai/test-sync").full_name == "openJiuwen/test-sync"
+    assert mirror_map.resolve("unknown/repo") is None
+    assert {t.full_name for t in mirror_map.unique_gitcode_targets()} == {
+        "openJiuwen/test-sync",
+        "openJiuwen/agent-core",
+    }
+
+
+def test_load_mirror_map_from_env(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "BOT_MIRROR_MAP",
+        "openJiuwen-ai/test-sync:openJiuwen/test-sync openJiuwen-ai/agent-core:openJiuwen/agent-core",
+    )
+    mirror_map = load_mirror_map()
+    assert mirror_map.default is None
+    assert mirror_map.resolve("openJiuwen-ai/agent-core") == MirrorTarget("openJiuwen", "agent-core")
+
+
+def test_load_mirror_map_legacy_single_target(monkeypatch) -> None:
+    monkeypatch.delenv("BOT_MIRROR_MAP", raising=False)
+    monkeypatch.setenv("GITCODE_OWNER", "openJiuwen")
+    monkeypatch.setenv("GITCODE_REPO", "test-sync")
+    mirror_map = load_mirror_map()
+    assert mirror_map.entries == {}
+    assert mirror_map.resolve("any/repo") == MirrorTarget("openJiuwen", "test-sync")
+
+
+def test_parse_ci_mirror_from_prow(tmp_path: Path) -> None:
+    prow = tmp_path / "config.yaml"
+    prow.write_text(
+        "org: openJiuwen-ai\n"
+        "ci_mirror:\n"
+        "  openJiuwen-ai/test-sync: openJiuwen/test-sync\n"
+        "  openJiuwen-ai/agent-core: openJiuwen/agent-core\n",
+        encoding="utf-8",
+    )
+    mapping = parse_ci_mirror_from_prow(prow)
+    assert mapping["openJiuwen-ai/test-sync"].gitcode_repo == "test-sync"
+
+
+def test_parse_mirror_target_invalid() -> None:
+    with pytest.raises(ValueError):
+        parse_mirror_target("bad-entry-without-slash")

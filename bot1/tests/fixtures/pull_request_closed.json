@@ -1,0 +1,22 @@
+{
+  "action": "closed",
+  "pull_request": {
+    "number": 123,
+    "title": "Add feature X",
+    "html_url": "https://github.com/acme/demo/pull/123",
+    "merged": true,
+    "head": {
+      "sha": "fedcba0987654321fedcba0987654321fedcba09",
+      "ref": "feature-x"
+    },
+    "base": {
+      "ref": "main",
+      "sha": "2222222222222222222222222222222222222222"
+    }
+  },
+  "repository": {
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" }
+  }
+}

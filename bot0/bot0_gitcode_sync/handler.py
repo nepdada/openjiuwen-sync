@@ -1,0 +1,397 @@
+"""Merge webhook handler: GitCode branch sync and optional GitHub PR cleanup."""
+
+from __future__ import annotations
+
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from gitcode_api import GitCode
+from gitcode_api._exceptions import GitCodeHTTPStatusError
+
+from bot0_gitcode_sync.config import Bot0Config
+from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
+from bot0_gitcode_sync.github_client import MERGE_COMMENT_BODY, GitHubSyncClient
+from bot0_gitcode_sync.metadata import GitHubMirrorRef, parse_github_mirror_ref
+from bot0_gitcode_sync.models.events import MergeEvent
+from bot0_gitcode_sync.models import SyncResult
+from bot0_gitcode_sync.state import StateStore
+from bot0_gitcode_sync.state.store import SyncRecord
+from shared.logging.console import log
+from shared.logging.notify import send_notification
+from shared.retry import is_transient_github_error, retry_call
+
+
+class MergeEventHandler:
+    def __init__(self, config: Bot0Config, store: StateStore) -> None:
+        self._config = config
+        self._store = store
+        self._gitcode = GitCode(api_key=config.gitcode_token)
+        self._github = GitHubSyncClient(config.github_token)
+
+    def close(self) -> None:
+        self._gitcode.close()
+        self._github.close()
+
+    def __enter__(self) -> "MergeEventHandler":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def handle(self, event: MergeEvent) -> SyncResult:
+        started = time.monotonic()
+        dedup_key = event.dedup_key
+
+        if self._store.is_processed(dedup_key):
+            existing = self._store.get_record(dedup_key)
+            log(
+                "bot0",
+                f"duplicate merge repo={event.gitcode_repo_full} "
+                f"mr={event.merge_request_id} sha={event.merge_commit_sha[:7]}",
+            )
+            return SyncResult(
+                skipped=True,
+                reason="already_processed",
+                gitcode_repo=event.gitcode_repo_full,
+                merge_request_id=event.merge_request_id,
+                target_branch=event.target_branch,
+                merge_commit_sha=event.merge_commit_sha,
+                github_push_sha=existing.github_push_sha if existing else "",
+                github_repo=existing.github_repo if existing else "",
+                github_pr=existing.github_pr if existing else None,
+                dedup_key=dedup_key,
+            )
+
+        github_repo = self._config.resolve_github_repo(event.gitcode_owner, event.gitcode_repo)
+        if not github_repo:
+            log(
+                "bot0",
+                f"no github mapping for gitcode repo {event.gitcode_repo_full}; skipping sync",
+            )
+            return SyncResult(
+                skipped=True,
+                reason="no_github_mapping",
+                gitcode_repo=event.gitcode_repo_full,
+                merge_request_id=event.merge_request_id,
+                target_branch=event.target_branch,
+                merge_commit_sha=event.merge_commit_sha,
+                dedup_key=dedup_key,
+                duration_seconds=time.monotonic() - started,
+            )
+
+        target = self._config.resolve_gitcode_target(event.gitcode_owner, event.gitcode_repo)
+        if target is None:
+            return SyncResult(
+                skipped=True,
+                reason="unknown_gitcode_repo",
+                gitcode_repo=event.gitcode_repo_full,
+                merge_request_id=event.merge_request_id,
+                target_branch=event.target_branch,
+                merge_commit_sha=event.merge_commit_sha,
+                dedup_key=dedup_key,
+                duration_seconds=time.monotonic() - started,
+            )
+
+        mirror_ref = self._load_github_mirror_ref(event)
+        github_pr = mirror_ref.github_pr if mirror_ref else None
+
+        if (
+            mirror_ref
+            and self._config.merge_github_pr
+            and not self._config.skip_git_sync
+        ):
+            self._merge_github_pr_if_open(mirror_ref)
+
+        github_push_sha = ""
+        if not self._config.skip_git_sync:
+            github_push_sha = self._sync_branch(
+                event=event,
+                github_repo=github_repo,
+                target=target,
+            )
+        else:
+            github_push_sha = event.merge_commit_sha
+            log("bot0", "BOT0_SKIP_GIT_SYNC=1; skipping git push")
+
+        if mirror_ref:
+            self._post_sync_github_actions(mirror_ref)
+
+        duration = time.monotonic() - started
+        processed_at = datetime.now(timezone.utc).isoformat()
+        self._store.mark_processed(
+            dedup_key,
+            SyncRecord(
+                repo=event.gitcode_repo_full,
+                mr_id=event.merge_request_id,
+                merge_sha=event.merge_commit_sha,
+                target_branch=event.target_branch,
+                github_push_sha=github_push_sha,
+                github_repo=github_repo,
+                github_pr=github_pr,
+                processed_at=processed_at,
+                duration_seconds=duration,
+            ),
+        )
+        self._store.save()
+
+        log(
+            "bot0",
+            f"sync complete repo={event.gitcode_repo_full} mr={event.merge_request_id} "
+            f"branch={event.target_branch} merge_sha={event.merge_commit_sha[:7]} "
+            f"github_push_sha={github_push_sha[:7]} github_pr={github_pr} "
+            f"duration={duration:.2f}s",
+        )
+
+        return SyncResult(
+            skipped=False,
+            reason="synced",
+            gitcode_repo=event.gitcode_repo_full,
+            merge_request_id=event.merge_request_id,
+            target_branch=event.target_branch,
+            merge_commit_sha=event.merge_commit_sha,
+            github_push_sha=github_push_sha,
+            github_repo=github_repo,
+            github_pr=github_pr,
+            duration_seconds=duration,
+            dedup_key=dedup_key,
+        )
+
+    def _sync_branch(self, *, event: MergeEvent, github_repo: str, target) -> str:
+        workdir = self._repo_workdir(event.gitcode_owner, event.gitcode_repo)
+        syncer = GitCodeToGitHubSync(
+            workdir=workdir,
+            github_remote_url=self._config.github_remote_url(github_repo),
+            gitcode_remote_url=self._config.gitcode_remote_url(target),
+        )
+
+        def _push() -> str:
+            return syncer.sync_branch(event.target_branch, force_push=self._config.force_push)
+
+        try:
+            return retry_call(
+                _push,
+                max_attempts=self._config.push_retry_attempts,
+                retry_on=(GitSyncError,),
+            )
+        except GitSyncError:
+            log("bot0", f"github push failed after retries\n{traceback.format_exc()}")
+            raise
+
+    def _repo_workdir(self, owner: str, repo: str) -> Path:
+        safe = f"{owner}__{repo}".replace("/", "_")
+        return self._config.git_workdir / safe
+
+    def _load_github_mirror_ref(self, event: MergeEvent) -> Optional[GitHubMirrorRef]:
+        ref = self._mirror_ref_from_body(event.pr_description, event)
+        if ref is not None:
+            log("bot0", f"resolved github PR from MR body mr={event.merge_request_id}")
+            return ref
+        return self._mirror_ref_from_api(event)
+
+    def _mirror_ref_from_body(
+        self,
+        body: Optional[str],
+        event: MergeEvent,
+    ) -> Optional[GitHubMirrorRef]:
+        ref = parse_github_mirror_ref(body)
+        if ref is None:
+            return None
+        return self._finalize_mirror_ref(ref, event)
+
+    def _finalize_mirror_ref(
+        self,
+        ref: GitHubMirrorRef,
+        event: MergeEvent,
+    ) -> GitHubMirrorRef:
+        if ref.github_repo:
+            return ref
+        resolved = self._config.resolve_github_repo(event.gitcode_owner, event.gitcode_repo)
+        if resolved:
+            return GitHubMirrorRef(github_pr=ref.github_pr, github_repo=resolved)
+        return ref
+
+    def _mirror_ref_from_api(self, event: MergeEvent) -> Optional[GitHubMirrorRef]:
+        lookup_numbers = event.pr_lookup_numbers or (event.merge_request_id,)
+        not_found: list[int] = []
+
+        for number in lookup_numbers:
+            try:
+                pull = self._gitcode.pulls.get(
+                    number=number,
+                    owner=event.gitcode_owner,
+                    repo=event.gitcode_repo,
+                )
+            except GitCodeHTTPStatusError as exc:
+                if exc.status_code == 404:
+                    not_found.append(number)
+                    continue
+                log(
+                    "bot0",
+                    f"failed to load gitcode PR #{number}\n{traceback.format_exc()}",
+                )
+                return None
+            except Exception:
+                log(
+                    "bot0",
+                    f"failed to load gitcode PR #{number}\n{traceback.format_exc()}",
+                )
+                return None
+
+            body = getattr(pull, "body", None) or getattr(pull, "description", None)
+            ref = self._mirror_ref_from_body(str(body or ""), event)
+            if ref is not None:
+                log("bot0", f"resolved github PR from API mr=#{number}")
+                return ref
+            return None
+
+        if not_found:
+            log(
+                "bot0",
+                f"gitcode PR not found for lookup ids {not_found} "
+                f"(repo={event.gitcode_repo_full}); skipping github PR actions",
+            )
+        return None
+
+    def _post_sync_github_actions(self, mirror_ref: GitHubMirrorRef) -> None:
+        self._comment_with_retry(mirror_ref)
+        if self._config.merge_github_pr:
+            self._add_merged_label_with_retry(mirror_ref)
+        else:
+            self._close_pr_if_open(mirror_ref)
+            self._add_merged_label_with_retry(mirror_ref)
+
+    def _merge_github_pr_if_open(self, mirror_ref: GitHubMirrorRef) -> None:
+        try:
+            if self._github.is_pr_merged(mirror_ref.github_repo, mirror_ref.github_pr):
+                log(
+                    "bot0",
+                    f"github PR {mirror_ref.github_repo}#{mirror_ref.github_pr} already merged",
+                )
+                return
+            if not self._github.is_pr_open(mirror_ref.github_repo, mirror_ref.github_pr):
+                log(
+                    "bot0",
+                    f"github PR {mirror_ref.github_repo}#{mirror_ref.github_pr} not open; skip merge",
+                )
+                return
+        except Exception:
+            log(
+                "bot0",
+                f"unable to read github PR state {mirror_ref.github_repo}#{mirror_ref.github_pr}\n"
+                f"{traceback.format_exc()}",
+            )
+            return
+
+        def _merge() -> str:
+            return self._github.merge_pull_request(
+                mirror_ref.github_repo,
+                mirror_ref.github_pr,
+                fallback_merge_method=self._config.github_pr_merge_method,
+            )
+
+        try:
+            merge_method = retry_call(
+                _merge,
+                max_attempts=self._config.api_retry_attempts,
+                should_retry=is_transient_github_error,
+            )
+            log(
+                "bot0",
+                f"merged github PR {mirror_ref.github_repo}#{mirror_ref.github_pr} "
+                f"(method={merge_method})",
+            )
+        except Exception as exc:
+            message = (
+                f"Bot0 failed to merge GitHub PR {mirror_ref.github_repo}#{mirror_ref.github_pr}: {exc}"
+            )
+            log("bot0", f"WARN: {message}\n{traceback.format_exc()}")
+            send_notification(message, subject="[Bot0] GitHub PR merge failed")
+
+    def _comment_with_retry(self, mirror_ref: GitHubMirrorRef) -> None:
+        def _comment() -> None:
+            self._github.create_pr_comment(
+                mirror_ref.github_repo,
+                mirror_ref.github_pr,
+                MERGE_COMMENT_BODY,
+            )
+
+        try:
+            retry_call(
+                _comment,
+                max_attempts=self._config.api_retry_attempts,
+                should_retry=is_transient_github_error,
+            )
+            log(
+                "bot0",
+                f"commented on github {mirror_ref.github_repo}#{mirror_ref.github_pr}",
+            )
+        except Exception:
+            log(
+                "bot0",
+                f"comment failed for {mirror_ref.github_repo}#{mirror_ref.github_pr}\n"
+                f"{traceback.format_exc()}",
+            )
+
+    def _add_merged_label_with_retry(self, mirror_ref: GitHubMirrorRef) -> None:
+        label = self._config.merged_label
+        if not label:
+            return
+
+        def _add() -> None:
+            self._github.add_labels(
+                mirror_ref.github_repo,
+                mirror_ref.github_pr,
+                [label],
+            )
+
+        try:
+            retry_call(
+                _add,
+                max_attempts=self._config.api_retry_attempts,
+                should_retry=is_transient_github_error,
+            )
+            log(
+                "bot0",
+                f"labeled {label!r} on github {mirror_ref.github_repo}#{mirror_ref.github_pr}",
+            )
+        except Exception:
+            log(
+                "bot0",
+                f"failed to add label {label!r} on "
+                f"{mirror_ref.github_repo}#{mirror_ref.github_pr}\n"
+                f"{traceback.format_exc()}",
+            )
+
+    def _close_pr_if_open(self, mirror_ref: GitHubMirrorRef) -> None:
+        try:
+            if not self._github.is_pr_open(mirror_ref.github_repo, mirror_ref.github_pr):
+                return
+        except Exception:
+            log(
+                "bot0",
+                f"unable to read github PR state {mirror_ref.github_repo}#{mirror_ref.github_pr}",
+            )
+            return
+
+        def _close() -> None:
+            self._github.close_pull_request(mirror_ref.github_repo, mirror_ref.github_pr)
+
+        try:
+            retry_call(
+                _close,
+                max_attempts=self._config.api_retry_attempts,
+                should_retry=is_transient_github_error,
+            )
+            log(
+                "bot0",
+                f"closed github PR {mirror_ref.github_repo}#{mirror_ref.github_pr}",
+            )
+        except Exception as exc:
+            message = (
+                f"Bot0 failed to close GitHub PR {mirror_ref.github_repo}#{mirror_ref.github_pr}: {exc}"
+            )
+            log("bot0", f"WARN: {message}\n{traceback.format_exc()}")
+            send_notification(message, subject="[Bot0] GitHub PR close failed")

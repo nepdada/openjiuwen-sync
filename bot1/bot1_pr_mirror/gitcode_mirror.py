@@ -1,0 +1,606 @@
+"""GitCode mirror branch / PR / CI operations."""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Mapping
+from typing import Optional
+
+from gitcode_api import GitCode
+from gitcode_api._exceptions import GitCodeAPIError
+
+from bot1_pr_mirror.metadata import build_mirror_body, build_mirror_meta_sync_comment, parse_mirror_body
+from bot1_pr_mirror.naming import mirror_pr_title
+from shared.logging.console import log
+from shared.utils.sha import normalize_sha
+
+GITCODE_CLA_YES_LABEL = "openJiuwen-cla/yes"
+GITHUB_MIRROR_LABEL = "github-mirror"
+_DUPLICATE_OPEN_MR_RE = re.compile(r"!(\d+)")
+
+
+def _pull_text(pull: object, *keys: str) -> str:
+    for key in keys:
+        value = getattr(pull, key, None)
+        if value:
+            return str(value)
+    getter = getattr(pull, "get", None)
+    if callable(getter):
+        for key in keys:
+            value = getter(key)
+            if value:
+                return str(value)
+    return ""
+
+
+def parse_duplicate_open_mr_number(exc: GitCodeAPIError) -> Optional[int]:
+    """Extract MR number from GitCode duplicate-open-MR errors (e.g. ``!34``)."""
+    if exc.status_code not in {409, 422}:
+        return None
+    candidates = [str(exc)]
+    payload = exc.payload
+    if isinstance(payload, dict):
+        candidates.append(str(payload.get("error_message") or ""))
+    if not any("already exists" in text.lower() for text in candidates):
+        return None
+    for text in candidates:
+        match = _DUPLICATE_OPEN_MR_RE.search(text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def is_missing_mirror_branch_error(exc: GitCodeAPIError) -> bool:
+    """True when GitCode MR create fails because the fork mirror branch is absent."""
+    if exc.status_code != 404:
+        return False
+    candidates = [str(exc)]
+    payload = exc.payload
+    if isinstance(payload, dict):
+        candidates.append(str(payload.get("error_message") or ""))
+    for text in candidates:
+        lowered = text.lower()
+        if "can not find the branch" in lowered or "cannot find the branch" in lowered:
+            return True
+    return False
+
+
+def _pull_attr(pull: object, key: str):
+    data = getattr(pull, "data", None)
+    if isinstance(data, dict):
+        return data.get(key)
+    if isinstance(pull, Mapping):
+        return pull.get(key)
+    return getattr(pull, key, None)
+
+
+def _field_is_set(value: object) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str) and not value.strip():
+        return False
+    return bool(value)
+
+
+def _user_login(user: object) -> str:
+    for attr in ("login", "username", "name"):
+        value = getattr(user, attr, None)
+        if value:
+            return str(value).strip()
+    return ""
+
+
+def _branch_name_from_ref(branch_ref: str) -> str:
+    text = (branch_ref or "").strip()
+    if ":" in text:
+        return text.split(":", 1)[1]
+    return text
+
+
+class GitCodeMirrorService:
+    def __init__(
+        self,
+        client: GitCode,
+        *,
+        branch_client: GitCode | None = None,
+        mr_owner: str,
+        mr_repo: str,
+        branch_owner: str,
+        branch_repo: str,
+        codearts_test_env: str,
+        gitcode_testers: tuple[str, ...] = (),
+    ) -> None:
+        self._client = client
+        self._branch_client = branch_client or client
+        self._mr_owner = mr_owner
+        self._mr_repo = mr_repo
+        self._branch_owner = branch_owner
+        self._branch_repo = branch_repo
+        self._test_env = codearts_test_env
+        self._configured_testers = gitcode_testers
+        self._tester_logins_cache: list[str] = []
+
+    @property
+    def _uses_external_branch_repo(self) -> bool:
+        return (self._branch_owner, self._branch_repo) != (self._mr_owner, self._mr_repo)
+
+    def list_open_mirror_prs(self, *, github_pr: int) -> list[tuple[int, str, str]]:
+        """Return open mirror PRs as ``(number, source_branch, head_sha)``."""
+        pulls = self._client.pulls.list(
+            owner=self._mr_owner,
+            repo=self._mr_repo,
+            state="open",
+            per_page=100,
+        )
+        if not isinstance(pulls, list):
+            return []
+
+        matches: list[tuple[int, str, str]] = []
+        for pull in pulls:
+            body = _pull_text(pull, "body", "description")
+            meta = parse_mirror_body(body)
+            if meta is None or meta.github_pr != github_pr:
+                continue
+            number = getattr(pull, "number", None) or getattr(pull, "iid", None)
+            if number is None:
+                continue
+            branch = str(getattr(pull, "source_branch", None) or meta.head_sha)
+            matches.append((int(number), branch, meta.head_sha))
+        return matches
+
+    def find_open_mirror_pr(
+        self,
+        *,
+        github_pr: int,
+        mirror_branch: str,
+    ) -> Optional[int]:
+        for number, branch, _sha in self.list_open_mirror_prs(github_pr=github_pr):
+            if _branch_name_from_ref(branch) == mirror_branch:
+                return number
+        return self._find_open_mirror_pr_by_branch(mirror_branch=mirror_branch)
+
+    def resolve_open_mirror_pr(
+        self,
+        *,
+        github_pr: int,
+        mirror_branch: str,
+        state_pr_number: Optional[int] = None,
+    ) -> Optional[int]:
+        """Find an open mirror MR by metadata, branch name, or bot1 state."""
+        found = self.find_open_mirror_pr(github_pr=github_pr, mirror_branch=mirror_branch)
+        if found is not None:
+            return found
+        if state_pr_number and self.is_mirror_pr_open(state_pr_number):
+            log(
+                "bot1",
+                f"reuse mirror PR #{state_pr_number} from state for github_pr={github_pr} "
+                f"(metadata scan missed)",
+            )
+            return state_pr_number
+        return None
+
+    def _find_open_mirror_pr_by_branch(self, *, mirror_branch: str) -> Optional[int]:
+        """Match open MRs by source branch when description metadata is missing."""
+        pulls = self._client.pulls.list(
+            owner=self._mr_owner,
+            repo=self._mr_repo,
+            state="open",
+            per_page=100,
+        )
+        if not isinstance(pulls, list):
+            return None
+
+        expected_refs = {mirror_branch}
+        if self._uses_external_branch_repo:
+            expected_refs.add(f"{self._branch_owner}:{mirror_branch}")
+
+        for pull in pulls:
+            raw_branch = str(getattr(pull, "source_branch", None) or "")
+            branch = _branch_name_from_ref(raw_branch)
+            if raw_branch not in expected_refs and branch != mirror_branch:
+                continue
+            number = getattr(pull, "number", None) or getattr(pull, "iid", None)
+            if number is None:
+                continue
+            if self.is_mirror_pr_open(int(number)):
+                log(
+                    "bot1",
+                    f"found open mirror PR #{number} by branch {raw_branch or mirror_branch} "
+                    f"(metadata scan missed)",
+                )
+                return int(number)
+        return None
+
+    def is_mirror_pr_open(self, pr_number: int) -> bool:
+        try:
+            pull = self._client.pulls.get(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+        except GitCodeAPIError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+
+        if isinstance(pull, dict):
+            state = str(pull.get("state") or "").strip().lower()
+            merged_at = pull.get("merged_at")
+            merged_flag = pull.get("merged")
+        else:
+            state = str(_pull_attr(pull, "state") or "").strip().lower()
+            merged_at = _pull_attr(pull, "merged_at")
+            merged_flag = _pull_attr(pull, "merged")
+
+        if _field_is_set(merged_at) or merged_flag in {True, 1, "1", "true"}:
+            return False
+        if state in {"merged", "merge", "closed", "close"}:
+            return False
+        return state in {"", "open", "opened", "active", "locked"}
+
+    def _mirror_pr_fields(
+        self,
+        *,
+        mirror_branch: str,
+        github_pr: int,
+        head_repo: str,
+        head_ref: str,
+        head_sha: str,
+        base_repo: str,
+        base_ref: str,
+        base_sha: str,
+        github_pr_title: str,
+        github_pr_url: str,
+        github_user: str = "",
+    ) -> tuple[str, str]:
+        extra_parts = [part for part in (github_pr_title, github_pr_url) if part and part.strip()]
+        body = build_mirror_body(
+            github_pr=github_pr,
+            head_repo=head_repo,
+            head_ref=head_ref,
+            head_sha=head_sha,
+            base_repo=base_repo,
+            base_ref=base_ref,
+            base_sha=base_sha,
+            github_user=github_user,
+            extra="GitHub PR: " + " — ".join(extra_parts) if extra_parts else "",
+        )
+        title = mirror_pr_title(
+            github_repo=base_repo,
+            github_pr=github_pr,
+            head_sha=head_sha,
+            github_pr_title=github_pr_title,
+        )
+        return title, body
+
+    def _mr_write_client(self) -> GitCode:
+        """Client for creating/updating MRs (branch owner token when using external branch repo)."""
+        if self._uses_external_branch_repo:
+            return self._branch_client
+        return self._client
+
+    def _fetch_mirror_description(self, write_client: GitCode, pr_number: int) -> str:
+        updated = write_client.pulls.get(
+            number=pr_number,
+            owner=self._mr_owner,
+            repo=self._mr_repo,
+        )
+        return _pull_text(updated, "body", "description")
+
+    def _description_has_head_sha(self, body: str, head_sha: str) -> bool:
+        normalized = normalize_sha(head_sha)
+        if not normalized:
+            return False
+        return normalized in (body or "").lower()
+
+    def _refresh_mirror_description(
+        self,
+        write_client: GitCode,
+        pr_number: int,
+        *,
+        body: str,
+        head_sha: str,
+    ) -> bool:
+        """Try pulls/issues PATCH; GitCode often no-ops description updates on open MRs."""
+        for attempt in range(2):
+            write_client.pulls.update(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+                body=body,
+            )
+            fetched = self._fetch_mirror_description(write_client, pr_number)
+            if self._description_has_head_sha(fetched, head_sha):
+                return True
+            if attempt == 0:
+                time.sleep(0.5)
+
+        try:
+            write_client.issues.update(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+                body=body,
+            )
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"mirror PR #{pr_number} issues.update fallback failed: {exc}",
+            )
+        else:
+            fetched = self._fetch_mirror_description(write_client, pr_number)
+            if self._description_has_head_sha(fetched, head_sha):
+                return True
+
+        return False
+
+    def _post_mirror_meta_comment(
+        self,
+        write_client: GitCode,
+        pr_number: int,
+        *,
+        mirror_body: str,
+        head_sha: str,
+    ) -> bool:
+        comment_body = build_mirror_meta_sync_comment(mirror_body=mirror_body, head_sha=head_sha)
+        try:
+            write_client.issues.create_comment(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+                body=comment_body,
+            )
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"mirror PR #{pr_number} metadata comment failed: {exc}",
+            )
+            return False
+        log(
+            "bot1",
+            f"posted mirror metadata comment on PR #{pr_number} @ {head_sha[:7]}",
+        )
+        return True
+
+    def update_mirror_pr(
+        self,
+        pr_number: int,
+        *,
+        mirror_branch: str,
+        github_pr: int,
+        head_repo: str,
+        head_ref: str,
+        head_sha: str,
+        base_repo: str,
+        base_ref: str,
+        base_sha: str,
+        github_pr_title: str,
+        github_pr_url: str,
+        github_user: str = "",
+    ) -> bool:
+        _, body = self._mirror_pr_fields(
+            mirror_branch=mirror_branch,
+            github_pr=github_pr,
+            head_repo=head_repo,
+            head_ref=head_ref,
+            head_sha=head_sha,
+            base_repo=base_repo,
+            base_ref=base_ref,
+            base_sha=base_sha,
+            github_pr_title=github_pr_title,
+            github_pr_url=github_pr_url,
+            github_user=github_user,
+        )
+        write_client = self._mr_write_client()
+        ok = self._refresh_mirror_description(
+            write_client,
+            pr_number,
+            body=body,
+            head_sha=head_sha,
+        )
+        if ok:
+            log(
+                "bot1",
+                f"updated mirror PR #{pr_number} description on {mirror_branch} @ {head_sha[:7]}",
+            )
+            return True
+
+        log(
+            "bot1",
+            f"mirror PR #{pr_number} description mismatch after update: "
+            f"expected head_sha {head_sha[:7]} in api_get body — posting metadata comment",
+        )
+        return self._post_mirror_meta_comment(
+            write_client,
+            pr_number,
+            mirror_body=body,
+            head_sha=head_sha,
+        )
+
+    def _tester_logins(self) -> list[str]:
+        if self._tester_logins_cache:
+            return self._tester_logins_cache
+        if self._configured_testers:
+            self._tester_logins_cache = list(self._configured_testers)
+            return self._tester_logins_cache
+        login = _user_login(self._client.users.me())
+        if not login:
+            raise ValueError(
+                "cannot resolve GitCode tester login from token; set GITCODE_TESTERS in bot1.env"
+            )
+        self._tester_logins_cache = [login]
+        log("bot1", f"using GitCode token user as MR tester: {login}")
+        return self._tester_logins_cache
+
+    def ensure_pr_testers(self, pr_number: int) -> None:
+        """GitCode requires the caller to be an MR tester before request_test."""
+        testers = self._tester_logins()
+        try:
+            self._client.pulls.add_testers(
+                number=pr_number,
+                testers=testers,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+            log("bot1", f"added testers {testers} to mirror PR #{pr_number}")
+        except GitCodeAPIError as exc:
+            # Already assigned or insufficient permission to add — try request_test anyway.
+            log("bot1", f"add_testers warning for PR #{pr_number}: {exc}")
+
+    def mark_github_mirror_label(self, pr_number: int) -> None:
+        try:
+            self._client.pulls.add_labels(
+                number=pr_number,
+                labels=[GITHUB_MIRROR_LABEL],
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+            log("bot1", f"labeled mirror PR #{pr_number} with {GITHUB_MIRROR_LABEL}")
+        except GitCodeAPIError as exc:
+            log("bot1", f"add_labels warning for PR #{pr_number}: {exc}")
+
+    def mark_cla_yes_label(self, pr_number: int) -> None:
+        try:
+            self._client.pulls.add_labels(
+                number=pr_number,
+                labels=[GITCODE_CLA_YES_LABEL],
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+            log("bot1", f"labeled mirror PR #{pr_number} with {GITCODE_CLA_YES_LABEL}")
+        except GitCodeAPIError as exc:
+            log("bot1", f"add_labels warning for PR #{pr_number}: {exc}")
+
+    def create_mirror_pr(
+        self,
+        *,
+        mirror_branch: str,
+        github_pr: int,
+        head_repo: str,
+        head_ref: str,
+        head_sha: str,
+        base_repo: str,
+        base_ref: str,
+        base_sha: str,
+        github_pr_title: str,
+        github_pr_url: str,
+        github_user: str = "",
+    ) -> int:
+        title, body = self._mirror_pr_fields(
+            mirror_branch=mirror_branch,
+            github_pr=github_pr,
+            head_repo=head_repo,
+            head_ref=head_ref,
+            head_sha=head_sha,
+            base_repo=base_repo,
+            base_ref=base_ref,
+            base_sha=base_sha,
+            github_pr_title=github_pr_title,
+            github_pr_url=github_pr_url,
+            github_user=github_user,
+        )
+        head = mirror_branch
+        fork_path = None
+        if self._uses_external_branch_repo:
+            head = f"{self._branch_owner}:{mirror_branch}"
+            fork_path = f"{self._branch_owner}/{self._branch_repo}"
+
+        write_client = self._mr_write_client()
+        created = write_client.pulls.create(
+            title=title,
+            head=head,
+            base=base_ref,
+            owner=self._mr_owner,
+            repo=self._mr_repo,
+            body=body,
+            fork_path=fork_path,
+            labels=[GITHUB_MIRROR_LABEL],
+        )
+        number = int(getattr(created, "number", None) or getattr(created, "iid"))
+        branch_repo = f"{self._branch_owner}/{self._branch_repo}"
+        via = "branch token" if write_client is self._branch_client else "MR token"
+        log(
+            "bot1",
+            f"created mirror PR #{number} via {via} on {branch_repo}:{mirror_branch} "
+            f"-> {self._mr_owner}/{self._mr_repo} for {base_repo}#{github_pr}",
+        )
+        return number
+
+    def trigger_codearts_ci(self, pr_number: int) -> bool:
+        """Trigger CodeArts CI; return False when GitCode rejects the test request."""
+        self.ensure_pr_testers(pr_number)
+        payload = {"env": self._test_env}
+        try:
+            self._client.pulls.request_test(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+                **payload,
+            )
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"CodeArts CI trigger failed on PR #{pr_number}: {exc}. "
+                f"Set GITCODE_TESTERS to the token account login if needed.",
+            )
+            return False
+        log("bot1", f"triggered CodeArts CI on mirror PR #{pr_number} (env={self._test_env})")
+        return True
+
+    def close_mirror_pr(self, pr_number: int) -> None:
+        try:
+            self._client.pulls.update(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+                state="closed",
+            )
+            log("bot1", f"closed mirror PR #{pr_number}")
+        except GitCodeAPIError as exc:
+            if exc.status_code == 404:
+                log("bot1", f"mirror PR #{pr_number} not found during cleanup")
+                return
+            if exc.status_code == 400:
+                log(
+                    "bot1",
+                    f"mirror PR #{pr_number} already closed or not closeable during cleanup: {exc}",
+                )
+                return
+            raise
+
+    def mirror_branch_exists(self, branch: str) -> bool:
+        try:
+            self._branch_client.branches.get(
+                branch=branch,
+                owner=self._branch_owner,
+                repo=self._branch_repo,
+            )
+            return True
+        except GitCodeAPIError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+
+    def branch_points_to_sha(self, branch: str, sha: str) -> bool:
+        try:
+            detail = self._branch_client.branches.get(
+                branch=branch,
+                owner=self._branch_owner,
+                repo=self._branch_repo,
+            )
+        except GitCodeAPIError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+        commit = getattr(detail, "commit", None)
+        if commit is None:
+            return False
+        commit_sha = ""
+        if hasattr(commit, "id"):
+            commit_sha = str(getattr(commit, "id") or "")
+        elif hasattr(commit, "sha"):
+            commit_sha = str(getattr(commit, "sha") or "")
+        elif isinstance(commit, dict):
+            commit_sha = str(commit.get("id") or commit.get("sha") or "")
+        return normalize_sha(commit_sha) == normalize_sha(sha)

@@ -1,0 +1,406 @@
+"""Tests for pending-queue poller."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from gitcode_api._exceptions import GitCodeAPIError
+
+from bot1_pr_mirror.config import Bot1Config
+from bot1_pr_mirror.git_sync import GitMirrorSync
+from bot1_pr_mirror.handler import PREventHandler
+from bot1_pr_mirror.models.events import parse_pull_request_event
+from bot1_pr_mirror.models.state import MirrorSyncRecord, PendingPR, ProcessResult
+from bot1_pr_mirror.poller import PendingMirrorPoller
+from bot1_pr_mirror.state import JsonFileStateStore
+from shared.config.mirror_map import MirrorMap, MirrorTarget
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _config(tmp_path: Path) -> Bot1Config:
+    target = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror")
+    return Bot1Config(
+        github_token="gh-test",
+        gitcode_token="gc-test",
+        gitcode_branch_token="gc-test",
+        mirror_map=MirrorMap(entries={"acme/demo": target}, default=target),
+        github_clone_url_template="https://example.com/{owner}/{repo}.git",
+        gitcode_push_url_template="https://gitcode.example/{owner}/{repo}.git",
+        state_file=tmp_path / "state.json",
+        git_workdir=tmp_path / "git",
+        codearts_test_env="ci",
+        trigger_codearts_ci=False,
+        gitcode_testers=("ci-bot",),
+        listen_host="127.0.0.1",
+        listen_port=8080,
+        webhook_secret="",
+        skip_git_sync=True,
+        pending_poll_interval_seconds=60,
+        pending_retry_interval_seconds=120,
+        state_prune_retention_days=5,
+        github_poll_tokens=("gh-test",),
+        github_api_timeout_seconds=60.0,
+        github_api_retry_attempts=3,
+    )
+
+
+def _noop_scanner() -> MagicMock:
+    scanner = MagicMock()
+    scanner.discover.return_value = []
+    return scanner
+
+
+def _pending_from_opened() -> PendingPR:
+    payload = (FIXTURES / "pull_request_opened.json").read_text(encoding="utf-8")
+    import json
+
+    event = parse_pull_request_event(json.loads(payload), delivery_id="e-open-1")
+    assert event is not None
+    return PendingPR(
+        state_key=event.state_key,
+        github_repo=event.github_repo,
+        github_pr=event.github_pr,
+        head_repo=event.head_repo,
+        head_ref=event.head_ref,
+        head_sha=event.head_sha,
+        base_repo=event.base_repo,
+        base_ref=event.base_ref,
+        base_sha=event.base_sha,
+        pr_title=event.pr_title,
+        pr_url=event.pr_url,
+        github_user=event.github_user,
+        last_action=event.action,
+        queued_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+
+
+def _mock_gitcode_client() -> MagicMock:
+    client = MagicMock()
+    client.pulls.list.return_value = []
+    client.pulls.create.return_value = SimpleNamespace(number=42, iid=42)
+    client.pulls.update.return_value = SimpleNamespace(number=42, iid=42)
+    client.pulls.request_test.return_value = None
+    client.pulls.add_testers.return_value = []
+    client.pulls.add_labels.return_value = []
+    client.users.me.return_value = SimpleNamespace(login="ci-bot")
+    client.branches.get.side_effect = GitCodeAPIError("not found", status_code=404)
+    return client
+
+
+def test_pending_to_event_roundtrip() -> None:
+    pending = _pending_from_opened()
+    event = pending.to_event()
+    assert event.github_pr == pending.github_pr
+    assert event.head_sha == pending.head_sha
+    assert event.action == pending.last_action
+    assert event.delivery_id == ""
+
+
+def _open_pr_payload() -> dict:
+    return {
+        "state": "open",
+        "mergeable": True,
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123def4567890abcdef1234567890abcdef12"},
+    }
+
+
+def _mock_open_gate(mock_gate_cls) -> MagicMock:
+    gate = mock_gate_cls.return_value.__enter__.return_value
+    gate.get_pr.return_value = _open_pr_payload()
+    gate.is_pr_open.return_value = True
+    return gate
+
+
+def test_process_state_key_runs_gate_for_one_pending(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "cla_not_signed",
+        }
+        outcome = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).process_state_key("acme/demo#123")
+
+    assert outcome is not None
+    assert outcome.status == "waiting"
+    assert outcome.reason == "cla_not_signed"
+    handler.execute_sync.assert_not_called()
+
+
+def test_retry_loop_skips_waiting_log_lines(tmp_path: Path, capsys) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "checks_not_green",
+        }
+        outcomes = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).run_once(log_waiting=False)
+
+    assert outcomes[0].status == "waiting"
+    captured = capsys.readouterr()
+    assert "waiting: checks_not_green" not in captured.out
+
+
+def test_poller_waits_when_gate_not_ready(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "checks_not_green",
+        }
+        outcomes = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+        ).run_once()
+
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "waiting"
+    assert outcomes[0].reason == "checks_not_green"
+    handler.execute_sync.assert_not_called()
+    assert store.get_pending_pr("acme/demo#123") is not None
+
+
+def test_poller_mirrors_when_ready_and_removes_pending(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    gitcode = _mock_gitcode_client()
+    handler = PREventHandler(config, store, git_sync=MagicMock(spec=GitMirrorSync), gitcode_client=gitcode)
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": True,
+            "reason": "ready",
+        }
+        with patch("bot1_pr_mirror.handler.GitHubPRGate") as handler_gate_cls:
+            handler_gate_cls.return_value.__enter__.return_value.is_ready_for_mirror.return_value = {
+                "ready": True,
+                "reason": "ready",
+            }
+            with patch("bot1_pr_mirror.handler.GitHubPRClient") as mock_github_cls:
+                mock_github_cls.return_value.__enter__.return_value.mark_ci_running.return_value = None
+                outcomes = PendingMirrorPoller(
+                    config,
+                    store_factory=lambda: store,
+                    handler_factory=lambda: handler,
+                    scanner=_noop_scanner(),
+                ).run_once()
+
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "mirrored"
+    assert outcomes[0].reason == "synced"
+    assert store.get_pending_pr("acme/demo#123") is None
+    gitcode.pulls.create.assert_called_once()
+
+
+def test_poller_skips_unmapped_repo(tmp_path: Path) -> None:
+    target = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror")
+    config = replace(
+        _config(tmp_path),
+        mirror_map=MirrorMap(entries={"other/repo": target}, default=None),
+    )
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+
+    outcomes = PendingMirrorPoller(
+        config, store_factory=lambda: store, scanner=_noop_scanner()
+    ).run_once()
+
+    assert outcomes[0].status == "skipped"
+    assert outcomes[0].reason == "unmapped_github_repo"
+
+
+def test_poller_removes_pending_when_pr_not_open(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = mock_gate_cls.return_value.__enter__.return_value
+        gate.get_pr.return_value = {"state": "closed"}
+        gate.is_pr_open.return_value = False
+        outcomes = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+        ).run_once()
+
+    assert outcomes[0].status == "removed"
+    assert outcomes[0].reason == "pr_not_open"
+    handler.execute_sync.assert_not_called()
+    assert store.get_pending_pr("acme/demo#123") is None
+
+
+def test_poller_removes_pending_when_pr_not_found(tmp_path: Path) -> None:
+    import httpx
+
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    request = httpx.Request("GET", "https://api.github.com/repos/acme/demo/pulls/123")
+    response = httpx.Response(404, request=request)
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = mock_gate_cls.return_value.__enter__.return_value
+        gate.get_pr.side_effect = httpx.HTTPStatusError(
+            "not found",
+            request=request,
+            response=response,
+        )
+        outcomes = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+        ).run_once()
+
+    assert outcomes[0].status == "removed"
+    assert outcomes[0].reason == "pr_not_found"
+    assert store.get_pending_pr("acme/demo#123") is None
+
+
+def test_poller_waits_on_github_transient_error(tmp_path: Path) -> None:
+    import httpx
+
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    request = httpx.Request("GET", "https://api.github.com/repos/acme/demo/pulls/123")
+    response = httpx.Response(502, request=request)
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = mock_gate_cls.return_value.__enter__.return_value
+        gate.get_pr.side_effect = httpx.HTTPStatusError(
+            "bad gateway",
+            request=request,
+            response=response,
+        )
+        outcomes = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+        ).run_once()
+
+    assert outcomes[0].status == "waiting"
+    assert outcomes[0].reason == "github_api_transient"
+    assert store.get_pending_pr("acme/demo#123") is not None
+
+
+def test_poller_syncs_conflicted_label_for_pending_pr(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.GitHubPRClient"
+    ) as mock_client_cls:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "checks_not_green",
+        }
+        gate.get_pr.return_value = {
+            **_open_pr_payload(),
+            "mergeable_state": "dirty",
+            "labels": [],
+        }
+        github = mock_client_cls.return_value.__enter__.return_value
+        github.sync_conflicted_label.return_value = "added"
+        PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+        ).run_once()
+
+    github.sync_conflicted_label.assert_called_once()
+
+
+def test_poller_syncs_conflicted_label_for_active_sync_without_pending(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.upsert_sync(
+        MirrorSyncRecord(
+            state_key="acme/demo#123",
+            github_pr=123,
+            github_repo="acme/demo",
+            mirror_branch="github-pr-123",
+            base_branch="main",
+            gitcode_owner="gc-org",
+            gitcode_repo="demo-mirror",
+            status="active",
+        )
+    )
+
+    with patch("bot1_pr_mirror.poller.GitHubPRClient") as mock_client_cls:
+        github = mock_client_cls.return_value.__enter__.return_value
+        github.get_pull_request.return_value = {
+            "state": "open",
+            "mergeable_state": "dirty",
+            "labels": [],
+        }
+        github.sync_conflicted_label.return_value = "added"
+        outcomes = PendingMirrorPoller(
+        config, store_factory=lambda: store, scanner=_noop_scanner()
+    ).run_once()
+
+    assert outcomes == []
+    github.get_pull_request.assert_called_once_with("acme", "demo", 123)
+    github.sync_conflicted_label.assert_called_once()

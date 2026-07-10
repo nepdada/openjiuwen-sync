@@ -1,0 +1,46 @@
+# HTTPS Ingress for Bot 1 using a nip.io hostname (no owned domain required).
+#
+#   export PUBLIC_IP=203.0.113.10          # your server public IPv4
+#   export NIPIO_HOST="${PUBLIC_IP}.nip.io"
+#   export INGRESS_CLASS=nginx               # k3s default Traefik: see DEPLOY doc §8
+#   export CLUSTER_ISSUER=letsencrypt-prod   # or letsencrypt-staging while testing
+#
+#   sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+#       -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+#       -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+#       bot1/deploy/nipio/ingress-bot1.yaml | kubectl apply -f -
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bot1-webhook
+  namespace: prow
+  annotations:
+    cert-manager.io/cluster-issuer: REPLACE_ME_CLUSTER_ISSUER
+    # git push may run >60s; raise Traefik backend timeout (k3s default Traefik).
+    traefik.ingress.kubernetes.io/service.responseforwarding.flushinterval: "1s"
+    traefik.ingress.kubernetes.io/service.passhostheader: "true"
+spec:
+  ingressClassName: REPLACE_ME_INGRESS_CLASS
+  tls:
+    - hosts:
+        - REPLACE_ME_NIPIO_HOST
+      secretName: bot1-webhook-tls
+  rules:
+    - host: REPLACE_ME_NIPIO_HOST
+      http:
+        paths:
+          - path: /webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot1-pr-mirror
+                port:
+                  number: 80
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: bot1-pr-mirror
+                port:
+                  number: 80

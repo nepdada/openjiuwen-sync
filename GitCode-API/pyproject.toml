@@ -1,0 +1,123 @@
+[project]
+name = "gitcode-api"
+version = "1.2.20"
+description = "Easy to use Python SDK for the GitCode REST API. Providing builtin CLI tool, and optional LLM integration (MCP, OpenAI tool, and openJiuwen tool) for agents. Community-maintained."
+keywords = [
+    "gitcode", "git", "devops", "api", "sdk", "python", "httpx", "client",
+    "mcp", "agent", "fastmcp", "llm", "openjiuwen", "mcp client", "mcp server", "model context protocol",
+]
+readme = "README.md"
+requires-python = ">=3.9,<4"
+license = "MIT"
+authors = [
+    {name = "Hugo Huang", email = "hugo@hugohuang.com"}
+]
+classifiers = [
+    'Development Status :: 4 - Beta',
+    'Programming Language :: Python',
+    'Programming Language :: Python :: Implementation :: CPython',
+    'Programming Language :: Python :: 3',
+    'Programming Language :: Python :: 3 :: Only',
+    'Programming Language :: Python :: 3.9',
+    'Programming Language :: Python :: 3.10',
+    'Programming Language :: Python :: 3.11',
+    'Programming Language :: Python :: 3.12',
+    'Programming Language :: Python :: 3.13',
+    'Programming Language :: Python :: 3.14',
+    "Topic :: Software Development :: Version Control :: Git",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Intended Audience :: Developers",
+    "Typing :: Typed",
+]
+dependencies = [
+    "httpx",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "fastmcp; python_version >= '3.10'",
+]
+
+[dependency-groups]
+# Testing
+test = [
+    "pytest", "pytest-asyncio", "pytest-html", "pytest-mock", "pytest-cov", "coverage", "json-repair"
+]
+
+# Documentation (Sphinx + mirroring upstream GitCode Help pages)
+docs = [
+    { include-group = "mcp" },
+    "sphinx",
+    "sphinx-rtd-theme",
+    "beautifulsoup4",
+    "myst-parser>=3.0.1,<4",
+]
+
+# Formatting
+format = [
+    "ruff",
+]
+
+# PyInstaller; build with Makefile target binary.
+binary = [
+    { include-group = "mcp" },
+    "pyinstaller>=6.0,<7",
+]
+
+# FastMCP
+mcp = [
+    "fastmcp; python_version >= '3.10'",
+]
+
+dev = [
+    { include-group = "test" },
+    { include-group = "format" },
+    { include-group = "docs" },
+    "githubkit>=0.15.4",
+    "openai",
+    "setuptools",
+]
+
+[project.urls]
+Changelog = "https://gitcode-api.readthedocs.io/en/latest/changelog.html"
+Issues = "https://github.com/Trenza1ore/GitCode-API/issues"
+Documentation = "https://gitcode-api.readthedocs.io"
+Gitcode = "https://gitcode.com/SushiNinja/GitCode-API"
+Github = "https://github.com/Trenza1ore/GitCode-API"
+Homepage = "https://hugohuang.com/gitcode-api"
+Author = "https://hugohuang.com"
+
+[project.scripts]
+gitcode-api = "gitcode_api.cli:main"
+
+[tool.uv]
+default-groups = ['dev']
+
+[tool.setuptools.package-data]
+gitcode_api = ["version.txt", "py.typed"]
+
+[tool.coverage.run]
+omit = ["tests/*"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = ["-v"]
+
+# Formatting
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.pylint.MAIN]
+ignore-paths = ["^(examples|tests|docs|scripts)/.*"]
+py-version = "3.9"
+
+[tool.pylint.FORMAT]
+max-line-length = 120

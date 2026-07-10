@@ -1,0 +1,21 @@
+{
+  "object_kind": "merge_request",
+  "event_type": "merge_request",
+  "user": {
+    "username": "bot-user"
+  },
+  "project": {
+    "path_with_namespace": "openJiuwen/test-sync",
+    "name": "test-sync"
+  },
+  "object_attributes": {
+    "id": 12345,
+    "iid": 123,
+    "action": "merge",
+    "state": "merged",
+    "target_branch": "develop",
+    "source_branch": "github-pr-42-abc1234",
+    "merge_commit_sha": "abc123def4567890abcdef1234567890abcdef12",
+    "merged_at": "2026-06-16T10:00:00Z"
+  }
+}

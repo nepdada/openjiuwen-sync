@@ -1,0 +1,515 @@
+from unittest.mock import MagicMock
+
+from gitcode_api._exceptions import GitCodeHTTPStatusError
+
+from bot1_pr_mirror.gitcode_mirror import (
+    GitCodeMirrorService,
+    is_missing_mirror_branch_error,
+    parse_duplicate_open_mr_number,
+)
+
+
+def _service(
+    client: MagicMock,
+    *,
+    mr_owner: str = "org",
+    mr_repo: str = "mirror",
+    branch_owner: str | None = None,
+    branch_repo: str | None = None,
+    **kwargs,
+) -> GitCodeMirrorService:
+    return GitCodeMirrorService(
+        client,
+        mr_owner=mr_owner,
+        mr_repo=mr_repo,
+        branch_owner=branch_owner or mr_owner,
+        branch_repo=branch_repo or mr_repo,
+        codearts_test_env="ci",
+        **kwargs,
+    )
+
+
+def test_trigger_ci_adds_testers_before_request_test() -> None:
+    client = MagicMock()
+    client.users.me.return_value = MagicMock(login="bot-ci")
+    client.pulls.add_testers.return_value = []
+    client.pulls.request_test.return_value = None
+
+    mirror = _service(client, gitcode_testers=("my-tester",))
+
+    assert mirror.trigger_codearts_ci(15) is True
+    client.pulls.add_testers.assert_called_once_with(
+        number=15,
+        testers=["my-tester"],
+        owner="org",
+        repo="mirror",
+    )
+    client.pulls.request_test.assert_called_once()
+
+
+def test_update_mirror_pr_refreshes_description_only(monkeypatch) -> None:
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", lambda _s: None)
+    client = MagicMock()
+    client.pulls.update.return_value = MagicMock(number=9, iid=9)
+    client.pulls.get.return_value = {
+        "description": "<!-- bot1-mirror-meta -->\nhead_sha: abc1234567890abcdef1234567890abcdef1234"
+    }
+
+    mirror = _service(client)
+
+    ok = mirror.update_mirror_pr(
+        9,
+        mirror_branch="github-pr-1",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/a/b/pull/1",
+    )
+
+    assert ok is True
+    client.pulls.update.assert_called()
+    kwargs = client.pulls.update.call_args.kwargs
+    assert kwargs["number"] == 9
+    assert "head_sha: abc1234567890abcdef1234567890abcdef1234" in kwargs["body"]
+    client.issues.update.assert_not_called()
+
+
+def test_update_mirror_pr_tries_issues_fallback(monkeypatch) -> None:
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", lambda _s: None)
+    client = MagicMock()
+    stale = {"description": "head_sha: oldsha0000000000000000000000000000000000"}
+    fresh = {
+        "description": "<!-- bot1-mirror-meta -->\nhead_sha: abc1234567890abcdef1234567890abcdef1234"
+    }
+    client.pulls.get.side_effect = [stale, stale, fresh]
+    client.pulls.update.return_value = MagicMock(number=9, iid=9)
+
+    mirror = _service(client)
+
+    ok = mirror.update_mirror_pr(
+        9,
+        mirror_branch="github-pr-1",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/a/b/pull/1",
+    )
+
+    assert ok is True
+    client.issues.update.assert_called_once()
+
+
+def test_update_mirror_pr_returns_false_when_description_and_comment_fail(monkeypatch) -> None:
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", lambda _s: None)
+    client = MagicMock()
+    client.pulls.get.return_value = {
+        "description": "head_sha: oldsha0000000000000000000000000000000000"
+    }
+    client.pulls.update.return_value = MagicMock(number=9, iid=9)
+    client.issues.update.return_value = None
+    client.issues.create_comment.side_effect = GitCodeHTTPStatusError("denied", status_code=403)
+
+    mirror = _service(client)
+
+    ok = mirror.update_mirror_pr(
+        9,
+        mirror_branch="github-pr-1",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/a/b/pull/1",
+    )
+
+    assert ok is False
+    client.issues.create_comment.assert_called_once()
+
+
+def test_update_mirror_pr_posts_comment_when_description_stays_stale(monkeypatch) -> None:
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", lambda _s: None)
+    client = MagicMock()
+    client.pulls.get.return_value = {
+        "description": "head_sha: oldsha0000000000000000000000000000000000"
+    }
+    client.pulls.update.return_value = MagicMock(number=9, iid=9)
+    client.issues.update.return_value = None
+    client.issues.create_comment.return_value = MagicMock(id=1001)
+
+    mirror = _service(client)
+
+    ok = mirror.update_mirror_pr(
+        9,
+        mirror_branch="github-pr-1",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/a/b/pull/1",
+    )
+
+    assert ok is True
+    comment_body = client.issues.create_comment.call_args.kwargs["body"]
+    assert "<!-- bot1-mirror-meta-comment -->" in comment_body
+    assert "abc1234567890abcdef1234567890abcdef1234" in comment_body
+
+
+def test_update_mirror_pr_uses_branch_client_for_external_branch_repo(monkeypatch) -> None:
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", lambda _s: None)
+    mr_client = MagicMock()
+    branch_client = MagicMock()
+    branch_client.pulls.update.return_value = MagicMock(number=9, iid=9)
+    branch_client.pulls.get.return_value = {
+        "description": "head_sha: abc1234567890abcdef1234567890abcdef1234"
+    }
+
+    mirror = GitCodeMirrorService(
+        mr_client,
+        branch_client=branch_client,
+        mr_owner="openJiuwen",
+        mr_repo="test-sync",
+        branch_owner="lairuofei",
+        branch_repo="bot1-branches-test-sync",
+        codearts_test_env="ci",
+    )
+
+    mirror.update_mirror_pr(
+        9,
+        mirror_branch="github-pr-1",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="new title",
+        github_pr_url="https://github.com/a/b/pull/1",
+    )
+
+    mr_client.pulls.update.assert_not_called()
+    branch_client.pulls.update.assert_called()
+    branch_client.pulls.get.assert_called()
+
+
+def test_create_mirror_pr_applies_github_mirror_label() -> None:
+    client = MagicMock()
+    client.pulls.create.return_value = MagicMock(number=9, iid=9)
+
+    mirror = _service(client)
+
+    mirror.create_mirror_pr(
+        mirror_branch="github-pr-1-abc1234",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/a/b/pull/1",
+        github_user="alice",
+    )
+
+    assert client.pulls.create.call_args.kwargs["labels"] == ["github-mirror"]
+    body = client.pulls.create.call_args.kwargs["body"]
+    assert "github_user: alice" in body
+    assert "GitHub author: @alice" in body
+
+
+def test_mark_github_mirror_label() -> None:
+    client = MagicMock()
+    mirror = _service(client)
+
+    mirror.mark_github_mirror_label(12)
+
+    client.pulls.add_labels.assert_called_once_with(
+        number=12,
+        labels=["github-mirror"],
+        owner="org",
+        repo="mirror",
+    )
+
+
+def test_create_mirror_pr_does_not_assign_testers() -> None:
+    client = MagicMock()
+    client.pulls.create.return_value = MagicMock(number=9, iid=9)
+
+    mirror = _service(client, gitcode_testers=("ci-bot",))
+
+    number = mirror.create_mirror_pr(
+        mirror_branch="github-pr-1-abc1234",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/a/b/pull/1",
+    )
+
+    assert number == 9
+    client.pulls.add_labels.assert_not_called()
+    assert "testers" not in client.pulls.create.call_args.kwargs
+
+
+def test_create_mirror_pr_uses_github_base_branch() -> None:
+    client = MagicMock()
+    client.pulls.create.return_value = MagicMock(number=9, iid=9)
+
+    mirror = _service(client)
+
+    mirror.create_mirror_pr(
+        mirror_branch="github-pr-1-abc1234",
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="a/b",
+        base_ref="develop",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/a/b/pull/1",
+    )
+
+    assert client.pulls.create.call_args.kwargs["base"] == "develop"
+
+
+def test_create_mirror_pr_uses_fork_for_external_branch_repo() -> None:
+    mr_client = MagicMock()
+    branch_client = MagicMock()
+    branch_client.pulls.create.return_value = MagicMock(number=29, iid=29)
+
+    mirror = GitCodeMirrorService(
+        mr_client,
+        branch_client=branch_client,
+        mr_owner="openJiuwen",
+        mr_repo="test-sync",
+        branch_owner="lairuofei",
+        branch_repo="bot1-branches-test-sync",
+        codearts_test_env="ci",
+    )
+
+    number = mirror.create_mirror_pr(
+        mirror_branch="github-pr-22",
+        github_pr=22,
+        head_repo="openJiuwen-ai/test-sync",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="openJiuwen-ai/test-sync",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/openJiuwen-ai/test-sync/pull/22",
+    )
+
+    assert number == 29
+    mr_client.pulls.create.assert_not_called()
+    kwargs = branch_client.pulls.create.call_args.kwargs
+    assert kwargs["owner"] == "openJiuwen"
+    assert kwargs["repo"] == "test-sync"
+    assert kwargs["head"] == "lairuofei:github-pr-22"
+    assert kwargs["fork_path"] == "lairuofei/bot1-branches-test-sync"
+    assert kwargs["base"] == "main"
+
+
+def test_create_mirror_pr_uses_mr_client_when_branch_repo_is_target() -> None:
+    client = MagicMock()
+    client.pulls.create.return_value = MagicMock(number=29, iid=29)
+
+    mirror = _service(
+        client,
+        mr_owner="openJiuwen",
+        mr_repo="test-sync",
+        branch_owner="openJiuwen",
+        branch_repo="bot1-ci-branches",
+    )
+
+    number = mirror.create_mirror_pr(
+        mirror_branch="github-pr-22",
+        github_pr=22,
+        head_repo="openJiuwen-ai/test-sync",
+        head_ref="feature",
+        head_sha="abc1234567890abcdef1234567890abcdef1234",
+        base_repo="openJiuwen-ai/test-sync",
+        base_ref="main",
+        base_sha="def",
+        github_pr_title="t",
+        github_pr_url="https://github.com/openJiuwen-ai/test-sync/pull/22",
+    )
+
+    assert number == 29
+    kwargs = client.pulls.create.call_args.kwargs
+    assert kwargs["owner"] == "openJiuwen"
+    assert kwargs["repo"] == "test-sync"
+    assert kwargs["head"] == "openJiuwen:github-pr-22"
+    assert kwargs["fork_path"] == "openJiuwen/bot1-ci-branches"
+    assert kwargs["base"] == "main"
+
+
+def test_find_open_mirror_pr_by_branch_when_metadata_missing() -> None:
+    client = MagicMock()
+    client.pulls.list.return_value = [
+        MagicMock(
+            number=34,
+            source_branch="lairuofei:github-pr-24",
+            body="manual edit without bot metadata",
+            description="manual edit without bot metadata",
+            state="opened",
+        )
+    ]
+    client.pulls.get.return_value = MagicMock(state="opened", data={"state": "opened"})
+
+    mirror = GitCodeMirrorService(
+        client,
+        branch_client=MagicMock(),
+        mr_owner="openJiuwen",
+        mr_repo="test-sync",
+        branch_owner="lairuofei",
+        branch_repo="bot1-branches-test-sync",
+        codearts_test_env="ci",
+    )
+
+    assert mirror.find_open_mirror_pr(github_pr=24, mirror_branch="github-pr-24") == 34
+
+
+def test_parse_duplicate_open_mr_number() -> None:
+    exc = GitCodeHTTPStatusError(
+        "duplicate",
+        status_code=409,
+        payload={
+            "error_message": (
+                "Another open merge request already exists for this source branch: !34"
+            ),
+        },
+    )
+    assert parse_duplicate_open_mr_number(exc) == 34
+
+
+def test_find_open_mirror_pr_matches_owner_prefixed_source_branch() -> None:
+    client = MagicMock()
+    client.pulls.list.return_value = [
+        MagicMock(
+            number=29,
+            body="\n".join(
+                [
+                    "<!-- bot1-mirror-meta -->",
+                    "github_pr: 22",
+                    "head_sha: abc1234567890abcdef1234567890abcdef1234",
+                    "base_repo: openJiuwen-ai/test-sync",
+                    "base_ref: main",
+                    "head_repo: openJiuwen-ai/test-sync",
+                    "head_ref: feature",
+                    "<!-- /bot1-mirror-meta -->",
+                ]
+            ),
+            source_branch="openJiuwen:github-pr-22",
+        )
+    ]
+
+    mirror = _service(client)
+    assert mirror.find_open_mirror_pr(github_pr=22, mirror_branch="github-pr-22") == 29
+
+
+def test_is_missing_mirror_branch_error() -> None:
+    exc = GitCodeHTTPStatusError(
+        "missing branch",
+        status_code=404,
+        payload={
+            "error_message": "Can not find the branch: github-pr-15 in project: bot1-branches-agent-core"
+        },
+    )
+    assert is_missing_mirror_branch_error(exc) is True
+
+    other = GitCodeHTTPStatusError("not found", status_code=404, payload={"error_message": "project not found"})
+    assert is_missing_mirror_branch_error(other) is False
+
+
+def test_mirror_branch_exists() -> None:
+    branch_client = MagicMock()
+    mirror = GitCodeMirrorService(
+        MagicMock(),
+        branch_client=branch_client,
+        mr_owner="openJiuwen",
+        mr_repo="agent-core",
+        branch_owner="lairuofei",
+        branch_repo="bot1-branches-agent-core",
+        codearts_test_env="ci",
+    )
+    assert mirror.mirror_branch_exists("github-pr-15") is True
+
+    branch_client.branches.get.side_effect = GitCodeHTTPStatusError("missing", status_code=404)
+    assert mirror.mirror_branch_exists("github-pr-15") is False
+
+
+def test_branch_points_to_sha_uses_branch_repo() -> None:
+    mr_client = MagicMock()
+    branch_client = MagicMock()
+    branch_client.branches.get.return_value = MagicMock(
+        commit=MagicMock(id="abc1234567890abcdef1234567890abcdef1234")
+    )
+
+    mirror = GitCodeMirrorService(
+        mr_client,
+        branch_client=branch_client,
+        mr_owner="openJiuwen",
+        mr_repo="test-sync",
+        branch_owner="openJiuwen",
+        branch_repo="bot1-ci-branches",
+        codearts_test_env="ci",
+    )
+
+    assert mirror.branch_points_to_sha("github-pr-22", "abc1234567890abcdef1234567890abcdef1234") is True
+    branch_client.branches.get.assert_called_once_with(
+        branch="github-pr-22",
+        owner="openJiuwen",
+        repo="bot1-ci-branches",
+    )
+    mr_client.branches.get.assert_not_called()
+
+
+def test_is_mirror_pr_open() -> None:
+    client = MagicMock()
+    mirror = _service(client)
+
+    client.pulls.get.return_value = {"state": "open"}
+    assert mirror.is_mirror_pr_open(17) is True
+
+    client.pulls.get.return_value = {"state": "closed"}
+    assert mirror.is_mirror_pr_open(17) is False
+
+    client.pulls.get.side_effect = GitCodeHTTPStatusError("missing", status_code=404)
+    assert mirror.is_mirror_pr_open(17) is False
+
+
+def test_close_mirror_pr_ignores_already_closed() -> None:
+    client = MagicMock()
+    client.pulls.update.side_effect = GitCodeHTTPStatusError(
+        "bad request",
+        status_code=400,
+        payload={"error_message": "cannot be closed"},
+    )
+
+    mirror = _service(client)
+
+    mirror.close_mirror_pr(8733068)

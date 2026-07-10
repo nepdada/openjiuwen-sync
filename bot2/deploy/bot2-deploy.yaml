@@ -1,0 +1,126 @@
+# Bot 2: GitCode CI results → GitHub PR writeback (polling + /health)
+# Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 1 / Bot 3 Tide).
+#
+#   export BOT2_IMAGE=your-registry/bot2-ci-writeback:TAG
+#   sed "s|REPLACE_ME_IMAGE|${BOT2_IMAGE}|g" bot2/deploy/bot2-deploy.yaml | kubectl apply -f -
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bot2-data
+  namespace: prow
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bot2-ci-writeback
+  namespace: prow
+  labels:
+    app: bot2-ci-writeback
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bot2-ci-writeback
+  template:
+    metadata:
+      labels:
+        app: bot2-ci-writeback
+    spec:
+      containers:
+        - name: bot2
+          image: REPLACE_ME_IMAGE
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8081
+          env:
+            - name: BOT2_DATA_DIR
+              value: /data/bot2
+            - name: BOT1_STATE_FILE
+              value: /data/bot1/bot1-state.json
+            - name: GITHUB_TOKEN_FILE
+              value: /secrets/github-token/token
+            - name: GITCODE_TOKEN_FILE
+              value: /secrets/gitcode-token/token
+            - name: PROW_CONFIG
+              value: /config/config.yaml
+            - name: BOT2_LISTEN_HOST
+              value: "0.0.0.0"
+            - name: BOT2_LISTEN_PORT
+              value: "8081"
+          envFrom:
+            - configMapRef:
+                name: bot2-env
+                optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data/bot2
+            - name: bot1-state
+              mountPath: /data/bot1
+              readOnly: true
+            - name: github-token
+              mountPath: /secrets/github-token
+              readOnly: true
+            - name: gitcode-token
+              mountPath: /secrets/gitcode-token
+              readOnly: true
+            - name: prow-config
+              mountPath: /config
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: bot2-data
+        - name: bot1-state
+          persistentVolumeClaim:
+            claimName: bot1-data
+        - name: github-token
+          secret:
+            secretName: bot2-github-token
+        - name: gitcode-token
+          secret:
+            secretName: bot2-gitcode-token
+        - name: prow-config
+          configMap:
+            name: config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bot2-ci-writeback
+  namespace: prow
+  labels:
+    app: bot2-ci-writeback
+spec:
+  type: ClusterIP
+  selector:
+    app: bot2-ci-writeback
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

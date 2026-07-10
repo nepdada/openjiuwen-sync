@@ -1,0 +1,42 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets / local env (keep *.env.example)
+.env
+.env.*
+!.env.example
+bot0.env
+bot1.env
+bot2.env
+*.pem
+*.key
+
+# Bot runtime data
+bot0/data/
+bot1/data/
+bot2/data/
+**/bot*-state.json
+**/state.json
+
+# Deployment archives
+*.tgz
+*.tar.gz
+*.zip
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*~

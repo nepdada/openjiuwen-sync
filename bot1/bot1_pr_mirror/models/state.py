@@ -1,0 +1,219 @@
+"""Local sync state records (Bot 2 query surface)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from bot1_pr_mirror.models.events import PullRequestEvent
+
+
+@dataclass
+class MirrorSnapshot:
+    """One head_sha sync: its own mirror branch and GitCode MR."""
+
+    mirror_branch: str
+    head_sha: str
+    base_sha: str = ""
+    gitcode_pr_number: Optional[int] = None
+    synced_at: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = {
+            "mirror_branch": self.mirror_branch,
+            "head_sha": self.head_sha,
+            "gitcode_pr_number": self.gitcode_pr_number,
+            "synced_at": self.synced_at,
+        }
+        if self.base_sha:
+            payload["base_sha"] = self.base_sha
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "MirrorSnapshot":
+        return cls(
+            mirror_branch=str(data["mirror_branch"]),
+            head_sha=str(data["head_sha"]),
+            base_sha=str(data.get("base_sha") or ""),
+            gitcode_pr_number=data.get("gitcode_pr_number"),
+            synced_at=data.get("synced_at"),
+        )
+
+
+@dataclass
+class Bot2Fields:
+    """Reserved fields for Bot 2 (CI result writeback)."""
+
+    ci_result_sha: Optional[str] = None
+    writeback_status: str = "pending"
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class MirrorSyncRecord:
+    """One GitHub PR ↔ GitCode mirror mapping."""
+
+    state_key: str
+    github_pr: int
+    github_repo: str
+    mirror_branch: str
+    base_branch: str
+    gitcode_owner: str
+    gitcode_repo: str
+    gitcode_pr_number: Optional[int] = None
+    last_head_sha: Optional[str] = None
+    last_base_sha: Optional[str] = None
+    last_sync_at: Optional[str] = None
+    ci_triggered_at: Optional[str] = None
+    status: str = "active"
+    snapshots: list[MirrorSnapshot] = field(default_factory=list)
+    bot2: Bot2Fields = field(default_factory=Bot2Fields)
+
+    def find_snapshot(self, head_sha: str) -> Optional[MirrorSnapshot]:
+        target = (head_sha or "").strip().lower()
+        for snapshot in self.snapshots:
+            if (snapshot.head_sha or "").strip().lower() == target:
+                return snapshot
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state_key": self.state_key,
+            "github_pr": self.github_pr,
+            "github_repo": self.github_repo,
+            "mirror_branch": self.mirror_branch,
+            "base_branch": self.base_branch,
+            "last_base_sha": self.last_base_sha,
+            "gitcode_owner": self.gitcode_owner,
+            "gitcode_repo": self.gitcode_repo,
+            "gitcode_pr_number": self.gitcode_pr_number,
+            "last_head_sha": self.last_head_sha,
+            "last_sync_at": self.last_sync_at,
+            "ci_triggered_at": self.ci_triggered_at,
+            "status": self.status,
+            "snapshots": [snapshot.to_dict() for snapshot in self.snapshots],
+            "bot2": {
+                "ci_result_sha": self.bot2.ci_result_sha,
+                "writeback_status": self.bot2.writeback_status,
+                "extra": dict(self.bot2.extra),
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "MirrorSyncRecord":
+        bot2_raw = data.get("bot2") or {}
+        return cls(
+            state_key=str(data["state_key"]),
+            github_pr=int(data["github_pr"]),
+            github_repo=str(data["github_repo"]),
+            mirror_branch=str(data["mirror_branch"]),
+            base_branch=str(data.get("base_branch") or "main"),
+            last_base_sha=data.get("last_base_sha"),
+            gitcode_owner=str(data["gitcode_owner"]),
+            gitcode_repo=str(data["gitcode_repo"]),
+            gitcode_pr_number=data.get("gitcode_pr_number"),
+            last_head_sha=data.get("last_head_sha"),
+            last_sync_at=data.get("last_sync_at"),
+            ci_triggered_at=data.get("ci_triggered_at"),
+            status=str(data.get("status") or "active"),
+            snapshots=[
+                MirrorSnapshot.from_dict(item)
+                for item in (data.get("snapshots") or [])
+            ],
+            bot2=Bot2Fields(
+                ci_result_sha=bot2_raw.get("ci_result_sha"),
+                writeback_status=str(bot2_raw.get("writeback_status") or "pending"),
+                extra=dict(bot2_raw.get("extra") or {}),
+            ),
+        )
+
+
+@dataclass
+class PendingPR:
+    """GitHub PR waiting for mirror sync (poll discovery or manual enqueue)."""
+
+    state_key: str
+    github_repo: str
+    github_pr: int
+    head_repo: str
+    head_ref: str
+    head_sha: str
+    base_repo: str
+    base_ref: str
+    base_sha: str
+    pr_title: str
+    pr_url: str
+    last_action: str
+    queued_at: str
+    updated_at: str
+    github_user: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state_key": self.state_key,
+            "github_repo": self.github_repo,
+            "github_pr": self.github_pr,
+            "head_repo": self.head_repo,
+            "head_ref": self.head_ref,
+            "head_sha": self.head_sha,
+            "base_repo": self.base_repo,
+            "base_ref": self.base_ref,
+            "base_sha": self.base_sha,
+            "pr_title": self.pr_title,
+            "pr_url": self.pr_url,
+            "github_user": self.github_user,
+            "last_action": self.last_action,
+            "queued_at": self.queued_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PendingPR":
+        return cls(
+            state_key=str(data["state_key"]),
+            github_repo=str(data["github_repo"]),
+            github_pr=int(data["github_pr"]),
+            head_repo=str(data["head_repo"]),
+            head_ref=str(data["head_ref"]),
+            head_sha=str(data["head_sha"]),
+            base_repo=str(data["base_repo"]),
+            base_ref=str(data["base_ref"]),
+            base_sha=str(data["base_sha"]),
+            pr_title=str(data.get("pr_title") or ""),
+            pr_url=str(data.get("pr_url") or ""),
+            github_user=str(data.get("github_user") or ""),
+            last_action=str(data.get("last_action") or ""),
+            queued_at=str(data.get("queued_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+    def to_event(self) -> PullRequestEvent:
+        return PullRequestEvent(
+            action=self.last_action,
+            delivery_id="",
+            github_pr=self.github_pr,
+            head_repo=self.head_repo,
+            head_ref=self.head_ref,
+            head_sha=self.head_sha,
+            base_repo=self.base_repo,
+            base_ref=self.base_ref,
+            base_sha=self.base_sha,
+            merged=False,
+            pr_title=self.pr_title,
+            pr_url=self.pr_url,
+            github_user=self.github_user,
+        )
+
+
+@dataclass
+class ProcessResult:
+    """Outcome of handling one webhook event."""
+
+    action: str
+    state_key: str
+    skipped: bool
+    reason: str
+    head_sha: str = ""
+    mirror_branch: str = ""
+    gitcode_pr_number: Optional[int] = None
+    ci_triggered: bool = False

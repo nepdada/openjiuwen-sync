@@ -1,0 +1,12 @@
+**/.git
+**/.pytest_cache
+**/__pycache__
+**/*.pyc
+bot0/data
+bot0/.env
+bot0/bot0.env
+bot1/data
+bot2/data
+GitCode-API/.git
+GitCode-API/docs
+GitCode-API/tests

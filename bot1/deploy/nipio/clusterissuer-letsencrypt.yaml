@@ -1,0 +1,22 @@
+# Let's Encrypt ClusterIssuer for nip.io hostnames (HTTP-01).
+# Requires Ingress Controller listening on public :80 and :443.
+#
+#   export ACME_EMAIL=you@example.com
+#   sed "s|REPLACE_ME_ACME_EMAIL|${ACME_EMAIL}|g" bot1/deploy/nipio/clusterissuer-letsencrypt.yaml | kubectl apply -f -
+#
+# First-time test: use clusterissuer-letsencrypt-staging.yaml to avoid rate limits.
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: REPLACE_ME_ACME_EMAIL
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: REPLACE_ME_INGRESS_CLASS

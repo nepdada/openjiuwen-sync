@@ -1,0 +1,72 @@
+"""Git branch sync from GitCode to GitHub."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Optional
+
+from shared.logging.console import log
+from shared.utils.sha import normalize_sha
+
+
+class GitSyncError(RuntimeError):
+    pass
+
+
+class GitCodeToGitHubSync:
+    def __init__(
+        self,
+        *,
+        workdir: Path,
+        github_remote_url: str,
+        gitcode_remote_url: str,
+    ) -> None:
+        self._workdir = workdir
+        self._github_url = github_remote_url
+        self._gitcode_url = gitcode_remote_url
+
+    def _run(self, args: list[str], *, cwd: Optional[Path] = None) -> str:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd or self._workdir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            stderr = (result.stderr or result.stdout or "").strip()
+            raise GitSyncError(f"git {' '.join(args)} failed: {stderr}")
+        return (result.stdout or "").strip()
+
+    def ensure_repo(self) -> None:
+        self._workdir.mkdir(parents=True, exist_ok=True)
+        if not (self._workdir / ".git").exists():
+            self._run(["init"], cwd=self._workdir)
+            self._run(["remote", "add", "github", self._github_url])
+            self._run(["remote", "add", "gitcode", self._gitcode_url])
+        else:
+            self._run(["remote", "set-url", "github", self._github_url])
+            self._run(["remote", "set-url", "gitcode", self._gitcode_url])
+
+    def _is_shallow(self) -> bool:
+        return (self._workdir / ".git" / "shallow").exists()
+
+    def _ensure_not_shallow(self) -> None:
+        if self._is_shallow():
+            self._run(["fetch", "--unshallow", "gitcode"])
+
+    def sync_branch(self, branch: str, *, force_push: bool) -> str:
+        """Fetch ``branch`` from GitCode and push it to GitHub."""
+        self.ensure_repo()
+        self._ensure_not_shallow()
+        self._run(["fetch", "gitcode", branch])
+        self._run(["checkout", "-B", branch])
+        self._run(["reset", "--hard", f"gitcode/{branch}"])
+        push_args = ["push", "github", branch]
+        if force_push:
+            push_args.insert(1, "--force")
+        self._run(push_args)
+        sha = normalize_sha(self._run(["rev-parse", "HEAD"]))
+        log("bot0", f"synced gitcode:{branch} -> github:{branch} ({sha[:7]})")
+        return sha

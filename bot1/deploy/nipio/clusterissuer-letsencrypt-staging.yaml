@@ -1,0 +1,16 @@
+# Staging issuer — use while debugging cert issuance (certs are not trusted by browsers/GitHub).
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-staging
+spec:
+  acme:
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+    email: REPLACE_ME_ACME_EMAIL
+    privateKeySecretRef:
+      name: letsencrypt-staging-account-key
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: REPLACE_ME_INGRESS_CLASS

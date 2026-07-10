@@ -1,0 +1,34 @@
+{
+  "action": "opened",
+  "number": 123,
+  "pull_request": {
+    "number": 123,
+    "title": "Add feature X",
+    "html_url": "https://github.com/acme/demo/pull/123",
+    "merged": false,
+    "user": { "login": "octocat" },
+    "head": {
+      "sha": "abc123def4567890abcdef1234567890abcdef12",
+      "ref": "feature-x",
+      "repo": {
+        "full_name": "acme/demo",
+        "name": "demo",
+        "owner": { "login": "acme" }
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "1111111111111111111111111111111111111111",
+      "repo": {
+        "full_name": "acme/demo",
+        "name": "demo",
+        "owner": { "login": "acme" }
+      }
+    }
+  },
+  "repository": {
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" }
+  }
+}

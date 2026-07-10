@@ -1,0 +1,358 @@
+"""Poll pending GitHub PRs and mirror when gate checks pass."""
+
+from __future__ import annotations
+
+import time
+import traceback
+from typing import Callable, Optional
+
+import httpx
+
+from bot1_pr_mirror.config import Bot1Config
+from bot1_pr_mirror.github_client import GitHubPRClient
+from bot1_pr_mirror.github_pr_gate import GitHubPRGate
+from bot1_pr_mirror.github_retry import call_github_with_retry
+from bot1_pr_mirror.github_scanner import GitHubPRScanner
+from bot1_pr_mirror.handler import PREventHandler
+from bot1_pr_mirror.models.state import MirrorSyncRecord, PendingPR, ProcessResult
+from bot1_pr_mirror.poll_outcome import PendingPollOutcome
+from bot1_pr_mirror.state import JsonFileStateStore
+from bot1_pr_mirror.state.base import StateStore
+from bot1_pr_mirror.state_prune import prune_bot1_state
+from shared.logging.console import log
+
+_split_github_repo = GitHubPRClient.split_repo
+_MIRROR_DONE_REASONS = frozenset({"synced", "already_synced"})
+_WAITING_REASONS = frozenset({
+    "branch_repo_fork_rate_limited",
+    "branch_repo_push_denied",
+    "branch_repo_mr_create_denied",
+    "mirror_branch_missing",
+})
+_TRANSIENT_GITHUB_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+class PendingMirrorPoller:
+    def __init__(
+        self,
+        config: Bot1Config,
+        *,
+        store_factory: Optional[Callable[[], StateStore]] = None,
+        handler_factory: Optional[Callable[[], PREventHandler]] = None,
+        scanner: Optional[GitHubPRScanner] = None,
+        github_scan: bool = True,
+    ) -> None:
+        self._config = config
+        self._github_scan = github_scan
+        self._store_factory = store_factory or (
+            lambda: JsonFileStateStore(config.state_file)
+        )
+        self._handler_factory = handler_factory or (
+            lambda: PREventHandler(config, self._store_factory())
+        )
+        self._scanner = scanner if scanner is not None else GitHubPRScanner(config)
+
+    def _loop_interval_seconds(self) -> int:
+        if self._github_scan:
+            return self._config.pending_poll_interval_seconds
+        return self._config.pending_retry_interval_seconds
+
+    def run_forever(self) -> None:
+        interval = self._loop_interval_seconds()
+        if self._github_scan:
+            log("bot1", f"poll loop started interval={interval}s (github scan + pending queue)")
+        else:
+            log(
+                "bot1",
+                f"pending retry loop started interval={interval}s "
+                f"(waiting PRs only; webhook triggers immediate gate)",
+            )
+        while True:
+            try:
+                outcomes = self.run_once(log_waiting=self._github_scan)
+                for outcome in outcomes:
+                    if not self._github_scan and outcome.status == "waiting":
+                        continue
+                    log(
+                        "bot1",
+                        f"pending poll {outcome.status} {outcome.state_key} ({outcome.reason})",
+                    )
+            except Exception:
+                log("bot1", f"pending poller cycle failed\n{traceback.format_exc()}")
+            time.sleep(interval)
+
+    def process_state_key(self, state_key: str) -> Optional[PendingPollOutcome]:
+        """Run gate + mirror for one queued PR (webhook immediate attempt)."""
+        store = self._store_factory()
+        pending = store.get_pending_pr(state_key)
+        if pending is None:
+            return None
+        with self._handler_factory() as handler:
+            outcome = self._process_pending(
+                pending,
+                store,
+                handler,
+                log_waiting=True,
+                log_prefix="webhook",
+            )
+        if outcome.status != "waiting":
+            log(
+                "bot1",
+                f"webhook gate {outcome.status} {outcome.state_key} ({outcome.reason})",
+            )
+        return outcome
+
+    def run_once(self, *, log_waiting: bool = True) -> list[PendingPollOutcome]:
+        store = self._store_factory()
+        outcomes: list[PendingPollOutcome] = []
+
+        if self._github_scan:
+            with self._handler_factory() as handler:
+                outcomes.extend(self._scanner.discover(store, handler))
+
+        pending_list = store.list_pending_prs()
+        self._sync_conflicted_labels_for_synced_prs(store, pending_list)
+
+        if pending_list:
+            with self._handler_factory() as handler:
+                for pending in pending_list:
+                    outcomes.append(
+                        self._process_pending(
+                            pending,
+                            store,
+                            handler,
+                            log_waiting=log_waiting,
+                        )
+                    )
+
+        if not pending_list and not outcomes:
+            self._prune_state(store)
+            return outcomes
+
+        self._prune_state(store)
+        return outcomes
+
+    def _prune_state(self, store: StateStore) -> None:
+        if not isinstance(store, JsonFileStateStore):
+            return
+        try:
+            prune_bot1_state(
+                self._config,
+                store,
+                check_orphan_pending=False,
+            )
+        except Exception:
+            log("bot1", f"state prune failed\n{traceback.format_exc()}")
+
+    def _sync_conflicted_label_safe(
+        self,
+        github_repo: str,
+        github_pr: int,
+        pr: dict,
+    ) -> None:
+        try:
+            def _run(token: str) -> str:
+                with GitHubPRClient(
+                    token,
+                    timeout=self._config.github_api_timeout_seconds,
+                ) as client:
+                    return client.sync_conflicted_label(github_repo, github_pr, pr)
+
+            action = call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"conflicted label {github_repo}#{github_pr}",
+                github_repo=github_repo,
+            )
+            if action != "none":
+                log(
+                    "bot1",
+                    f"conflicted label {action} on {github_repo}#{github_pr} "
+                    f"(mergeable_state={pr.get('mergeable_state')})",
+                )
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return
+            log("bot1", f"conflicted label sync warning for {github_repo}#{github_pr}: {exc}")
+        except httpx.RequestError as exc:
+            log(
+                "bot1",
+                f"conflicted label sync request error for {github_repo}#{github_pr}: {exc}",
+            )
+        except Exception as exc:
+            log("bot1", f"conflicted label sync warning for {github_repo}#{github_pr}: {exc}")
+
+    def _sync_conflicted_labels_for_synced_prs(
+        self,
+        store: StateStore,
+        pending_list: list[PendingPR],
+    ) -> None:
+        pending_keys = {item.state_key for item in pending_list}
+        active_records = [
+            record
+            for record in store.list_active_syncs()
+            if record.state_key not in pending_keys
+            and self._config.resolve_mirror(record.github_repo) is not None
+        ]
+        if not active_records:
+            return
+
+        for record in active_records:
+            self._sync_conflicted_label_for_record(record)
+
+    def _sync_conflicted_label_for_record(
+        self,
+        record: MirrorSyncRecord,
+    ) -> None:
+        owner, repo = _split_github_repo(record.github_repo)
+        try:
+            def _run(token: str) -> tuple[str, dict]:
+                with GitHubPRClient(
+                    token,
+                    timeout=self._config.github_api_timeout_seconds,
+                ) as client:
+                    pr = client.get_pull_request(owner, repo, record.github_pr)
+                    if pr.get("state") != "open":
+                        return "none", pr
+                    action = client.sync_conflicted_label(
+                        record.github_repo,
+                        record.github_pr,
+                        pr,
+                    )
+                    return action, pr
+
+            action, pr = call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"conflicted label {record.state_key}",
+                github_repo=record.github_repo,
+            )
+            if action != "none":
+                log(
+                    "bot1",
+                    f"conflicted label {action} on {record.state_key} "
+                    f"(mergeable_state={pr.get('mergeable_state')})",
+                )
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return
+            log("bot1", f"conflicted label sync warning for {record.state_key}: {exc}")
+        except httpx.RequestError as exc:
+            log("bot1", f"conflicted label check request error for {record.state_key}: {exc}")
+        except Exception as exc:
+            log("bot1", f"conflicted label sync warning for {record.state_key}: {exc}")
+
+    def _process_pending(
+        self,
+        pending: PendingPR,
+        store: StateStore,
+        handler: PREventHandler,
+        *,
+        log_waiting: bool = True,
+        log_prefix: str = "pending",
+    ) -> PendingPollOutcome:
+        if self._config.resolve_mirror(pending.github_repo) is None:
+            return PendingPollOutcome(
+                state_key=pending.state_key,
+                github_pr=pending.github_pr,
+                status="skipped",
+                reason="unmapped_github_repo",
+            )
+
+        owner, repo = _split_github_repo(pending.github_repo)
+        try:
+            def _run(token: str) -> tuple[dict, dict]:
+                with GitHubPRGate(
+                    owner,
+                    repo,
+                    pending.github_pr,
+                    token,
+                    timeout=self._config.github_api_timeout_seconds,
+                ) as gate:
+                    pr = gate.get_pr()
+                    readiness = gate.is_ready_for_mirror(pr)
+                    return pr, readiness
+
+            pr, readiness = call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"github gate {pending.state_key}",
+                github_repo=pending.github_repo,
+            )
+            if pr.get("state") != "open":
+                store.remove_pending_pr(pending.state_key)
+                log("bot1", f"{log_prefix} {pending.state_key} removed: pr_not_open")
+                return PendingPollOutcome(
+                    state_key=pending.state_key,
+                    github_pr=pending.github_pr,
+                    status="removed",
+                    reason="pr_not_open",
+                )
+
+            self._sync_conflicted_label_safe(pending.github_repo, pending.github_pr, pr)
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else 0
+            if status_code == 404:
+                store.remove_pending_pr(pending.state_key)
+                log("bot1", f"{log_prefix} {pending.state_key} removed: pr_not_found")
+                return PendingPollOutcome(
+                    state_key=pending.state_key,
+                    github_pr=pending.github_pr,
+                    status="removed",
+                    reason="pr_not_found",
+                )
+            if status_code in _TRANSIENT_GITHUB_STATUS:
+                log("bot1", f"{log_prefix} {pending.state_key} github api transient error: {exc}")
+                return PendingPollOutcome(
+                    state_key=pending.state_key,
+                    github_pr=pending.github_pr,
+                    status="waiting",
+                    reason="github_api_transient",
+                )
+            raise
+        except httpx.RequestError as exc:
+            log("bot1", f"{log_prefix} {pending.state_key} github api request error: {exc}")
+            return PendingPollOutcome(
+                state_key=pending.state_key,
+                github_pr=pending.github_pr,
+                status="waiting",
+                reason="github_api_transient",
+            )
+
+        if not readiness["ready"]:
+            reason = str(readiness["reason"])
+            if log_waiting:
+                log("bot1", f"{log_prefix} {pending.state_key} waiting: {reason}")
+            return PendingPollOutcome(
+                state_key=pending.state_key,
+                github_pr=pending.github_pr,
+                status="waiting",
+                reason=reason,
+            )
+
+        result = handler.execute_sync(pending.to_event())
+        if result.reason in _MIRROR_DONE_REASONS:
+            store.remove_pending_pr(pending.state_key)
+            return PendingPollOutcome(
+                state_key=pending.state_key,
+                github_pr=pending.github_pr,
+                status="mirrored",
+                reason=result.reason,
+            )
+
+        return self._outcome_from_result(pending, result)
+
+    @staticmethod
+    def _outcome_from_result(pending: PendingPR, result: ProcessResult) -> PendingPollOutcome:
+        if result.reason in _WAITING_REASONS:
+            status = "waiting"
+        elif result.skipped:
+            status = "skipped"
+        else:
+            status = "failed"
+        return PendingPollOutcome(
+            state_key=pending.state_key,
+            github_pr=pending.github_pr,
+            status=status,
+            reason=result.reason,
+        )

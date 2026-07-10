@@ -1,0 +1,198 @@
+"""Bot 1 configuration from environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from shared.config import (
+    DEFAULT_CONFIG_FILE,
+    DEFAULT_GITHUB_TOKEN_FILES,
+    DEFAULT_GITCODE_TOKEN_FILES,
+    MirrorMap,
+    MirrorTarget,
+    first_existing_file,
+    load_env_file_into_os,
+    load_mirror_map,
+    read_token_file,
+    resolve_env_file,
+    resolve_gitcode_branch_token,
+)
+
+# Production env file paths (same layout as Bot 3 / pair-sync on the server).
+DEFAULT_BOT1_ENV_FILES = (
+    "/opt/prowx-deploy/bot1.env",
+    "/root/bot1.env",
+)
+DEFAULT_BOT1_DATA_DIR = "/data/bot1"
+DEFAULT_GITHUB_WEBHOOK_SECRET_FILES = (
+    "/secrets/github-webhook/secret",
+    "/opt/prowx-secrets/github-webhook-secret",
+)
+
+
+@dataclass(frozen=True)
+class Bot1Config:
+    github_token: str
+    gitcode_token: str
+    gitcode_branch_token: str
+    mirror_map: MirrorMap
+    github_clone_url_template: str
+    gitcode_push_url_template: str
+    state_file: Path
+    git_workdir: Path
+    codearts_test_env: str
+    trigger_codearts_ci: bool
+    gitcode_testers: tuple[str, ...]
+    listen_host: str
+    listen_port: int
+    webhook_secret: str
+    skip_git_sync: bool
+    pending_poll_interval_seconds: int
+    pending_retry_interval_seconds: int
+    state_prune_retention_days: int
+    github_poll_tokens: tuple[str, ...]
+    github_api_timeout_seconds: float
+    github_api_retry_attempts: int
+
+    @property
+    def github_remote_url(self) -> str:
+        return self.github_clone_url_template
+
+    def resolve_mirror(self, github_repo: str) -> Optional[MirrorTarget]:
+        return self.mirror_map.resolve(github_repo)
+
+    def gitcode_remote_url(self, target: MirrorTarget) -> str:
+        """Git push/delete remote for mirror branches (may differ from MR target repo)."""
+        token = self.gitcode_branch_token if target.uses_external_branch_repo else self.gitcode_token
+        return self.gitcode_push_url_template.format(
+            token=token,
+            owner=target.branch_repo_owner,
+            repo=target.branch_repo_name,
+        )
+
+
+def _parse_csv_users(raw: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in (raw or "").split(",") if item.strip())
+
+
+def _parse_poll_tokens(primary: str) -> tuple[str, ...]:
+    extra = _parse_csv_users(os.getenv("GITHUB_POLL_TOKENS", ""))
+    if extra:
+        return extra
+    return (primary,)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _resolve_bot1_env_file(script_dir: Path) -> Optional[Path]:
+    explicit = os.getenv("ENV_FILE", "").strip()
+    if explicit:
+        path = Path(explicit)
+        return path if _safe_is_file(path) else None
+    # In K8s the container runs as non-root; skip pair-sync paths under /root.
+    for candidate in (*DEFAULT_BOT1_ENV_FILES, script_dir / "bot1.env", script_dir / ".env"):
+        path = Path(candidate)
+        if _safe_is_file(path):
+            return path
+    found = resolve_env_file(script_dir)
+    return found if found and _safe_is_file(found) else None
+
+
+def _resolve_data_paths() -> tuple[Path, Path]:
+    """Return (state_file, git_workdir), honoring BOT1_DATA_DIR when set."""
+    data_dir = os.getenv("BOT1_DATA_DIR", "").strip()
+    if data_dir:
+        root = Path(data_dir)
+        return root / "bot1-state.json", root / "git-mirror"
+    return (
+        Path(os.getenv("BOT1_STATE_FILE", "data/bot1-state.json")),
+        Path(os.getenv("BOT1_GIT_WORKDIR", "data/git-mirror")),
+    )
+
+
+def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
+    script_dir = env_dir or Path(__file__).resolve().parents[1]
+    env_file = _resolve_bot1_env_file(script_dir)
+    if env_file:
+        load_env_file_into_os(env_file)
+
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if not github_token:
+        github_token = read_token_file(
+            os.getenv("GITHUB_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITHUB_TOKEN_FILES)
+        )
+
+    gitcode_token = os.getenv("GITCODE_ACCESS_TOKEN", "").strip()
+    if not gitcode_token:
+        gitcode_token = read_token_file(
+            os.getenv("GITCODE_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITCODE_TOKEN_FILES)
+        )
+
+    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
+    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
+
+    if not github_token:
+        raise ValueError("GITHUB_TOKEN or GITHUB_TOKEN_FILE is required")
+    if not gitcode_token:
+        raise ValueError("GITCODE_ACCESS_TOKEN or GITCODE_TOKEN_FILE is required")
+    if not mirror_map.entries and mirror_map.default is None:
+        raise ValueError("BOT_MIRROR_MAP or GITCODE_OWNER/GITCODE_REPO is required")
+
+    github_tpl = os.getenv(
+        "GITHUB_CLONE_URL_TEMPLATE",
+        "https://x-access-token:{token}@github.com/{owner}/{repo}.git",
+    )
+    gitcode_tpl = os.getenv(
+        "GITCODE_PUSH_URL_TEMPLATE",
+        "https://oauth2:{token}@gitcode.com/{owner}/{repo}.git",
+    )
+
+    state_file, git_workdir = _resolve_data_paths()
+
+    webhook_secret = os.getenv("GITHUB_WEBHOOK_SECRET", "").strip()
+    if not webhook_secret:
+        webhook_secret = read_token_file(
+            os.getenv("GITHUB_WEBHOOK_SECRET_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITHUB_WEBHOOK_SECRET_FILES)
+        )
+
+    return Bot1Config(
+        github_token=github_token,
+        gitcode_token=gitcode_token,
+        gitcode_branch_token=resolve_gitcode_branch_token(fallback=gitcode_token),
+        mirror_map=mirror_map,
+        github_clone_url_template=github_tpl,
+        gitcode_push_url_template=gitcode_tpl,
+        state_file=state_file,
+        git_workdir=git_workdir,
+        codearts_test_env=os.getenv("CODEARTS_TEST_ENV", "ci").strip() or "ci",
+        trigger_codearts_ci=_env_bool("BOT1_TRIGGER_CODEARTS_CI", False),
+        gitcode_testers=_parse_csv_users(os.getenv("GITCODE_TESTERS", "")),
+        listen_host=os.getenv("BOT1_LISTEN_HOST", "0.0.0.0").strip() or "0.0.0.0",
+        listen_port=int(os.getenv("BOT1_LISTEN_PORT", "8080")),
+        webhook_secret=webhook_secret,
+        skip_git_sync=_env_bool("BOT1_SKIP_GIT_SYNC", False),
+        pending_poll_interval_seconds=int(os.getenv("BOT1_PENDING_POLL_INTERVAL_SECONDS", "60")),
+        pending_retry_interval_seconds=int(os.getenv("BOT1_PENDING_RETRY_INTERVAL_SECONDS", "120")),
+        state_prune_retention_days=int(os.getenv("BOT1_STATE_PRUNE_RETENTION_DAYS", "5")),
+        github_poll_tokens=_parse_poll_tokens(github_token),
+        github_api_timeout_seconds=float(os.getenv("BOT1_GITHUB_API_TIMEOUT_SECONDS", "60")),
+        github_api_retry_attempts=int(os.getenv("BOT1_GITHUB_API_RETRY_ATTEMPTS", "3")),
+    )

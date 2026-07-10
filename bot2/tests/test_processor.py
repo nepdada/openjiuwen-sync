@@ -1,0 +1,323 @@
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from bot2_ci_writeback.config import Bot2Config
+from bot2_ci_writeback.models.ci_state import CIResult, CIStatus, MirrorPRSnapshot
+from bot2_ci_writeback.metadata import MirrorMetadata
+from bot2_ci_writeback.models.writeback import WritebackPayload
+from bot2_ci_writeback.processor import CIResultProcessor
+from bot2_ci_writeback.state.store import StateStore
+from shared.config.mirror_map import MirrorMap, MirrorTarget
+
+FIXTURE = Path(__file__).parent / "fixtures" / "gitcode_ci_comment.html"
+
+
+def _config(tmp_path) -> Bot2Config:
+    target = MirrorTarget(gitcode_owner="org", gitcode_repo="mirror")
+    return Bot2Config(
+        github_token="gh",
+        gitcode_token="gc",
+        gitcode_branch_token="gc",
+        mirror_map=MirrorMap(entries={"acme/demo": target}, default=target),
+        state_file=tmp_path / "state.json",
+        poll_interval_seconds=60,
+        writeback_retry_attempts=1,
+        enable_check_run=False,
+        enable_cleanup=False,
+        bot1_state_file=None,
+        listen_host="127.0.0.1",
+        listen_port=8081,
+        webhook_secret="",
+    )
+
+
+def _snapshot(status: CIStatus, *, comment_id: str = "99") -> MirrorPRSnapshot:
+    ci = CIResult(
+        status=status,
+        comment_body=FIXTURE.read_text(encoding="utf-8"),
+        labels=(status.value,),
+        gitcode_comment_id=comment_id,
+    )
+    return MirrorPRSnapshot(
+        gitcode_pr_number=10,
+        source_branch="github-pr-1-abc1234",
+        title="[mirror] acme/demo#1",
+        body="",
+        metadata=MirrorMetadata(
+            github_pr=1,
+            github_repo="acme/demo",
+            head_sha="abc1234567890abcdef1234567890abcdef12345678",
+            base_branch="main",
+        ),
+        gitcode_owner="org",
+        gitcode_repo="mirror",
+        labels=[status.value],
+        ci_results=[ci],
+        ci_result=ci,
+    )
+
+
+def test_writes_back_stale_result_without_touching_labels(tmp_path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    github = MagicMock()
+    github.current_head_sha.return_value = "ffffffffffffffffffffffffffffffffffffffff"
+    github.is_pr_open.return_value = True
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock()
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes = processor.process_snapshot(_snapshot(CIStatus.SUCCESSFUL))
+
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert outcome.stale is True
+    assert outcome.writeback_ok is True
+    assert outcome.skipped is False
+    payload = mock_svc.return_value.writeback.call_args.args[0]
+    assert payload.stale is True
+
+
+def test_writeback_does_not_cleanup_gitcode_pr(tmp_path) -> None:
+    config = replace(_config(tmp_path), enable_cleanup=True)
+    store = StateStore(config.state_file)
+    github = MagicMock()
+    github.current_head_sha.return_value = "abc1234567890abcdef1234567890abcdef12345678"
+    github.is_pr_open.return_value = True
+    gitcode = MagicMock()
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock()
+        with CIResultProcessor(config, store, github_client=github, gitcode_client=gitcode) as processor:
+            outcomes = processor.process_snapshot(_snapshot(CIStatus.SUCCESSFUL))
+
+    assert outcomes[0].writeback_ok is True
+    assert outcomes[0].cleaned_up is False
+    gitcode.pulls.update.assert_not_called()
+
+
+def test_writeback_success(tmp_path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sha = "abc1234567890abcdef1234567890abcdef12345678"
+    github = MagicMock()
+    github.current_head_sha.return_value = sha
+    github.is_pr_open.return_value = True
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock()
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes = processor.process_snapshot(_snapshot(CIStatus.SUCCESSFUL))
+
+    assert outcomes[0].writeback_ok is True
+    payload = WritebackPayload(
+        github_repo="acme/demo",
+        github_pr=1,
+        head_sha=sha,
+        status=CIStatus.SUCCESSFUL,
+        comment_body=FIXTURE.read_text(encoding="utf-8"),
+        labels=(CIStatus.SUCCESSFUL.value,),
+        gitcode_comment_id="99",
+    )
+    assert store.is_duplicate(payload) is True
+    assert "99" in store.get_synced_comment_ids("org/mirror#10")
+
+
+def test_incremental_comment_sync(tmp_path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sha = "abc1234567890abcdef1234567890abcdef12345678"
+    github = MagicMock()
+    github.current_head_sha.return_value = sha
+    github.is_pr_open.return_value = True
+
+    snap = _snapshot(CIStatus.SUCCESSFUL, comment_id="100")
+    snap.ci_results.append(
+        CIResult(
+            status=CIStatus.FAILED,
+            comment_body=FIXTURE.read_text(encoding="utf-8").replace("SUCCESS", "FAILED", 1),
+            labels=(CIStatus.FAILED.value,),
+            gitcode_comment_id="101",
+        )
+    )
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock()
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes = processor.process_snapshot(snap)
+
+    assert len(outcomes) == 2
+    assert all(item.writeback_ok for item in outcomes)
+    synced = store.get_synced_comment_ids("org/mirror#10")
+    assert synced == {"100", "101"}
+
+
+def test_deferred_cleanup_on_merged_gitcode_pr(tmp_path) -> None:
+    config = replace(_config(tmp_path), enable_cleanup=True)
+    store = StateStore(config.state_file)
+    github = MagicMock()
+    github.is_pr_open.return_value = True
+    gitcode = MagicMock()
+
+    merged = _snapshot(CIStatus.SUCCESSFUL)
+    merged.gitcode_state = "merged"
+    merged.ci_results = []
+    merged.ci_result = None
+
+    with CIResultProcessor(config, store, github_client=github, gitcode_client=gitcode) as processor:
+        outcome = processor._process_cleanup(merged)
+
+    assert outcome.cleaned_up is True
+    assert outcome.reason == "gitcode_merged"
+    gitcode.pulls.update.assert_not_called()
+    assert store.is_cleaned_up("org/mirror#10")
+
+
+def test_process_snapshot_posts_review_comment_thread(tmp_path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    github = MagicMock()
+    github.current_head_sha.return_value = "abc1234567890abcdef1234567890abcdef12345678"
+    github.is_pr_open.return_value = True
+
+    parent = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="ReActAgent 并行执行工具后",
+        gitcode_comment_id="178700992",
+        file_path="openjiuwen/harness/subagents/browser_agent.py",
+        line=274,
+        use_review_comment=True,
+        note_type="diff_comment",
+        source="pulls:diff_comment",
+        force_sync=True,
+    )
+    reply = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="这两个工具本身不应该并行跑",
+        gitcode_comment_id="178729877",
+        parent_gitcode_comment_id="178700992",
+        file_path="openjiuwen/harness/subagents/browser_agent.py",
+        line=274,
+        note_type="DiffNote",
+        source="discussions-v4",
+        force_sync=True,
+    )
+    snapshot = replace(
+        _snapshot(CIStatus.UNKNOWN, comment_id="178700992"),
+        ci_results=[parent, reply],
+        ci_result=reply,
+    )
+
+    writeback_results = [
+        MagicMock(comment_id=9001, comment_kind="review"),
+        MagicMock(comment_id=9002, comment_kind="review"),
+    ]
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.side_effect = writeback_results
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes = processor.process_snapshot(snapshot)
+
+    assert len(outcomes) == 2
+    assert all(item.writeback_ok for item in outcomes)
+
+    parent_payload = mock_svc.return_value.writeback.call_args_list[0].args[0]
+    reply_payload = mock_svc.return_value.writeback.call_args_list[1].args[0]
+
+    assert parent_payload.use_review_comment is True
+    assert parent_payload.review_path.endswith("browser_agent.py")
+    assert parent_payload.review_line == 274
+    assert parent_payload.in_reply_to is None
+
+    assert reply_payload.use_review_comment is True
+    assert reply_payload.in_reply_to == 9001
+
+
+def test_incremental_sync_writes_reply_under_existing_parent(tmp_path) -> None:
+    """Poll 1 writes parent; poll 2 writes only the late reply (no parent rewrite)."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+    github = MagicMock()
+    github.current_head_sha.return_value = "abc1234567890abcdef1234567890abcdef12345678"
+    github.is_pr_open.return_value = True
+
+    parent = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="parent review",
+        gitcode_comment_id="100",
+        force_sync=True,
+    )
+    between = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="other discussion",
+        gitcode_comment_id="101",
+        force_sync=True,
+    )
+    reply = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="child reply",
+        gitcode_comment_id="102",
+        parent_gitcode_comment_id="100",
+        force_sync=True,
+    )
+    snapshot_poll1 = replace(
+        _snapshot(CIStatus.UNKNOWN, comment_id="100"),
+        ci_results=[parent, between],
+        ci_result=between,
+    )
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.side_effect = [
+            MagicMock(comment_id=5001, comment_kind="issue"),
+            MagicMock(comment_id=5002, comment_kind="issue"),
+        ]
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes1 = processor.process_snapshot(snapshot_poll1)
+
+    assert len(outcomes1) == 2
+    assert mock_svc.return_value.writeback.call_count == 2
+    store.mark_github_comment_id(sync_key, "100", 5001)
+
+    snapshot_poll2 = replace(
+        _snapshot(CIStatus.UNKNOWN, comment_id="102"),
+        ci_results=[reply],
+        ci_result=reply,
+    )
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock(
+            comment_id=5003,
+            comment_kind="issue",
+        )
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes2 = processor.process_snapshot(snapshot_poll2)
+
+    assert len(outcomes2) == 1
+    assert outcomes2[0].writeback_ok is True
+    assert outcomes2[0].gitcode_comment_id == "102"
+    assert mock_svc.return_value.writeback.call_count == 1
+    reply_payload = mock_svc.return_value.writeback.call_args.args[0]
+    assert reply_payload.in_reply_to == 5001
+    assert reply_payload.gitcode_comment_id == "102"
+
+
+def test_deferred_cleanup_on_closed_github_pr(tmp_path) -> None:
+    config = replace(_config(tmp_path), enable_cleanup=True)
+    store = StateStore(config.state_file)
+    github = MagicMock()
+    github.is_pr_open.return_value = False
+    gitcode = MagicMock()
+
+    closed = _snapshot(CIStatus.SUCCESSFUL)
+    closed.github_pr_open = False
+    closed.ci_results = []
+    closed.ci_result = None
+
+    with CIResultProcessor(config, store, github_client=github, gitcode_client=gitcode) as processor:
+        outcome = processor._process_cleanup(closed)
+
+    assert outcome.cleaned_up is True
+    assert outcome.reason == "github_pr_closed"
+    gitcode.pulls.update.assert_called_once()

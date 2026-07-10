@@ -1,0 +1,167 @@
+"""Bot 2 configuration from environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from bot2_ci_writeback.scanner.ci_comment import (
+    SYNC_MODE_DENYLIST,
+    normalize_sync_mode,
+)
+from shared.config import (
+    DEFAULT_CONFIG_FILE,
+    DEFAULT_GITHUB_TOKEN_FILES,
+    DEFAULT_GITCODE_TOKEN_FILES,
+    MirrorMap,
+    first_existing_file,
+    load_env_file_into_os,
+    load_mirror_map,
+    read_token_file,
+    resolve_env_file,
+    resolve_gitcode_branch_token,
+)
+
+DEFAULT_BOT2_ENV_FILES = (
+    "/opt/prowx-deploy/bot2.env",
+    "/root/bot2.env",
+)
+DEFAULT_BOT2_DATA_DIR = "/data/bot2"
+DEFAULT_BOT1_STATE_FILES = (
+    "/data/bot1/bot1-state.json",
+    "/data/bot1/state.json",
+)
+
+
+@dataclass(frozen=True)
+class Bot2Config:
+    github_token: str
+    gitcode_token: str
+    gitcode_branch_token: str
+    mirror_map: MirrorMap
+    state_file: Path
+    poll_interval_seconds: float
+    writeback_retry_attempts: int
+    enable_check_run: bool
+    enable_cleanup: bool
+    bot1_state_file: Optional[Path]
+    listen_host: str
+    listen_port: int
+    webhook_secret: str
+    comment_sync_mode: str = SYNC_MODE_DENYLIST
+
+    @property
+    def dedup_file(self) -> Path:
+        return self.state_file.parent / "bot2-dedup.json"
+
+    @property
+    def pending_file(self) -> Path:
+        return self.state_file.parent / "bot2-pending.json"
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _resolve_bot2_env_file(script_dir: Path) -> Optional[Path]:
+    explicit = os.getenv("ENV_FILE", "").strip()
+    if explicit:
+        path = Path(explicit)
+        return path if _safe_is_file(path) else None
+    for candidate in (*DEFAULT_BOT2_ENV_FILES, script_dir / "bot2.env", script_dir / ".env"):
+        path = Path(candidate)
+        if _safe_is_file(path):
+            return path
+    found = resolve_env_file(script_dir)
+    return found if found and _safe_is_file(found) else None
+
+
+def _resolve_state_file() -> Path:
+    data_dir = os.getenv("BOT2_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir) / "bot2-state.json"
+    return Path(os.getenv("BOT2_STATE_FILE", "data/bot2-state.json"))
+
+
+def resolve_probe_state_file() -> Path:
+    """Writable probe state path (isolated from production bot2-state.json)."""
+    explicit = os.getenv("BOT2_PROBE_STATE_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    data_dir = os.getenv("BOT2_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir) / "bot2-probe-state.json"
+    return Path("data/bot2-probe-state.json")
+
+
+def _resolve_bot1_state_file() -> Optional[Path]:
+    explicit = os.getenv("BOT1_STATE_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    for candidate in DEFAULT_BOT1_STATE_FILES:
+        path = Path(candidate)
+        if _safe_is_file(path):
+            return path
+    return None
+
+
+def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
+    script_dir = env_dir or Path(__file__).resolve().parents[1]
+    env_file = _resolve_bot2_env_file(script_dir)
+    if env_file:
+        load_env_file_into_os(env_file)
+
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if not github_token:
+        github_token = read_token_file(
+            os.getenv("GITHUB_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITHUB_TOKEN_FILES)
+        )
+
+    gitcode_token = os.getenv("GITCODE_ACCESS_TOKEN", "").strip()
+    if not gitcode_token:
+        gitcode_token = read_token_file(
+            os.getenv("GITCODE_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITCODE_TOKEN_FILES)
+        )
+
+    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
+    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
+
+    if not github_token:
+        raise ValueError("GITHUB_TOKEN or GITHUB_TOKEN_FILE is required")
+    if not gitcode_token:
+        raise ValueError("GITCODE_ACCESS_TOKEN or GITCODE_TOKEN_FILE is required")
+    if not mirror_map.entries and mirror_map.default is None:
+        raise ValueError("BOT_MIRROR_MAP or GITCODE_OWNER/GITCODE_REPO is required")
+
+    return Bot2Config(
+        github_token=github_token,
+        gitcode_token=gitcode_token,
+        gitcode_branch_token=resolve_gitcode_branch_token(fallback=gitcode_token),
+        mirror_map=mirror_map,
+        state_file=_resolve_state_file(),
+        poll_interval_seconds=float(os.getenv("BOT2_POLL_INTERVAL_SECONDS", "60")),
+        writeback_retry_attempts=int(os.getenv("BOT2_WRITEBACK_RETRY_ATTEMPTS", "3")),
+        enable_check_run=_env_bool("BOT2_ENABLE_CHECK_RUN", False),
+        enable_cleanup=_env_bool("BOT2_ENABLE_CLEANUP", True),
+        bot1_state_file=_resolve_bot1_state_file(),
+        listen_host=os.getenv("BOT2_LISTEN_HOST", "0.0.0.0").strip() or "0.0.0.0",
+        listen_port=int(os.getenv("BOT2_LISTEN_PORT", "8081")),
+        webhook_secret=os.getenv("GITCODE_WEBHOOK_SECRET", "").strip(),
+        comment_sync_mode=normalize_sync_mode(
+            os.getenv("BOT2_COMMENT_SYNC_MODE", SYNC_MODE_DENYLIST)
+        ),
+    )

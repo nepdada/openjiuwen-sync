@@ -1,0 +1,55 @@
+# HTTPS Ingress for Bot 0 using a nip.io hostname (no owned domain required).
+#
+# If Bot 1 already uses the same nip.io host, prefer ingress-bot0-shared-path.yaml
+# (path /gitcode/webhook) instead of a second hostname.
+#
+#   export PUBLIC_IP=203.0.113.10
+#   export NIPIO_HOST="${PUBLIC_IP}.nip.io"
+#   export INGRESS_CLASS=nginx
+#   export CLUSTER_ISSUER=letsencrypt-prod
+#
+#   sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+#       -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+#       -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+#       bot0/deploy/nipio/ingress-bot0.yaml | kubectl apply -f -
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bot0-webhook
+  namespace: prow
+  annotations:
+    cert-manager.io/cluster-issuer: REPLACE_ME_CLUSTER_ISSUER
+    traefik.ingress.kubernetes.io/service.responseforwarding.flushinterval: "1s"
+    traefik.ingress.kubernetes.io/service.passhostheader: "true"
+spec:
+  ingressClassName: REPLACE_ME_INGRESS_CLASS
+  tls:
+    - hosts:
+        - REPLACE_ME_NIPIO_HOST
+      secretName: bot0-webhook-tls
+  rules:
+    - host: REPLACE_ME_NIPIO_HOST
+      http:
+        paths:
+          - path: /webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot0-gitcode-sync
+                port:
+                  number: 80
+          - path: /gitcode/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot0-gitcode-sync
+                port:
+                  number: 80
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: bot0-gitcode-sync
+                port:
+                  number: 80

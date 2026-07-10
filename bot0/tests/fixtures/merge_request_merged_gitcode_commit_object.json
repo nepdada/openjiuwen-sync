@@ -1,0 +1,23 @@
+{
+  "object_kind": "merge_request",
+  "project": {
+    "path_with_namespace": "openJiuwen/test-sync",
+    "name": "test-sync"
+  },
+  "object_attributes": {
+    "iid": 24,
+    "action": "merge",
+    "state": "merged",
+    "target_branch": "develop",
+    "merge_commit_sha": {
+      "author": {
+        "name": "dancheng",
+        "email": "dancheng.gao@h-partners.com"
+      },
+      "id": "a2dc4c4637bb6ff94277cf73a85ff8e80b225c30",
+      "message": "ci test huawei\n",
+      "timestamp": "2026-06-17T14:39:31Z"
+    },
+    "description": "<!-- bot1-mirror-meta -->\ngithub_pr: 42\ngithub_repo: openJiuwen-ai/test-sync\n<!-- /bot1-mirror-meta -->"
+  }
+}

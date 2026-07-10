@@ -1,0 +1,713 @@
+"""Idempotent GitHub PR event orchestration."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Optional
+
+from gitcode_api import GitCode
+from gitcode_api._exceptions import GitCodeAPIError
+
+from bot1_pr_mirror.branch_repo import BranchRepoForkDeferred, ensure_branch_repo_forked
+from bot1_pr_mirror.config import Bot1Config
+from bot1_pr_mirror.git_sync import GitMirrorSync, GitSyncError
+from bot1_pr_mirror.gitcode_mirror import GitCodeMirrorService, is_missing_mirror_branch_error, parse_duplicate_open_mr_number
+from bot1_pr_mirror.github_client import GitHubPRClient
+from bot1_pr_mirror.github_pr_gate import GitHubPRGate
+from bot1_pr_mirror.github_retry import call_github_with_retry, github_token_for_repo
+from bot1_pr_mirror.models.events import PullRequestEvent
+from bot1_pr_mirror.models.state import Bot2Fields, MirrorSnapshot, MirrorSyncRecord, PendingPR, ProcessResult
+from bot1_pr_mirror.naming import mirror_branch_name
+from bot1_pr_mirror.state.base import StateStore
+from shared.config.mirror_map import MirrorTarget
+from shared.logging.console import log
+from shared.utils.sha import normalize_sha
+
+_split_github_repo = GitHubPRClient.split_repo
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _is_git_push_denied(exc: GitSyncError) -> bool:
+    text = str(exc).lower()
+    return "403" in text or "not allowed to push" in text or "permission denied" in text
+
+
+def _branch_repo_mr_create_denied_result(
+    *,
+    event: PullRequestEvent,
+    head_sha: str,
+    mirror_branch: str,
+) -> ProcessResult:
+    return ProcessResult(
+        action=event.action,
+        state_key=event.state_key,
+        skipped=True,
+        reason="branch_repo_mr_create_denied",
+        head_sha=head_sha,
+        mirror_branch=mirror_branch,
+    )
+
+
+class PREventHandler:
+    def __init__(
+        self,
+        config: Bot1Config,
+        store: StateStore,
+        *,
+        git_sync: Optional[GitMirrorSync] = None,
+        gitcode_client: Optional[GitCode] = None,
+    ) -> None:
+        self._config = config
+        self._store = store
+        self._git_sync = git_sync
+        self._gitcode_client = gitcode_client
+        self._gitcode_clients: dict[tuple[str, str], GitCode] = {}
+        self._gitcode_branch_clients: dict[tuple[str, str], GitCode] = {}
+        self._owns_gitcode = gitcode_client is None
+
+    def close(self) -> None:
+        if self._owns_gitcode:
+            for client in self._gitcode_clients.values():
+                client.close()
+            for client in self._gitcode_branch_clients.values():
+                client.close()
+            self._gitcode_clients.clear()
+            self._gitcode_branch_clients.clear()
+        if self._gitcode_client is not None:
+            self._gitcode_client.close()
+
+    def __enter__(self) -> "PREventHandler":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def _gitcode(self, target: MirrorTarget) -> GitCode:
+        if self._gitcode_client is not None:
+            return self._gitcode_client
+        key = (target.gitcode_owner, target.gitcode_repo)
+        if key not in self._gitcode_clients:
+            self._gitcode_clients[key] = GitCode(
+                api_key=self._config.gitcode_token,
+                owner=target.gitcode_owner,
+                repo=target.gitcode_repo,
+            )
+        return self._gitcode_clients[key]
+
+    def _gitcode_branch(self, target: MirrorTarget) -> GitCode:
+        """GitCode client for external branch repo (fork/push/branch API)."""
+        if not target.uses_external_branch_repo:
+            return self._gitcode(target)
+        if self._gitcode_client is not None:
+            return self._gitcode_client
+        key = (target.branch_repo_owner, target.branch_repo_name)
+        if key not in self._gitcode_branch_clients:
+            self._gitcode_branch_clients[key] = GitCode(
+                api_key=self._config.gitcode_branch_token,
+                owner=target.branch_repo_owner,
+                repo=target.branch_repo_name,
+            )
+        return self._gitcode_branch_clients[key]
+
+    def _mirror_service(self, target: MirrorTarget) -> GitCodeMirrorService:
+        branch_client = (
+            self._gitcode_branch(target) if target.uses_external_branch_repo else None
+        )
+        return GitCodeMirrorService(
+            self._gitcode(target),
+            branch_client=branch_client,
+            mr_owner=target.gitcode_owner,
+            mr_repo=target.gitcode_repo,
+            branch_owner=target.branch_repo_owner,
+            branch_repo=target.branch_repo_name,
+            codearts_test_env=self._config.codearts_test_env,
+            gitcode_testers=self._config.gitcode_testers,
+        )
+
+    def _mark_github_ci_running(self, event: PullRequestEvent) -> None:
+        try:
+            def _run(token: str) -> None:
+                with GitHubPRClient(
+                    token,
+                    timeout=self._config.github_api_timeout_seconds,
+                ) as client:
+                    client.mark_ci_running(event.github_repo, event.github_pr)
+
+            call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"github ci-running {event.state_key}",
+                github_repo=event.github_repo,
+            )
+            log("bot1", f"labeled {event.state_key} ci-running on GitHub")
+        except Exception as exc:
+            log("bot1", f"github ci-running label warning for {event.state_key}: {exc}")
+
+    def _git_syncer(self, event: PullRequestEvent, target: MirrorTarget) -> GitMirrorSync:
+        if self._git_sync is not None:
+            return self._git_sync
+        owner, repo = GitHubPRClient.split_repo(event.base_repo)
+        github_url = self._config.github_clone_url_template.format(
+            token=github_token_for_repo(self._config, event.github_repo),
+            owner=owner,
+            repo=repo,
+        )
+        return GitMirrorSync(
+            workdir=self._config.git_workdir / event.base_repo.replace("/", "__"),
+            github_remote_url=github_url,
+            gitcode_remote_url=self._config.gitcode_remote_url(target),
+        )
+
+    def _resolve_target(self, event: PullRequestEvent) -> Optional[MirrorTarget]:
+        target = self._config.resolve_mirror(event.github_repo)
+        if target is None:
+            log(
+                "bot1",
+                f"skip unmapped github repo {event.github_repo} "
+                f"(configured: {self._config.mirror_map.mapped_github_repos()})",
+            )
+        return target
+
+    def handle(self, event: PullRequestEvent) -> ProcessResult:
+        head_sha = normalize_sha(event.head_sha)
+        mirror_branch = mirror_branch_name(event.github_pr, head_sha)
+
+        if event.delivery_id and self._store.is_delivery_processed(event.delivery_id):
+            log("bot1", f"skip duplicate delivery {event.delivery_id}")
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="duplicate_delivery",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        if event.is_cleanup:
+            result = self._handle_cleanup(event)
+        else:
+            result = self._handle_sync(event)
+
+        if event.delivery_id:
+            self._store.mark_delivery_processed(
+                event.delivery_id,
+                action=event.action,
+                state_key=event.state_key,
+            )
+        return result
+
+    def _ensure_mirror_branch_pushed(
+        self,
+        *,
+        event: PullRequestEvent,
+        target: MirrorTarget,
+        mirror: GitCodeMirrorService,
+        mirror_branch: str,
+        head_sha: str,
+        force: bool = False,
+    ) -> tuple[str, Optional[ProcessResult]]:
+        """Fetch GitHub PR head and push mirror branch when missing or stale."""
+        if self._config.skip_git_sync:
+            if not mirror.mirror_branch_exists(mirror_branch):
+                log(
+                    "bot1",
+                    f"mirror branch {mirror_branch} missing for {event.state_key} "
+                    f"but BOT1_SKIP_GIT_SYNC=1",
+                )
+            return head_sha, None
+
+        if not force and mirror.branch_points_to_sha(mirror_branch, head_sha):
+            return head_sha, None
+
+        reason = "missing" if not mirror.mirror_branch_exists(mirror_branch) else "stale"
+        log(
+            "bot1",
+            f"mirror branch {mirror_branch} {reason} for {event.state_key}; "
+            f"pushing GitHub PR #{event.github_pr} head",
+        )
+        git_sync = self._git_syncer(event, target)
+        try:
+            head_sha = normalize_sha(
+                git_sync.fetch_pr_head_sha(event.github_pr, expected_sha=event.head_sha)
+            )
+            git_sync.push_pr_head_to_mirror_branch(mirror_branch)
+        except GitSyncError as exc:
+            if target.uses_external_branch_repo and _is_git_push_denied(exc):
+                log(
+                    "bot1",
+                    f"git push denied for {target.branch_full_name}: {exc}. "
+                    f"Set GITCODE_BRANCH_TOKEN to a token with push access on that repo.",
+                )
+                return head_sha, ProcessResult(
+                    action=event.action,
+                    state_key=event.state_key,
+                    skipped=True,
+                    reason="branch_repo_push_denied",
+                    head_sha=head_sha,
+                    mirror_branch=mirror_branch,
+                )
+            raise
+        return head_sha, None
+
+    def _create_mirror_pr_with_branch_retry(
+        self,
+        *,
+        event: PullRequestEvent,
+        target: MirrorTarget,
+        mirror: GitCodeMirrorService,
+        mirror_branch: str,
+        head_sha: str,
+        mirror_fields: dict,
+    ) -> tuple[Optional[int], str, Optional[ProcessResult]]:
+        try:
+            return mirror.create_mirror_pr(**mirror_fields), head_sha, None
+        except GitCodeAPIError as exc:
+            duplicate = parse_duplicate_open_mr_number(exc)
+            if duplicate is not None and mirror.is_mirror_pr_open(duplicate):
+                mirror.update_mirror_pr(duplicate, **mirror_fields)
+                log(
+                    "bot1",
+                    f"reusing mirror PR #{duplicate} after duplicate-open error "
+                    f"on {mirror_branch}",
+                )
+                return duplicate, head_sha, None
+            if target.uses_external_branch_repo and exc.status_code in {403, 401}:
+                log(
+                    "bot1",
+                    f"GitCode MR create denied for {event.state_key} "
+                    f"({target.branch_full_name} -> {target.full_name}): {exc}. "
+                    f"Ensure branch token user can open MR to upstream, or add "
+                    f"openJiuwen-bot as member on the branch repo.",
+                )
+                return (
+                    None,
+                    head_sha,
+                    _branch_repo_mr_create_denied_result(
+                        event=event,
+                        head_sha=head_sha,
+                        mirror_branch=mirror_branch,
+                    ),
+                )
+            if not is_missing_mirror_branch_error(exc):
+                raise
+            log(
+                "bot1",
+                f"mirror branch {mirror_branch} not found during MR create for "
+                f"{event.state_key}; pushing from GitHub and retrying",
+            )
+            head_sha, push_error = self._ensure_mirror_branch_pushed(
+                event=event,
+                target=target,
+                mirror=mirror,
+                mirror_branch=mirror_branch,
+                head_sha=head_sha,
+                force=True,
+            )
+            if push_error is not None:
+                return None, head_sha, push_error
+            mirror_fields["head_sha"] = head_sha
+            try:
+                return mirror.create_mirror_pr(**mirror_fields), head_sha, None
+            except GitCodeAPIError as retry_exc:
+                if is_missing_mirror_branch_error(retry_exc):
+                    log(
+                        "bot1",
+                        f"mirror branch {mirror_branch} still missing after push for "
+                        f"{event.state_key}: {retry_exc}",
+                    )
+                    return (
+                        None,
+                        head_sha,
+                        ProcessResult(
+                            action=event.action,
+                            state_key=event.state_key,
+                            skipped=True,
+                            reason="mirror_branch_missing",
+                            head_sha=head_sha,
+                            mirror_branch=mirror_branch,
+                        ),
+                    )
+                raise
+
+    def enqueue_sync(self, event: PullRequestEvent) -> ProcessResult:
+        """Record or refresh a PR in the pending queue (poll discovery)."""
+        return self._handle_sync(event)
+
+    def _handle_sync(self, event: PullRequestEvent) -> ProcessResult:
+        """Phase 1: record webhook event only; enqueue for later mirror sync."""
+        head_sha = normalize_sha(event.head_sha)
+        mirror_branch = mirror_branch_name(event.github_pr, head_sha)
+
+        target = self._resolve_target(event)
+        if target is None:
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="unmapped_github_repo",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        now = _utc_now()
+        existing = self._store.get_pending_pr(event.state_key)
+        pending = PendingPR(
+            state_key=event.state_key,
+            github_repo=event.github_repo,
+            github_pr=event.github_pr,
+            head_repo=event.head_repo,
+            head_ref=event.head_ref,
+            head_sha=head_sha,
+            base_repo=event.base_repo,
+            base_ref=event.base_ref,
+            base_sha=normalize_sha(event.base_sha),
+            pr_title=event.pr_title,
+            pr_url=event.pr_url,
+            github_user=event.github_user,
+            last_action=event.action,
+            queued_at=existing.queued_at if existing else now,
+            updated_at=now,
+        )
+        self._store.add_pending_pr(pending)
+        log(
+            "bot1",
+            f"queued {event.state_key} (github_pr={event.github_pr}, action={event.action})",
+        )
+
+        return ProcessResult(
+            action=event.action,
+            state_key=event.state_key,
+            skipped=False,
+            reason="queued",
+            head_sha=head_sha,
+            mirror_branch=mirror_branch,
+        )
+
+    def _check_mirror_readiness(self, event: PullRequestEvent) -> Optional[ProcessResult]:
+        head_sha = normalize_sha(event.head_sha)
+        mirror_branch = mirror_branch_name(event.github_pr, head_sha)
+        owner, repo = _split_github_repo(event.github_repo)
+
+        def _run(token: str) -> dict:
+            with GitHubPRGate(
+                owner,
+                repo,
+                event.github_pr,
+                token,
+                timeout=self._config.github_api_timeout_seconds,
+            ) as gate:
+                return gate.is_ready_for_mirror()
+
+        try:
+            readiness = call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"github gate {event.state_key}",
+                github_repo=event.github_repo,
+            )
+        except Exception as exc:
+            log("bot1", f"github gate error for {event.state_key}: {exc}")
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="github_api_transient",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        if readiness["ready"]:
+            return None
+        reason = str(readiness["reason"])
+        log("bot1", f"Skip mirror: {reason}")
+        return ProcessResult(
+            action=event.action,
+            state_key=event.state_key,
+            skipped=True,
+            reason=reason,
+            head_sha=head_sha,
+            mirror_branch=mirror_branch,
+        )
+
+    def execute_sync(self, event: PullRequestEvent) -> ProcessResult:
+        """Run git push + GitCode MR creation (phase 2 worker)."""
+        return self._execute_sync(event)
+
+    def _execute_sync(self, event: PullRequestEvent) -> ProcessResult:
+        head_sha = normalize_sha(event.head_sha)
+        base_sha = normalize_sha(event.base_sha)
+        mirror_branch = mirror_branch_name(event.github_pr)
+
+        target = self._resolve_target(event)
+        if target is None:
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="unmapped_github_repo",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        mirror = self._mirror_service(target)
+        existing = self._store.get_sync(event.state_key)
+
+        if (
+            existing
+            and existing.status == "active"
+            and existing.gitcode_pr_number
+            and normalize_sha(existing.last_head_sha or "") == head_sha
+            and mirror.branch_points_to_sha(mirror_branch, head_sha)
+            and mirror.is_mirror_pr_open(existing.gitcode_pr_number)
+        ):
+            mirror.update_mirror_pr(
+                existing.gitcode_pr_number,
+                mirror_branch=mirror_branch,
+                github_pr=event.github_pr,
+                head_repo=event.head_repo,
+                head_ref=event.head_ref,
+                head_sha=head_sha,
+                base_repo=event.base_repo,
+                base_ref=event.base_ref,
+                base_sha=base_sha,
+                github_pr_title=event.pr_title,
+                github_pr_url=event.pr_url,
+                github_user=event.github_user,
+            )
+            log(
+                "bot1",
+                f"already synced {event.state_key} @ {head_sha[:7]} on {mirror_branch} "
+                f"— refreshed GitCode MR metadata",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="already_synced",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+                gitcode_pr_number=existing.gitcode_pr_number,
+            )
+
+        if (
+            existing
+            and existing.gitcode_pr_number
+            and not mirror.is_mirror_pr_open(existing.gitcode_pr_number)
+        ):
+            log(
+                "bot1",
+                f"mirror PR #{existing.gitcode_pr_number} for {event.state_key} "
+                f"is no longer open — will recreate GitCode MR",
+            )
+
+        gate_skip = self._check_mirror_readiness(event)
+        if gate_skip is not None:
+            return gate_skip
+
+        if target.uses_external_branch_repo:
+            try:
+                ensure_branch_repo_forked(
+                    self._gitcode_branch(target),
+                    mr_owner=target.gitcode_owner,
+                    mr_repo=target.gitcode_repo,
+                    branch_owner=target.branch_repo_owner,
+                    branch_repo=target.branch_repo_name,
+                )
+            except BranchRepoForkDeferred as exc:
+                log("bot1", f"defer sync for {event.state_key}: {exc}")
+                return ProcessResult(
+                    action=event.action,
+                    state_key=event.state_key,
+                    skipped=True,
+                    reason="branch_repo_fork_rate_limited",
+                    head_sha=head_sha,
+                    mirror_branch=mirror_branch,
+                )
+
+        head_sha, push_error = self._ensure_mirror_branch_pushed(
+            event=event,
+            target=target,
+            mirror=mirror,
+            mirror_branch=mirror_branch,
+            head_sha=head_sha,
+        )
+        if push_error is not None:
+            return push_error
+
+        existing_pr = mirror.resolve_open_mirror_pr(
+            github_pr=event.github_pr,
+            mirror_branch=mirror_branch,
+            state_pr_number=existing.gitcode_pr_number if existing else None,
+        )
+        mirror_fields = dict(
+            mirror_branch=mirror_branch,
+            github_pr=event.github_pr,
+            head_repo=event.head_repo,
+            head_ref=event.head_ref,
+            head_sha=head_sha,
+            base_repo=event.base_repo,
+            base_ref=event.base_ref,
+            base_sha=base_sha,
+            github_pr_title=event.pr_title,
+            github_pr_url=event.pr_url,
+            github_user=event.github_user,
+        )
+        if existing_pr is not None:
+            pr_number = existing_pr
+            mirror.update_mirror_pr(pr_number, **mirror_fields)
+            log("bot1", f"reusing mirror PR #{pr_number} on {mirror_branch}")
+        else:
+            pr_number, head_sha, create_error = self._create_mirror_pr_with_branch_retry(
+                event=event,
+                target=target,
+                mirror=mirror,
+                mirror_branch=mirror_branch,
+                head_sha=head_sha,
+                mirror_fields=mirror_fields,
+            )
+            if create_error is not None:
+                return create_error
+            assert pr_number is not None
+            if existing and existing.gitcode_pr_number and existing.gitcode_pr_number != pr_number:
+                log(
+                    "bot1",
+                    f"recreated mirror PR #{pr_number} "
+                    f"(replaces closed #{existing.gitcode_pr_number}) "
+                    f"for {event.state_key}",
+                )
+
+        mirror.mark_github_mirror_label(pr_number)
+
+        ci_triggered = False
+        if self._config.trigger_codearts_ci:
+            ci_triggered = mirror.trigger_codearts_ci(pr_number)
+        else:
+            log(
+                "bot1",
+                "BOT1_TRIGGER_CODEARTS_CI=0 — skipping pulls.request_test; "
+                "assuming CodeArts pipeline starts on mirror MR create",
+            )
+        self._mark_github_ci_running(event)
+
+        snapshots = list(existing.snapshots) if existing else []
+        if not any(normalize_sha(s.head_sha) == head_sha for s in snapshots):
+            snapshots.append(
+                MirrorSnapshot(
+                    mirror_branch=mirror_branch,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    gitcode_pr_number=pr_number,
+                    synced_at=_utc_now(),
+                )
+            )
+
+        record = MirrorSyncRecord(
+            state_key=event.state_key,
+            github_pr=event.github_pr,
+            github_repo=event.github_repo,
+            mirror_branch=mirror_branch,
+            base_branch=event.base_branch,
+            last_base_sha=base_sha,
+            gitcode_owner=target.gitcode_owner,
+            gitcode_repo=target.gitcode_repo,
+            gitcode_pr_number=pr_number,
+            last_head_sha=head_sha,
+            last_sync_at=_utc_now(),
+            ci_triggered_at=_utc_now(),
+            status="active",
+            snapshots=snapshots,
+            bot2=existing.bot2 if existing else Bot2Fields(),
+        )
+        self._store.upsert_sync(record)
+
+        return ProcessResult(
+            action=event.action,
+            state_key=event.state_key,
+            skipped=False,
+            reason="synced",
+            head_sha=head_sha,
+            mirror_branch=mirror_branch,
+            gitcode_pr_number=pr_number,
+            ci_triggered=ci_triggered,
+        )
+
+    def _handle_cleanup(self, event: PullRequestEvent) -> ProcessResult:
+        self._store.remove_pending_pr(event.state_key)
+
+        record = self._store.get_sync(event.state_key)
+        target = self._resolve_target(event)
+        if target is None and record:
+            target = MirrorTarget(
+                gitcode_owner=record.gitcode_owner,
+                gitcode_repo=record.gitcode_repo,
+            )
+        if target is None:
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="unmapped_github_repo",
+                head_sha=normalize_sha(event.head_sha),
+                mirror_branch=mirror_branch_name(event.github_pr),
+            )
+
+        mirror = self._mirror_service(target)
+        git_sync = self._git_syncer(event, target)
+
+        pr_numbers: set[int] = set()
+        branches: set[str] = {mirror_branch_name(event.github_pr)}
+
+        if record:
+            for snapshot in record.snapshots:
+                branches.add(snapshot.mirror_branch)
+                if snapshot.gitcode_pr_number is not None:
+                    pr_numbers.add(snapshot.gitcode_pr_number)
+
+        for pr_number, branch, _sha in mirror.list_open_mirror_prs(github_pr=event.github_pr):
+            pr_numbers.add(pr_number)
+            branches.add(branch)
+
+        for pr_number in sorted(pr_numbers):
+            mirror.close_mirror_pr(pr_number)
+
+        if not self._config.skip_git_sync:
+            for branch in sorted(branches):
+                try:
+                    git_sync.delete_mirror_branch(branch)
+                except Exception as exc:
+                    log("bot1", f"branch cleanup warning for {branch}: {exc}")
+        else:
+            log("bot1", "BOT1_SKIP_GIT_SYNC=1 — skipped branch delete")
+
+        latest_branch = record.mirror_branch if record else mirror_branch_name(event.github_pr)
+        if record:
+            record.status = "cleaned"
+            record.last_sync_at = _utc_now()
+            self._store.upsert_sync(record)
+        else:
+            self._store.upsert_sync(
+                MirrorSyncRecord(
+                    state_key=event.state_key,
+                    github_pr=event.github_pr,
+                    github_repo=event.github_repo,
+                    mirror_branch=latest_branch,
+                    base_branch=event.base_branch,
+                    gitcode_owner=target.gitcode_owner,
+                    gitcode_repo=target.gitcode_repo,
+                    status="cleaned",
+                    last_sync_at=_utc_now(),
+                )
+            )
+
+        return ProcessResult(
+            action=event.action,
+            state_key=event.state_key,
+            skipped=False,
+            reason="cleaned",
+            head_sha=normalize_sha(event.head_sha),
+            mirror_branch=latest_branch,
+            gitcode_pr_number=record.gitcode_pr_number if record else None,
+        )

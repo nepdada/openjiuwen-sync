@@ -1,0 +1,271 @@
+"""GitCode merge webhook event models."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from shared.utils.sha import normalize_sha
+
+
+@dataclass(frozen=True)
+class MergeEvent:
+    delivery_id: str
+    gitcode_owner: str
+    gitcode_repo: str
+    merge_request_id: int
+    target_branch: str
+    merge_commit_sha: str
+    pr_description: str = ""
+    pr_lookup_numbers: tuple[int, ...] = ()
+
+    @property
+    def gitcode_repo_full(self) -> str:
+        return f"{self.gitcode_owner}/{self.gitcode_repo}"
+
+    @property
+    def dedup_key(self) -> str:
+        return (
+            f"{self.gitcode_repo_full}:{self.merge_request_id}:"
+            f"{normalize_sha(self.merge_commit_sha)}"
+        )
+
+
+def _repo_from_payload(payload: dict[str, Any]) -> tuple[str, str]:
+    repository = payload.get("repository") or {}
+    if repository.get("full_name"):
+        owner, repo = str(repository["full_name"]).split("/", 1)
+        return owner, repo
+
+    project = payload.get("project") or {}
+    path = project.get("path_with_namespace") or project.get("full_name")
+    if path:
+        owner, repo = str(path).split("/", 1)
+        return owner, repo
+
+    owner = (
+        repository.get("owner", {}).get("login")
+        or project.get("namespace")
+        or project.get("owner", {}).get("username")
+        or ""
+    )
+    repo = repository.get("name") or project.get("name") or ""
+    if owner and repo:
+        return str(owner), str(repo)
+    raise ValueError("unable to resolve gitcode repository from webhook payload")
+
+
+def _mr_lookup_numbers(attrs: dict[str, Any]) -> tuple[int, ...]:
+    """Return PR numbers to try with the API (iid first, then number/id)."""
+    seen: set[int] = set()
+    numbers: list[int] = []
+    for key in ("iid", "number", "id"):
+        value = attrs.get(key)
+        if value is None:
+            continue
+        number = int(value)
+        if number in seen:
+            continue
+        seen.add(number)
+        numbers.append(number)
+    if not numbers:
+        raise ValueError("merge_request_id missing from webhook payload")
+    return tuple(numbers)
+
+
+def _mr_id_from_attrs(attrs: dict[str, Any]) -> int:
+    return _mr_lookup_numbers(attrs)[0]
+
+
+def _pr_description_from_attrs(attrs: dict[str, Any]) -> str:
+    for key in ("description", "body"):
+        value = attrs.get(key)
+        if value:
+            return str(value).strip()
+    return ""
+
+
+def _commit_sha_from_value(value: Any) -> str:
+    """Extract a git SHA from a string or GitCode/GitLab commit object."""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        for key in ("sha", "id", "commit_sha", "merge_commit_sha"):
+            sub = value.get(key)
+            if sub:
+                extracted = _commit_sha_from_value(sub)
+                if extracted:
+                    return extracted
+        return ""
+    text = str(value).strip()
+    if text.startswith("{") and text.endswith("}"):
+        return ""
+    return normalize_sha(text)
+
+
+def _merge_sha_from_attrs(attrs: dict[str, Any]) -> str:
+    for key in ("merge_commit_sha", "merge_commit_id", "last_commit", "sha"):
+        sha = _commit_sha_from_value(attrs.get(key))
+        if sha:
+            return sha
+    raise ValueError("merge_commit_sha missing from webhook payload")
+
+
+def _target_branch_from_attrs(attrs: dict[str, Any]) -> str:
+    branch = attrs.get("target_branch") or attrs.get("base", {}).get("ref")
+    if branch:
+        return str(branch).strip()
+    raise ValueError("target_branch missing from webhook payload")
+
+
+def _is_merged_event(payload: dict[str, Any]) -> bool:
+    object_kind = str(payload.get("object_kind") or payload.get("event_type") or "").lower()
+    if object_kind in {"merge_request", "pull_request"}:
+        attrs = payload.get("object_attributes") or payload.get("pull_request") or {}
+        action = str(attrs.get("action") or payload.get("action") or "").lower()
+        state = str(attrs.get("state") or "").lower()
+        merged = attrs.get("merged")
+        if action in {"merge", "merged"}:
+            return True
+        if state == "merged":
+            return True
+        if merged is True:
+            return True
+        if action == "close" and state == "merged":
+            return True
+        if action == "closed" and attrs.get("merged_at"):
+            return True
+        return False
+
+    action = str(payload.get("action") or "").lower()
+    if action in {"merge", "merged"}:
+        return True
+
+    attrs = payload.get("object_attributes") or payload.get("merge_request") or {}
+    if attrs:
+        state = str(attrs.get("state") or "").lower()
+        if state == "merged":
+            return True
+    return False
+
+
+def _pull_field(pull: object, *names: str, default: object = None) -> object:
+    if isinstance(pull, dict):
+        for name in names:
+            if name in pull and pull[name] is not None:
+                return pull[name]
+        return default
+    for name in names:
+        value = getattr(pull, name, None)
+        if value is not None:
+            return value
+    return default
+
+
+def is_merged_pull(pull: object) -> bool:
+    merged_at = _pull_field(pull, "merged_at")
+    merged_flag = _pull_field(pull, "merged")
+    if merged_at or merged_flag in {True, 1, "1", "true"}:
+        return True
+    state = str(_pull_field(pull, "state", default="") or "").strip().lower()
+    return state in {"merged", "merge"}
+
+
+def _mr_lookup_numbers_from_pull(pull: object) -> tuple[int, ...]:
+    seen: set[int] = set()
+    numbers: list[int] = []
+    for key in ("iid", "number", "id"):
+        value = _pull_field(pull, key)
+        if value is None:
+            continue
+        number = int(value)
+        if number in seen:
+            continue
+        seen.add(number)
+        numbers.append(number)
+    return tuple(numbers)
+
+
+def _merge_sha_from_pull(pull: object) -> str:
+    for key in ("merge_commit_sha", "merge_commit_id", "merge_commit", "last_commit", "sha"):
+        sha = _commit_sha_from_value(_pull_field(pull, key))
+        if sha:
+            return sha
+    return ""
+
+
+def _target_branch_from_pull(pull: object) -> str:
+    branch = _pull_field(pull, "target_branch", "base_branch")
+    if branch:
+        return str(branch).strip()
+    base = _pull_field(pull, "base")
+    if isinstance(base, dict):
+        ref = base.get("ref")
+        if ref:
+            return str(ref).strip()
+    raise ValueError("target_branch missing from gitcode pull")
+
+
+def _pr_description_from_pull(pull: object) -> str:
+    for key in ("description", "body"):
+        value = _pull_field(pull, key)
+        if value:
+            return str(value).strip()
+    return ""
+
+
+def merge_event_from_pull(
+    pull: object,
+    *,
+    gitcode_owner: str,
+    gitcode_repo: str,
+    delivery_id: str = "",
+) -> Optional[MergeEvent]:
+    """Build a merge event from ``pulls.list`` / ``pulls.get`` JSON or APIObject."""
+    if not is_merged_pull(pull):
+        return None
+
+    lookup_numbers = _mr_lookup_numbers_from_pull(pull)
+    if not lookup_numbers:
+        return None
+
+    merge_sha = _merge_sha_from_pull(pull)
+    if not merge_sha:
+        return None
+
+    return MergeEvent(
+        delivery_id=delivery_id,
+        gitcode_owner=gitcode_owner,
+        gitcode_repo=gitcode_repo,
+        merge_request_id=lookup_numbers[0],
+        target_branch=_target_branch_from_pull(pull),
+        merge_commit_sha=merge_sha,
+        pr_description=_pr_description_from_pull(pull),
+        pr_lookup_numbers=lookup_numbers,
+    )
+
+
+def parse_merge_event(payload: dict[str, Any], *, delivery_id: str = "") -> Optional[MergeEvent]:
+    if not _is_merged_event(payload):
+        return None
+
+    owner, repo = _repo_from_payload(payload)
+    attrs = (
+        payload.get("object_attributes")
+        or payload.get("pull_request")
+        or payload.get("merge_request")
+        or payload
+    )
+    if not isinstance(attrs, dict):
+        return None
+
+    return MergeEvent(
+        delivery_id=delivery_id,
+        gitcode_owner=owner,
+        gitcode_repo=repo,
+        merge_request_id=_mr_id_from_attrs(attrs),
+        target_branch=_target_branch_from_attrs(attrs),
+        merge_commit_sha=_merge_sha_from_attrs(attrs),
+        pr_description=_pr_description_from_attrs(attrs),
+        pr_lookup_numbers=_mr_lookup_numbers(attrs),
+    )
