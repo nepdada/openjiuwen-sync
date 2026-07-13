@@ -48,18 +48,15 @@ def test_format_writeback_comment_neutralizes_hash_in_body() -> None:
     assert "需要补充测试" in body
 
 
-def test_format_writeback_comment_includes_gitcode_author() -> None:
+def test_format_writeback_comment_omits_gitcode_author_metadata() -> None:
     body = format_writeback_comment(
         head_sha="abc123",
         body="review feedback",
         stale=False,
-        gitcode_author="mingw69",
-        gitcode_author_id="12345",
-        gitcode_created_at="2026-01-02T00:00:00Z",
     )
-    assert "gitcode_author: `mingw69`" in body
-    assert "gitcode_user_id: `12345`" in body
-    assert "gitcode_created_at: `2026-01-02T00:00:00Z`" in body
+    assert "gitcode_author" not in body
+    assert "gitcode_user_id" not in body
+    assert "gitcode_created_at" not in body
     assert "review feedback" in body
 
 

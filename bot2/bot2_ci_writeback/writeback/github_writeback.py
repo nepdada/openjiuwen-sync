@@ -165,9 +165,6 @@ class GitHubWritebackService:
                 head_sha=payload.head_sha,
                 body=payload.comment_body,
                 stale=payload.stale,
-                gitcode_author=payload.gitcode_author,
-                gitcode_author_id=payload.gitcode_author_id,
-                gitcode_created_at=payload.gitcode_created_at,
             )
             comment_id, comment_kind, review_fallback = self._post_comment(payload, comment_body)
             applied = self.sync_labels(payload, stale=payload.stale)

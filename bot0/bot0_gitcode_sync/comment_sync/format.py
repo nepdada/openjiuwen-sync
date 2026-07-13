@@ -8,10 +8,30 @@ from shared.gitcode_comments.format import neutralize_github_hash_autolinks
 
 DEFAULT_COMMENT_SYNC_MARKER = "<!-- bot0-gitcode-comment-sync -->"
 
-_GITCODE_COMMENT_ID_RE = re.compile(
-    r"gitcode_comment_id:\s*`?([0-9]+)`?",
+_LEGACY_GITCODE_COMMENT_ID_RE = re.compile(
+    r"gitcode_comment_id:\s*`?(\S+?)`?",
     re.IGNORECASE,
 )
+_EMBEDDED_COMMENT_ID_RE = re.compile(
+    r"<!--\s*[^\n]*?\bid:\s*(\S+)\s*-->",
+    re.IGNORECASE,
+)
+
+
+def _sync_marker_with_id(marker: str, gitcode_comment_id: str) -> str:
+    text = (marker or "").strip()
+    comment_id = (gitcode_comment_id or "").strip()
+    if text.startswith("<!--") and text.endswith("-->"):
+        inner = text[4:-3].strip()
+        return f"<!-- {inner} id:{comment_id} -->"
+    return f"{text} id:{comment_id}"
+
+
+def _marker_present(body: str, marker: str) -> bool:
+    stem = (marker or "").strip()
+    if stem.startswith("<!--") and stem.endswith("-->"):
+        stem = stem[4:-3].strip()
+    return stem in (body or "")
 
 
 def format_sync_comment(
@@ -19,27 +39,21 @@ def format_sync_comment(
     marker: str,
     gitcode_comment_id: str,
     body: str,
-    gitcode_author: str = "",
-    gitcode_created_at: str = "",
 ) -> str:
     lines = [
-        marker,
-        f"gitcode_comment_id: `{gitcode_comment_id}`",
+        _sync_marker_with_id(marker, gitcode_comment_id),
+        "",
+        neutralize_github_hash_autolinks((body or "").strip()),
     ]
-    author = (gitcode_author or "").strip()
-    if author:
-        lines.append(f"gitcode_author: `{author}`")
-    created_at = (gitcode_created_at or "").strip()
-    if created_at:
-        lines.append(f"gitcode_created_at: `{created_at}`")
-    lines.append("")
-    lines.append(neutralize_github_hash_autolinks((body or "").strip()))
     return "\n".join(lines)
 
 
 def extract_gitcode_comment_id(body: str) -> str:
-    match = _GITCODE_COMMENT_ID_RE.search(body or "")
-    return match.group(1) if match else ""
+    embedded = _EMBEDDED_COMMENT_ID_RE.search(body or "")
+    if embedded:
+        return embedded.group(1)
+    legacy = _LEGACY_GITCODE_COMMENT_ID_RE.search(body or "")
+    return legacy.group(1) if legacy else ""
 
 
 def extract_synced_ids_from_github_comments(
@@ -51,7 +65,7 @@ def extract_synced_ids_from_github_comments(
     synced: dict[str, str] = {}
     for item in comments:
         body = str(item.get("body") or "")
-        if marker not in body:
+        if not _marker_present(body, marker):
             continue
         gitcode_id = extract_gitcode_comment_id(body)
         github_id = item.get("id")

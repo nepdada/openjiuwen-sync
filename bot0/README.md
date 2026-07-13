@@ -65,7 +65,7 @@ python -m bot0_gitcode_sync handle tests/fixtures/merge_request_merged.json
 ### B. GitCode 原生 MR（无 Bot1 metadata，`BOT0_EXPORT_GITCODE_NATIVE_PR=true`）
 
 1. 从 GitCode 拉 MR 详情，向 **GitHub fork 仓** push export 分支（默认 **MR head**，head 已在 base 里时 fallback **merge commit**）
-2. 在 upstream 创建 PR（`[mirror] org/repo#id: title`），打 `gitcode-mirror` 标签
+2. 在 upstream 创建 PR（使用 GitCode MR 原标题），打 `check-successful` 标签
 3. 调用 GitHub API merge 该导出 PR（`BOT0_NATIVE_PR_MERGE_METHOD`，默认 `merge`）
 4. 可选：删除 fork 上的 export 分支（`BOT0_DELETE_EXPORTED_BRANCH_AFTER_MERGE`，需 `GITHUB_FORK_TOKEN` 对个人 fork 有写权限）
 5. 同上 code sync（GitCode `develop` → GitHub `develop`）

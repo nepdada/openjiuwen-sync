@@ -56,7 +56,7 @@ def _config(tmp_path: Path) -> Bot0Config:
         native_pr_branch_prefix="gitcode-mr-",
         native_pr_merge_method="merge",
         export_native_pr_non_fatal=True,
-        native_pr_mirror_label="gitcode-mirror",
+        native_pr_mirror_label="check-successful",
         delete_exported_branch_after_merge=True,
         comment_sync_enabled=False,
         comment_sync_worker_enabled=True,
@@ -272,7 +272,7 @@ def test_exporter_falls_back_to_merge_commit_when_head_in_base(
     github.merge_pull_request_single_method.return_value = "merge"
     github.is_pr_merged.return_value = False
     github.is_pr_open.return_value = True
-    github.add_labels.return_value = ["gitcode-mirror"]
+    github.add_labels.return_value = ["check-successful"]
 
     exporter = NativePrExporter(config, store, gitcode=gitcode, github=github)
     monkeypatch.setattr(

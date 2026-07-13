@@ -8,6 +8,7 @@ from typing import Optional
 from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeAPIError
 
+from bot1_pr_mirror.bot0_export_filter import is_bot0_export_event
 from bot1_pr_mirror.branch_repo import BranchRepoForkDeferred, ensure_branch_repo_forked
 from bot1_pr_mirror.config import Bot1Config
 from bot1_pr_mirror.git_sync import GitMirrorSync, GitSyncError
@@ -341,6 +342,22 @@ class PREventHandler:
         head_sha = normalize_sha(event.head_sha)
         mirror_branch = mirror_branch_name(event.github_pr, head_sha)
 
+        if is_bot0_export_event(self._config, event):
+            self._store.remove_pending_pr(event.state_key)
+            log(
+                "bot1",
+                f"skip bot0 export PR {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot0_export_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
         target = self._resolve_target(event)
         if target is None:
             return ProcessResult(
@@ -366,6 +383,7 @@ class PREventHandler:
             base_sha=normalize_sha(event.base_sha),
             pr_title=event.pr_title,
             pr_url=event.pr_url,
+            pr_body=event.pr_body,
             github_user=event.github_user,
             last_action=event.action,
             queued_at=existing.queued_at if existing else now,
@@ -440,6 +458,22 @@ class PREventHandler:
         head_sha = normalize_sha(event.head_sha)
         base_sha = normalize_sha(event.base_sha)
         mirror_branch = mirror_branch_name(event.github_pr)
+
+        if is_bot0_export_event(self._config, event):
+            self._store.remove_pending_pr(event.state_key)
+            log(
+                "bot1",
+                f"skip bot0 export PR mirror {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot0_export_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
 
         target = self._resolve_target(event)
         if target is None:
@@ -636,6 +670,23 @@ class PREventHandler:
 
     def _handle_cleanup(self, event: PullRequestEvent) -> ProcessResult:
         self._store.remove_pending_pr(event.state_key)
+        head_sha = normalize_sha(event.head_sha)
+        mirror_branch = mirror_branch_name(event.github_pr)
+
+        if is_bot0_export_event(self._config, event):
+            log(
+                "bot1",
+                f"skip bot0 export PR cleanup {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot0_export_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
 
         record = self._store.get_sync(event.state_key)
         target = self._resolve_target(event)

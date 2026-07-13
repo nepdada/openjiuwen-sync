@@ -247,8 +247,6 @@ class CommentSyncWorker:
             marker=self._config.comment_sync_marker,
             gitcode_comment_id=comment.comment_id,
             body=comment.body,
-            gitcode_author=comment.author,
-            gitcode_created_at=comment.created_at,
         )
 
         def _create() -> int:

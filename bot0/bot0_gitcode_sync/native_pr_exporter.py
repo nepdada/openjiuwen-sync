@@ -17,7 +17,6 @@ from bot0_gitcode_sync.config import Bot0Config
 from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
 from bot0_gitcode_sync.github_client import (
     GITCODE_MIRROR_LABEL,
-    NATIVE_EXPORT_COMMENT_BODY,
     GitHubSyncClient,
 )
 from bot0_gitcode_sync.github_fork_repo import (
@@ -28,6 +27,7 @@ from bot0_gitcode_sync.github_fork_repo import (
 from bot0_gitcode_sync.naming import export_pr_title
 from bot0_gitcode_sync.models.events import MergeEvent
 from bot0_gitcode_sync.state.store import NativeExportRecord, StateStore
+from shared.github_native_export import NATIVE_EXPORT_PR_MARKER
 from shared.config import MirrorTarget
 from shared.logging.console import log
 from shared.retry import is_transient_github_error, retry_call
@@ -231,37 +231,18 @@ def resolve_export_fetch_spec(mr: GitCodeMrDetails, push_sha: str) -> str:
     return ""
 
 
-def build_github_pr_title(mr: GitCodeMrDetails, *, gitcode_repo: str) -> str:
+def build_github_pr_title(mr: GitCodeMrDetails, *, gitcode_repo: str = "") -> str:
     return export_pr_title(
-        gitcode_repo=gitcode_repo,
         gitcode_mr_id=mr.merge_request_id,
         gitcode_mr_title=mr.title,
     )
 
 
 def build_github_pr_body(mr: GitCodeMrDetails, *, github_fork_repo: str = "") -> str:
-    lines = [
-        "## GitCode Merge Request Export",
-        "",
-        f"- **GitCode MR ID:** #{mr.merge_request_id}",
-        f"- **GitCode MR URL:** {mr.web_url}",
-        f"- **Author:** {mr.author or 'unknown'}",
-        f"- **Source branch:** `{mr.source_branch}`",
-        f"- **Target branch:** `{mr.target_branch}`",
-        f"- **Merge commit:** `{mr.merge_commit_sha}`",
-    ]
-    if github_fork_repo:
-        lines.append(f"- **GitHub export fork:** `{github_fork_repo}`")
-    lines.extend(
-        [
-            "",
-            "This PR was originally reviewed and merged on GitCode. "
-            "It is exported to GitHub for traceability.",
-        ]
-    )
-    if mr.description:
-        lines.extend(["", "---", "", mr.description])
-    return "\n".join(lines)
+    description = (mr.description or "").strip()
+    if description:
+        return f"{NATIVE_EXPORT_PR_MARKER}\n\n{description}"
+    return NATIVE_EXPORT_PR_MARKER
 
 
 class NativePrExporter:
@@ -951,27 +932,9 @@ class NativePrExporter:
         if result.export_status == EXPORT_STATUS_FAILED:
             return
         self._maybe_cleanup_merged_export_branch(github_repo, result)
-        self._post_export_actions(
-            github_repo,
-            result.github_pr_number,
-            result.merge_request_id,
-        )
+        self._post_export_actions(github_repo, result.github_pr_number)
 
-    def _post_export_actions(self, github_repo: str, github_pr: int, mr_id: int) -> None:
-        comment_body = NATIVE_EXPORT_COMMENT_BODY.format(mr_id=mr_id)
-        try:
-            retry_call(
-                lambda: self._github.create_pr_comment(github_repo, github_pr, comment_body),
-                max_attempts=self._config.api_retry_attempts,
-                should_retry=is_transient_github_error,
-            )
-        except Exception:
-            log(
-                "bot0",
-                f"native export comment failed for {github_repo}#{github_pr}\n"
-                f"{traceback.format_exc()}",
-            )
-
+    def _post_export_actions(self, github_repo: str, github_pr: int) -> None:
         label = self._config.merged_label
         if label:
             try:

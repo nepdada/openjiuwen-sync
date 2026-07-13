@@ -23,6 +23,7 @@ class PullRequestEvent:
     pr_title: str
     pr_url: str
     github_user: str
+    pr_body: str = ""
 
     @property
     def github_repo(self) -> str:
@@ -97,6 +98,7 @@ def parse_pull_request_event(
         pr_title=str(pull_request.get("title") or ""),
         pr_url=str(pull_request.get("html_url") or ""),
         github_user=github_user,
+        pr_body=str(pull_request.get("body") or ""),
     )
 
 
@@ -145,4 +147,5 @@ def pull_request_event_from_api(
         pr_title=str(pull_request.get("title") or ""),
         pr_url=str(pull_request.get("html_url") or ""),
         github_user=github_user,
+        pr_body=str(pull_request.get("body") or ""),
     )

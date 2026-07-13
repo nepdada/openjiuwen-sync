@@ -147,6 +147,7 @@ class PendingPR:
     queued_at: str
     updated_at: str
     github_user: str = ""
+    pr_body: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +162,7 @@ class PendingPR:
             "base_sha": self.base_sha,
             "pr_title": self.pr_title,
             "pr_url": self.pr_url,
+            "pr_body": self.pr_body,
             "github_user": self.github_user,
             "last_action": self.last_action,
             "queued_at": self.queued_at,
@@ -181,6 +183,7 @@ class PendingPR:
             base_sha=str(data["base_sha"]),
             pr_title=str(data.get("pr_title") or ""),
             pr_url=str(data.get("pr_url") or ""),
+            pr_body=str(data.get("pr_body") or ""),
             github_user=str(data.get("github_user") or ""),
             last_action=str(data.get("last_action") or ""),
             queued_at=str(data.get("queued_at") or ""),
@@ -202,6 +205,7 @@ class PendingPR:
             pr_title=self.pr_title,
             pr_url=self.pr_url,
             github_user=self.github_user,
+            pr_body=self.pr_body,
         )
 
 

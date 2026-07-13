@@ -50,20 +50,8 @@ def format_writeback_comment(
     head_sha: str,
     body: str,
     stale: bool,
-    gitcode_author: str = "",
-    gitcode_author_id: str = "",
-    gitcode_created_at: str = "",
 ) -> str:
     lines = [META_START, f"head_sha: `{head_sha}`"]
-    author = (gitcode_author or "").strip()
-    if author:
-        lines.append(f"gitcode_author: `{author}`")
-    author_id = (gitcode_author_id or "").strip()
-    if author_id:
-        lines.append(f"gitcode_user_id: `{author_id}`")
-    created_at = (gitcode_created_at or "").strip()
-    if created_at:
-        lines.append(f"gitcode_created_at: `{created_at}`")
     if stale:
         lines.append(
             "_Stale: GitHub PR head has moved on; "

@@ -66,7 +66,7 @@ def _config(tmp_path: Path, **overrides: object) -> Bot0Config:
         native_pr_branch_prefix="gitcode-mr-",
         native_pr_merge_method="merge",
         export_native_pr_non_fatal=True,
-        native_pr_mirror_label="gitcode-mirror",
+        native_pr_mirror_label="check-successful",
         delete_exported_branch_after_merge=True,
         comment_sync_enabled=False,
         comment_sync_worker_enabled=True,
@@ -149,13 +149,12 @@ def test_build_github_pr_title_and_body() -> None:
     mr = parse_mr_details(_native_pull(), fallback=event)
     assert (
         build_github_pr_title(mr, gitcode_repo="openJiuwen/test-sync")
-        == "[mirror] openJiuwen/test-sync#123: Add feature"
+        == "Add feature"
     )
     body = build_github_pr_body(mr)
-    assert "GitCode MR ID" in body
-    assert "traceability" in body
+    assert body.startswith("<!-- bot0-gitcode-native-export -->")
     assert "Native GitCode PR body" in body
-    assert "**Source branch:** `feature/foo`" in body
+    assert "**Source branch:**" not in body
 
 
 def test_parse_mr_details_uses_head_ref_when_source_branch_missing() -> None:
@@ -174,7 +173,7 @@ def test_parse_mr_details_uses_head_ref_when_source_branch_missing() -> None:
     )
     mr = parse_mr_details(pull, fallback=event)
     assert mr.source_branch == "develop"
-    assert "develop" in build_github_pr_body(mr)
+    assert build_github_pr_body(mr) == "<!-- bot0-gitcode-native-export -->"
 
 
 def test_exporter_creates_branch_pr_and_merges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -228,7 +227,7 @@ def test_exporter_creates_branch_pr_and_merges(tmp_path: Path, monkeypatch: pyte
         99,
         merge_method="merge",
     )
-    github.add_labels.assert_any_call("openJiuwen-ai/test-sync", 99, ["gitcode-mirror"])
+    github.add_labels.assert_any_call("openJiuwen-ai/test-sync", 99, ["check-successful"])
     github.delete_branch.assert_called_once_with(
         "openJiuwen-bot/bot0-branches",
         "gitcode-mr-123-deadbee",

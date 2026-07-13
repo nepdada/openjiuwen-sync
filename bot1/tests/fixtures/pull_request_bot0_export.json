@@ -1,0 +1,34 @@
+{
+  "action": "opened",
+  "number": 789,
+  "pull_request": {
+    "number": 789,
+    "title": "Add feature from GitCode",
+    "html_url": "https://github.com/acme/demo/pull/789",
+    "merged": false,
+    "user": { "login": "bot-user" },
+    "head": {
+      "sha": "abc123def4567890abcdef1234567890abcdef12",
+      "ref": "gitcode-mr-46-42cef48",
+      "repo": {
+        "full_name": "acme-bot/demo-fork",
+        "name": "demo-fork",
+        "owner": { "login": "acme-bot" }
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "2222222222222222222222222222222222222222",
+      "repo": {
+        "full_name": "acme/demo",
+        "name": "demo",
+        "owner": { "login": "acme" }
+      }
+    }
+  },
+  "repository": {
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" }
+  }
+}

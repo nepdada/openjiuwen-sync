@@ -64,7 +64,7 @@ def bot0_test_config(tmp_path, **overrides: object) -> Bot0Config:
         native_pr_branch_prefix="gitcode-mr-",
         native_pr_merge_method="merge",
         export_native_pr_non_fatal=True,
-        native_pr_mirror_label="gitcode-mirror",
+        native_pr_mirror_label="check-successful",
         delete_exported_branch_after_merge=True,
         comment_sync_enabled=False,
         comment_sync_worker_enabled=True,
@@ -97,9 +97,11 @@ def test_format_and_extract_gitcode_comment_id() -> None:
         marker="<!-- bot0-gitcode-comment-sync -->",
         gitcode_comment_id="99",
         body="hello",
-        gitcode_author="alice",
     )
+    assert "<!-- bot0-gitcode-comment-sync id:99 -->" in body
     assert extract_gitcode_comment_id(body) == "99"
+    assert "gitcode_author" not in body
+    assert "gitcode_comment_id:" not in body
     assert "hello" in body
 
 

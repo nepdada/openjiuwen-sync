@@ -17,12 +17,7 @@ The corresponding GitCode Pull Request has been merged successfully.
 
 The latest code has already been synchronized from GitCode to GitHub."""
 
-NATIVE_EXPORT_COMMENT_BODY = (
-    "This PR was exported from GitCode MR #{mr_id}. "
-    "GitCode is the source of truth; the target branch has been synchronized from GitCode."
-)
-
-GITCODE_MIRROR_LABEL = "gitcode-mirror"
+GITCODE_MIRROR_LABEL = "check-successful"
 
 
 class GitHubSyncClient:

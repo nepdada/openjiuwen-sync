@@ -238,8 +238,8 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
         or "gitcode-mr-",
         native_pr_merge_method=os.getenv("BOT0_NATIVE_PR_MERGE_METHOD", "merge").strip() or "merge",
         export_native_pr_non_fatal=_env_bool("BOT0_EXPORT_NATIVE_PR_NON_FATAL", True),
-        native_pr_mirror_label=os.getenv("BOT0_NATIVE_PR_MIRROR_LABEL", "gitcode-mirror").strip()
-        or "gitcode-mirror",
+        native_pr_mirror_label=os.getenv("BOT0_NATIVE_PR_MIRROR_LABEL", "check-successful").strip()
+        or "check-successful",
         delete_exported_branch_after_merge=_env_bool(
             "BOT0_DELETE_EXPORTED_BRANCH_AFTER_MERGE",
             True,

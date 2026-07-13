@@ -56,6 +56,8 @@ class Bot1Config:
     github_poll_tokens: tuple[str, ...]
     github_api_timeout_seconds: float
     github_api_retry_attempts: int
+    skip_bot0_export_prs: bool = True
+    bot0_export_branch_prefix: str = "gitcode-mr-"
 
     @property
     def github_remote_url(self) -> str:
@@ -195,4 +197,8 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         github_poll_tokens=_parse_poll_tokens(github_token),
         github_api_timeout_seconds=float(os.getenv("BOT1_GITHUB_API_TIMEOUT_SECONDS", "60")),
         github_api_retry_attempts=int(os.getenv("BOT1_GITHUB_API_RETRY_ATTEMPTS", "3")),
+        skip_bot0_export_prs=_env_bool("BOT1_SKIP_BOT0_EXPORT_PRS", True),
+        bot0_export_branch_prefix=(
+            os.getenv("BOT1_BOT0_EXPORT_BRANCH_PREFIX", "gitcode-mr-").strip() or "gitcode-mr-"
+        ),
     )

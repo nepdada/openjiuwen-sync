@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 import httpx
 
-from bot1_pr_mirror.config import Bot1Config
+from bot1_pr_mirror.bot0_export_filter import purge_bot0_export_pending
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
 from bot1_pr_mirror.github_retry import call_github_with_retry
@@ -105,6 +105,8 @@ class PendingMirrorPoller:
     def run_once(self, *, log_waiting: bool = True) -> list[PendingPollOutcome]:
         store = self._store_factory()
         outcomes: list[PendingPollOutcome] = []
+
+        purge_bot0_export_pending(self._config, store)
 
         if self._github_scan:
             with self._handler_factory() as handler:

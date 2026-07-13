@@ -52,7 +52,7 @@ def _config(tmp_path) -> Bot0Config:
         native_pr_branch_prefix="gitcode-mr-",
         native_pr_merge_method="merge",
         export_native_pr_non_fatal=True,
-        native_pr_mirror_label="gitcode-mirror",
+        native_pr_mirror_label="check-successful",
         delete_exported_branch_after_merge=True,
         comment_sync_enabled=False,
         comment_sync_worker_enabled=True,

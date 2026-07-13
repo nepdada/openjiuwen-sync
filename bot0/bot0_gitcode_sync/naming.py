@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+_GITHUB_PR_TITLE_MAX = 256
+
 
 def export_pr_title(
     *,
-    gitcode_repo: str,
     gitcode_mr_id: int,
     gitcode_mr_title: str = "",
 ) -> str:
-    """Mirror-style title: ``[mirror] gitcode_org/repo#123: original title``."""
-    base = f"[mirror] {gitcode_repo}#{gitcode_mr_id}"
+    """GitHub PR title for a native export: reuse the GitCode MR title when possible."""
     title = (gitcode_mr_title or "").strip()
     if not title:
-        return base
-    if len(title) > 80:
-        title = title[:77] + "..."
-    return f"{base}: {title}"
+        return f"#{gitcode_mr_id}"
+    if len(title) > _GITHUB_PR_TITLE_MAX:
+        return title[: _GITHUB_PR_TITLE_MAX - 3] + "..."
+    return title
