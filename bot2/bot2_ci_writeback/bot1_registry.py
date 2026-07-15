@@ -83,3 +83,59 @@ def load_gitcode_pr_numbers(
             f"{len(numbers)} gitcode PR(s) from {path}",
         )
     return sorted(numbers)
+
+
+def find_gitcode_pr_for_github(
+    path: Path,
+    *,
+    github_repo: str,
+    github_pr: int,
+    preferred_target: Optional[MirrorTarget] = None,
+) -> Optional[tuple[str, str, int]]:
+    """Return ``(gitcode_owner, gitcode_repo, gitcode_pr)`` for a GitHub PR from Bot 1 state."""
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    want_repo = (github_repo or "").strip()
+    try:
+        want_pr = int(github_pr)
+    except (TypeError, ValueError):
+        return None
+
+    matches: list[tuple[str, str, int]] = []
+    for item in (raw.get("syncs") or {}).values():
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("status") or "active") != "active":
+            continue
+        if str(item.get("github_repo") or "").strip() != want_repo:
+            continue
+        try:
+            if int(item.get("github_pr")) != want_pr:
+                continue
+        except (TypeError, ValueError):
+            continue
+        owner = str(item.get("gitcode_owner") or "").strip()
+        repo = str(item.get("gitcode_repo") or "").strip()
+        number = item.get("gitcode_pr_number")
+        if not owner or not repo or number is None:
+            continue
+        try:
+            matches.append((owner, repo, int(number)))
+        except (TypeError, ValueError):
+            continue
+
+    if not matches:
+        return None
+    if preferred_target is not None:
+        for owner, repo, number in matches:
+            if (
+                owner == preferred_target.gitcode_owner
+                and repo == preferred_target.gitcode_repo
+            ):
+                return owner, repo, number
+    return matches[0]

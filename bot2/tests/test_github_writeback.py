@@ -161,7 +161,57 @@ def test_writeback_removes_ci_running_on_terminal_status() -> None:
         )
     )
 
-    client.remove_label.assert_called_once_with("acme/demo", 1, CIStatus.RUNNING.value)
+    assert client.remove_label.call_args_list == [
+        (("acme/demo", 1, CIStatus.RUNNING.value),),
+        (("acme/demo", 1, CIStatus.FAILED.value),),
+    ]
+
+
+def test_sync_labels_successful_clears_failed() -> None:
+    client = MagicMock()
+    client.add_labels.return_value = ["ci-successful"]
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    applied = service.sync_labels(
+        WritebackPayload(
+            github_repo="acme/demo",
+            github_pr=121,
+            head_sha="abc1234567890abcdef1234567890abcdef12345678",
+            status=CIStatus.SUCCESSFUL,
+            labels=("ci-successful", "ci-failed"),
+        ),
+        stale=False,
+    )
+
+    assert client.remove_label.call_args_list == [
+        (("acme/demo", 121, CIStatus.RUNNING.value),),
+        (("acme/demo", 121, CIStatus.FAILED.value),),
+    ]
+    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-successful"])
+    assert applied == ["ci-successful"]
+
+
+def test_sync_labels_failed_clears_successful() -> None:
+    client = MagicMock()
+    client.add_labels.return_value = ["ci-failed"]
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    service.sync_labels(
+        WritebackPayload(
+            github_repo="acme/demo",
+            github_pr=121,
+            head_sha="abc1234567890abcdef1234567890abcdef12345678",
+            status=CIStatus.FAILED,
+            labels=("ci-failed",),
+        ),
+        stale=False,
+    )
+
+    assert client.remove_label.call_args_list == [
+        (("acme/demo", 121, CIStatus.RUNNING.value),),
+        (("acme/demo", 121, CIStatus.SUCCESSFUL.value),),
+    ]
+    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-failed"])
 
 
 def test_stale_writeback_skips_label_changes() -> None:

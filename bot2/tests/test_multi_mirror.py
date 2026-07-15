@@ -22,6 +22,7 @@ def _config(tmp_path) -> Bot2Config:
         state_file=tmp_path / "state.json",
         poll_interval_seconds=60,
         writeback_retry_attempts=1,
+        pending_max_attempts=10,
         enable_check_run=False,
         enable_cleanup=False,
         bot1_state_file=None,

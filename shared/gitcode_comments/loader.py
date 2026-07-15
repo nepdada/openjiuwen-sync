@@ -12,6 +12,7 @@ from shared.gitcode_comments.review import (
     parse_review_anchor,
 )
 from shared.gitcode_comments.rules import GitCodeComment, should_sync_comment
+from shared.logging.console import log
 
 
 def list_merge_request_comments(
@@ -20,34 +21,69 @@ def list_merge_request_comments(
     owner: str,
     repo: str,
     mr_number: int,
+    include_issue_comments: bool = True,
 ) -> list[GitCodeComment]:
+    """Merge comments from several GitCode APIs.
+
+    Individual sources are soft-failed (404 / 429 / network): one broken surface
+    must not abort the whole load. GitCode mirror MRs often are not Issues; callers
+    that already know this can set ``include_issue_comments=False`` to save quota.
+    """
     merged: dict[str, GitCodeComment] = {}
 
-    for source, batch in (
-        ("issues", _fetch_issue_comments(client, owner=owner, repo=repo, pr_number=mr_number)),
-        (
-            "pulls",
-            _fetch_pull_comments(
-                client,
-                owner=owner,
-                repo=repo,
-                pr_number=mr_number,
-                comment_type="pr_comment",
+    sources: list[tuple[str, object]] = []
+    if include_issue_comments:
+        sources.append(
+            ("issues", lambda: _fetch_issue_comments(
+                client, owner=owner, repo=repo, pr_number=mr_number
+            ))
+        )
+    sources.extend(
+        [
+            (
+                "pulls",
+                lambda: _fetch_pull_comments(
+                    client,
+                    owner=owner,
+                    repo=repo,
+                    pr_number=mr_number,
+                    comment_type="pr_comment",
+                ),
             ),
-        ),
-        (
-            "pulls-diff",
-            _fetch_pull_comments(
-                client,
-                owner=owner,
-                repo=repo,
-                pr_number=mr_number,
-                comment_type="diff_comment",
+            (
+                "pulls-diff",
+                lambda: _fetch_pull_comments(
+                    client,
+                    owner=owner,
+                    repo=repo,
+                    pr_number=mr_number,
+                    comment_type="diff_comment",
+                ),
             ),
-        ),
-        ("pulls-all", _fetch_pull_comments(client, owner=owner, repo=repo, pr_number=mr_number)),
-        ("discussions-v4", _fetch_v4_discussion_notes(client, owner=owner, repo=repo, pr_number=mr_number)),
-    ):
+            (
+                "pulls-all",
+                lambda: _fetch_pull_comments(
+                    client, owner=owner, repo=repo, pr_number=mr_number
+                ),
+            ),
+            (
+                "discussions-v4",
+                lambda: _fetch_v4_discussion_notes(
+                    client, owner=owner, repo=repo, pr_number=mr_number
+                ),
+            ),
+        ]
+    )
+
+    for source, loader in sources:
+        try:
+            batch = loader()
+        except Exception as exc:
+            log(
+                "gitcode-comments",
+                f"skip {owner}/{repo}!{mr_number} source={source}: {exc}",
+            )
+            continue
         for comment in batch:
             existing = merged.get(comment.comment_id)
             if existing is None:
@@ -81,7 +117,9 @@ def _fetch_issue_comments(
             per_page=100,
         )
     except Exception as exc:
-        if _is_issue_not_found(exc):
+        # MR numbers are often not Issues on GitCode; also absorb 429 so one
+        # rate-limited surface does not abort merging other comment sources.
+        if _is_soft_comment_fetch_error(exc):
             return []
         raise
     return _normalize_comments(raw_comments, source="issues")
@@ -106,7 +144,12 @@ def _fetch_pull_comments(
         owner=owner,
         repo=repo,
     )
-    raw_comments = client.request("GET", path, params=params)
+    try:
+        raw_comments = client.request("GET", path, params=params)
+    except Exception as exc:
+        if _is_soft_comment_fetch_error(exc):
+            return []
+        raise
     if not isinstance(raw_comments, list):
         return []
     return _normalize_comments(raw_comments, source=source)
@@ -128,7 +171,12 @@ def _fetch_v4_discussion_notes(
         params: dict[str, object] = {"per_page": 100}
         if end_id:
             params["end_id"] = end_id
-        raw = client.request("GET", path, params=params)
+        try:
+            raw = client.request("GET", path, params=params)
+        except Exception as exc:
+            if _is_soft_comment_fetch_error(exc):
+                return comments
+            raise
         if not isinstance(raw, dict):
             break
         discussions = raw.get("data")
@@ -383,3 +431,18 @@ def _comment_author(raw: object | None) -> str:
 def _is_issue_not_found(exc: Exception) -> bool:
     text = str(exc).lower()
     return "404" in text and ("issue not found" in text or "not found" in text)
+
+
+def _is_soft_comment_fetch_error(exc: Exception) -> bool:
+    """Errors that should not abort multi-source MR comment loading."""
+    if _is_issue_not_found(exc):
+        return True
+    text = str(exc).lower()
+    if "429" in text or "too large" in text or "rate limit" in text:
+        return True
+    if "404" in text:
+        return True
+    status = getattr(exc, "status_code", None)
+    if status in {404, 429, 500, 502, 503, 504}:
+        return True
+    return False

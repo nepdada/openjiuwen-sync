@@ -76,6 +76,29 @@ def test_mirror_map_resolve_and_unique_targets() -> None:
     }
 
 
+def test_resolve_gitcode_target_keeps_external_branch_repo() -> None:
+    mirror_map = MirrorMap(
+        entries={
+            "openJiuwen-ai/test-sync": MirrorTarget(
+                "openJiuwen",
+                "test-sync",
+                branch_owner="openjiuwen-sync",
+                branch_repo="bot1-branches-test-sync",
+            ),
+        }
+    )
+    target = mirror_map.resolve_gitcode_target("openJiuwen", "test-sync")
+    assert target is not None
+    assert target.full_name == "openJiuwen/test-sync"
+    assert target.branch_full_name == "openjiuwen-sync/bot1-branches-test-sync"
+    assert target.uses_external_branch_repo is True
+    # Case-insensitive match (webhook path casing can differ).
+    assert (
+        mirror_map.resolve_gitcode_target("openjiuwen", "Test-Sync").branch_full_name
+        == "openjiuwen-sync/bot1-branches-test-sync"
+    )
+
+
 def test_load_mirror_map_from_env(monkeypatch) -> None:
     monkeypatch.setenv(
         "BOT_MIRROR_MAP",

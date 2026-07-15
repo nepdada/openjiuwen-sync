@@ -10,7 +10,6 @@ import httpx
 from shared.utils.sha import normalize_sha
 
 CLA_CHECK_NAMES = frozenset({"license/cla", "CLA Assistant"})
-IGNORED_CHECK_CONCLUSIONS = frozenset({"skipped", "neutral"})
 MERGEABLE_POLL_ATTEMPTS = 10
 MERGEABLE_POLL_INTERVAL_SEC = 2.0
 
@@ -41,7 +40,6 @@ class GitHubPRGate:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        self._check_runs_cache: dict[str, list[dict[str, Any]]] = {}
         self._commit_status_cache: dict[str, dict[str, Any]] = {}
 
     def close(self) -> None:
@@ -78,31 +76,8 @@ class GitHubPRGate:
             return False
         return data.get("mergeable_state") != "dirty"
 
-    def get_check_runs(self, head_sha: str) -> list[dict[str, Any]]:
-        sha = normalize_sha(head_sha)
-        cached = self._check_runs_cache.get(sha)
-        if cached is not None:
-            return cached
-
-        check_runs: list[dict[str, Any]] = []
-        page = 1
-        while True:
-            response = self._http.get(
-                f"/repos/{self._owner}/{self._repo}/commits/{sha}/check-runs",
-                params={"per_page": 100, "page": page},
-            )
-            response.raise_for_status()
-            payload = response.json()
-            batch = payload.get("check_runs") or []
-            check_runs.extend(batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        self._check_runs_cache[sha] = check_runs
-        return check_runs
-
     def get_commit_status(self, head_sha: str) -> dict[str, Any]:
-        """Combined legacy commit statuses (build/lint often live here)."""
+        """Combined legacy commit statuses (CLA Assistant / build live here)."""
         sha = normalize_sha(head_sha)
         cached = self._commit_status_cache.get(sha)
         if cached is not None:
@@ -113,13 +88,6 @@ class GitHubPRGate:
         payload = response.json()
         self._commit_status_cache[sha] = payload
         return payload
-
-    @staticmethod
-    def _check_run_is_green(run: dict[str, Any]) -> bool:
-        conclusion = run.get("conclusion")
-        if conclusion in IGNORED_CHECK_CONCLUSIONS:
-            return True
-        return run.get("status") == "completed" and conclusion == "success"
 
     @staticmethod
     def _commit_status_is_cla(context: str) -> bool:
@@ -138,14 +106,8 @@ class GitHubPRGate:
         return normalize_sha(str(sha))
 
     def is_cla_passed(self, pr: Optional[dict[str, Any]] = None) -> bool:
+        """True when CLA Assistant (commit status) is success."""
         head_sha = self._head_sha(pr)
-        for run in self.get_check_runs(head_sha):
-            name = str(run.get("name") or "")
-            if name not in CLA_CHECK_NAMES:
-                continue
-            if self._check_run_is_green(run):
-                return True
-
         commit_status = self.get_commit_status(head_sha)
         for item in commit_status.get("statuses") or []:
             context = str(item.get("context") or "")
@@ -156,11 +118,8 @@ class GitHubPRGate:
         return False
 
     def are_all_checks_green(self, pr: Optional[dict[str, Any]] = None) -> bool:
+        """True when combined commit status is success (or no statuses yet)."""
         head_sha = self._head_sha(pr)
-        for run in self.get_check_runs(head_sha):
-            if not self._check_run_is_green(run):
-                return False
-
         commit_status = self.get_commit_status(head_sha)
         statuses = commit_status.get("statuses") or []
         if not statuses:

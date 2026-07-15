@@ -23,6 +23,7 @@ from shared.config import (
     resolve_env_file,
     resolve_gitcode_branch_token,
 )
+from shared.github_app import GitHubAppCredentials, load_github_app_credentials_from_env
 
 DEFAULT_BOT2_ENV_FILES = (
     "/opt/prowx-deploy/bot2.env",
@@ -44,6 +45,7 @@ class Bot2Config:
     state_file: Path
     poll_interval_seconds: float
     writeback_retry_attempts: int
+    pending_max_attempts: int
     enable_check_run: bool
     enable_cleanup: bool
     bot1_state_file: Optional[Path]
@@ -51,6 +53,11 @@ class Bot2Config:
     listen_port: int
     webhook_secret: str
     comment_sync_mode: str = SYNC_MODE_DENYLIST
+    enable_github_comment_sync: bool = False
+    reconcile_interval_seconds: float = 900.0
+    github_webhook_secret: str = ""
+    github_bot_logins: frozenset[str] = frozenset()
+    github_app: Optional[GitHubAppCredentials] = None
 
     @property
     def dedup_file(self) -> Path:
@@ -59,6 +66,10 @@ class Bot2Config:
     @property
     def pending_file(self) -> Path:
         return self.state_file.parent / "bot2-pending.json"
+
+    @property
+    def uses_github_app(self) -> bool:
+        return self.github_app is not None
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -117,11 +128,35 @@ def _resolve_bot1_state_file() -> Optional[Path]:
     return None
 
 
+def _default_github_app_account(mirror_map: MirrorMap) -> str:
+    """Prefer the first mapped GitHub org as App installation account."""
+    repos = mirror_map.mapped_github_repos()
+    if not repos:
+        return ""
+    return repos[0].split("/", 1)[0]
+
+
 def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
     script_dir = env_dir or Path(__file__).resolve().parents[1]
     env_file = _resolve_bot2_env_file(script_dir)
     if env_file:
         load_env_file_into_os(env_file)
+
+    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
+    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
+
+    github_app = load_github_app_credentials_from_env()
+    if github_app is not None and not github_app.installation_id and not github_app.account_login:
+        account = os.getenv("GITHUB_APP_ACCOUNT", "").strip() or _default_github_app_account(
+            mirror_map
+        )
+        if account:
+            github_app = GitHubAppCredentials(
+                app_id=github_app.app_id,
+                private_key_pem=github_app.private_key_pem,
+                installation_id=github_app.installation_id,
+                account_login=account,
+            )
 
     github_token = os.getenv("GITHUB_TOKEN", "").strip()
     if not github_token:
@@ -137,15 +172,20 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
             or first_existing_file(DEFAULT_GITCODE_TOKEN_FILES)
         )
 
-    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
-    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
-
-    if not github_token:
-        raise ValueError("GITHUB_TOKEN or GITHUB_TOKEN_FILE is required")
+    if github_app is None and not github_token:
+        raise ValueError(
+            "GitHub auth required: set GITHUB_APP_ID + private key, "
+            "or GITHUB_TOKEN / GITHUB_TOKEN_FILE"
+        )
     if not gitcode_token:
         raise ValueError("GITCODE_ACCESS_TOKEN or GITCODE_TOKEN_FILE is required")
     if not mirror_map.entries and mirror_map.default is None:
         raise ValueError("BOT_MIRROR_MAP or GITCODE_OWNER/GITCODE_REPO is required")
+
+    bot_logins_raw = os.getenv("BOT2_GITHUB_BOT_LOGINS", "").strip()
+    github_bot_logins = frozenset(
+        part.strip() for part in bot_logins_raw.split(",") if part.strip()
+    )
 
     return Bot2Config(
         github_token=github_token,
@@ -155,6 +195,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
         state_file=_resolve_state_file(),
         poll_interval_seconds=float(os.getenv("BOT2_POLL_INTERVAL_SECONDS", "60")),
         writeback_retry_attempts=int(os.getenv("BOT2_WRITEBACK_RETRY_ATTEMPTS", "3")),
+        pending_max_attempts=int(os.getenv("BOT2_PENDING_MAX_ATTEMPTS", "10")),
         enable_check_run=_env_bool("BOT2_ENABLE_CHECK_RUN", False),
         enable_cleanup=_env_bool("BOT2_ENABLE_CLEANUP", True),
         bot1_state_file=_resolve_bot1_state_file(),
@@ -164,4 +205,11 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
         comment_sync_mode=normalize_sync_mode(
             os.getenv("BOT2_COMMENT_SYNC_MODE", SYNC_MODE_DENYLIST)
         ),
+        enable_github_comment_sync=_env_bool("BOT2_ENABLE_GITHUB_COMMENT_SYNC", False),
+        reconcile_interval_seconds=float(
+            os.getenv("BOT2_RECONCILE_INTERVAL_SECONDS", "900")
+        ),
+        github_webhook_secret=os.getenv("GITHUB_WEBHOOK_SECRET", "").strip(),
+        github_bot_logins=github_bot_logins,
+        github_app=github_app,
     )

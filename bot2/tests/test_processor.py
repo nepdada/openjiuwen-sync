@@ -23,6 +23,7 @@ def _config(tmp_path) -> Bot2Config:
         state_file=tmp_path / "state.json",
         poll_interval_seconds=60,
         writeback_retry_attempts=1,
+        pending_max_attempts=10,
         enable_check_run=False,
         enable_cleanup=False,
         bot1_state_file=None,
@@ -77,6 +78,27 @@ def test_writes_back_stale_result_without_touching_labels(tmp_path) -> None:
     assert outcome.skipped is False
     payload = mock_svc.return_value.writeback.call_args.args[0]
     assert payload.stale is True
+
+
+def test_reverse_sync_hook_only_when_enabled(tmp_path) -> None:
+    store = StateStore(_config(tmp_path).state_file)
+    github = MagicMock()
+    github.current_head_sha.return_value = "abc1234567890abcdef1234567890abcdef12345678"
+    github.is_pr_open.return_value = True
+    github.list_issue_comments.return_value = []
+    github.list_review_comments.return_value = []
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock()
+        disabled = _config(tmp_path)
+        with CIResultProcessor(disabled, store, github_client=github) as processor:
+            processor.process_snapshot(_snapshot(CIStatus.SUCCESSFUL))
+        github.list_issue_comments.assert_not_called()
+
+        enabled = replace(disabled, enable_github_comment_sync=True)
+        with CIResultProcessor(enabled, store, github_client=github) as processor:
+            processor.process_snapshot(_snapshot(CIStatus.SUCCESSFUL))
+        github.list_issue_comments.assert_called()
 
 
 def test_writeback_does_not_cleanup_gitcode_pr(tmp_path) -> None:
@@ -303,6 +325,106 @@ def test_incremental_sync_writes_reply_under_existing_parent(tmp_path) -> None:
     assert reply_payload.gitcode_comment_id == "102"
 
 
+def test_reply_without_parent_mapping_uses_attribution_fallback(tmp_path) -> None:
+    """When parent is not on GitHub yet, still post as conversation with attribution."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+    # Parent already counted as synced on GitCode→GitHub, but no GH comment id mapped.
+    store.mark_comment_synced(sync_key, "180231595")
+    github = MagicMock()
+    github.current_head_sha.return_value = "abc1234567890abcdef1234567890abcdef12345678"
+    github.is_pr_open.return_value = True
+
+    parent = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="original parent body about the line",
+        gitcode_comment_id="180231595",
+        author="danchengGao",
+        force_sync=True,
+    )
+    reply = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="child reply body",
+        gitcode_comment_id="180234823",
+        parent_gitcode_comment_id="180231595",
+        author="openjiuwen-sync",
+        file_path="test.md",
+        line=2,
+        note_type="DiffNote",
+        source="discussions-v4",
+        force_sync=True,
+    )
+    snapshot = replace(
+        _snapshot(CIStatus.UNKNOWN, comment_id="180234823"),
+        ci_results=[parent, reply],
+        ci_result=reply,
+    )
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock(
+            comment_id=6002,
+            comment_kind="issue",
+        )
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes = processor.process_snapshot(snapshot)
+
+    synced_outcomes = [o for o in outcomes if o.writeback_ok]
+    assert len(synced_outcomes) == 1
+    assert synced_outcomes[0].gitcode_comment_id == "180234823"
+    payload = mock_svc.return_value.writeback.call_args.args[0]
+    assert payload.in_reply_to is None
+    assert payload.use_review_comment is False
+    assert "> 回复 @danchengGao" in payload.comment_body
+    assert "原评论摘要" in payload.comment_body
+    assert "child reply body" in payload.comment_body
+
+
+def test_reply_under_reverse_synced_github_review_uses_in_reply_to(tmp_path) -> None:
+    """GitCode reply under a GH→GC reverse-synced review must thread on GitHub."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+    # Parent arrived from GitHub → GitCode (reverse map only — no forward github_comment_ids).
+    store.mark_gitcode_comment_from_github(sync_key, 3590181680, "180239006", kind="review")
+    github = MagicMock()
+    github.current_head_sha.return_value = "abc1234567890abcdef1234567890abcdef12345678"
+    github.is_pr_open.return_value = True
+
+    reply = CIResult(
+        status=CIStatus.UNKNOWN,
+        comment_body="reply on gitcode under github review",
+        gitcode_comment_id="180239013",
+        parent_gitcode_comment_id="180239006",
+        author="openjiuwen-sync",
+        file_path="test_bot2_comment.txt",
+        line=1,
+        note_type="DiffNote",
+        source="discussions-v4",
+        force_sync=True,
+    )
+    snapshot = replace(
+        _snapshot(CIStatus.UNKNOWN, comment_id="180239013"),
+        ci_results=[reply],
+        ci_result=reply,
+    )
+
+    with patch("bot2_ci_writeback.processor.GitHubWritebackService") as mock_svc:
+        mock_svc.return_value.writeback.return_value = MagicMock(
+            comment_id=7001,
+            comment_kind="review",
+        )
+        with CIResultProcessor(config, store, github_client=github) as processor:
+            outcomes = processor.process_snapshot(snapshot)
+
+    assert len(outcomes) == 1
+    assert outcomes[0].writeback_ok is True
+    payload = mock_svc.return_value.writeback.call_args.args[0]
+    assert payload.in_reply_to == 3590181680
+    assert payload.use_review_comment is True
+    assert "回复 @" not in payload.comment_body
+
+
 def test_deferred_cleanup_on_closed_github_pr(tmp_path) -> None:
     config = replace(_config(tmp_path), enable_cleanup=True)
     store = StateStore(config.state_file)
@@ -321,3 +443,33 @@ def test_deferred_cleanup_on_closed_github_pr(tmp_path) -> None:
     assert outcome.cleaned_up is True
     assert outcome.reason == "github_pr_closed"
     gitcode.pulls.update.assert_called_once()
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", closed.gitcode_pr_number)
+    assert store.is_cleaned_up(sync_key)
+
+
+def test_deferred_cleanup_marks_cleaned_when_branch_delete_forbidden(tmp_path) -> None:
+    """Already-closed mirror MR + 403 on branch delete must still mark cleaned_up."""
+    from gitcode_api._exceptions import GitCodeHTTPStatusError
+
+    config = replace(_config(tmp_path), enable_cleanup=True)
+    store = StateStore(config.state_file)
+    github = MagicMock()
+    gitcode = MagicMock()
+    gitcode.request.side_effect = GitCodeHTTPStatusError(
+        '{"error_message":"403 Forbidden - Unauthorized access"}',
+        status_code=403,
+    )
+
+    closed = _snapshot(CIStatus.SUCCESSFUL)
+    closed.github_pr_open = False
+    closed.gitcode_state = "closed"
+    closed.ci_results = []
+    closed.ci_result = None
+
+    with CIResultProcessor(config, store, github_client=github, gitcode_client=gitcode) as processor:
+        outcome = processor._process_cleanup(closed)
+
+    assert outcome.cleaned_up is True
+    gitcode.pulls.update.assert_not_called()
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", closed.gitcode_pr_number)
+    assert store.is_cleaned_up(sync_key)

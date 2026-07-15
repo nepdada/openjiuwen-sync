@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Union
 
 import httpx
 
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
+
+TokenProvider = Callable[[], str]
 
 
 def _log_github_response_error(
@@ -30,16 +32,29 @@ def _log_github_response_error(
 
 
 class GitHubWritebackClient:
-    def __init__(self, token: str, *, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        token: Union[str, TokenProvider],
+        *,
+        timeout: float = 60.0,
+    ) -> None:
+        if callable(token):
+            self._token_provider: TokenProvider = token
+        else:
+            static = str(token)
+            self._token_provider = lambda: static
         self._http = httpx.Client(
             base_url="https://api.github.com",
             timeout=timeout,
             headers={
-                "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
+            event_hooks={"request": [self._inject_auth]},
         )
+
+    def _inject_auth(self, request: httpx.Request) -> None:
+        request.headers["Authorization"] = f"Bearer {self._token_provider()}"
 
     def close(self) -> None:
         self._http.close()
@@ -207,6 +222,43 @@ class GitHubWritebackClient:
             return
         response.raise_for_status()
 
+    def update_issue_comment(
+        self,
+        github_repo: str,
+        github_comment_id: int,
+        body: str,
+    ) -> None:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.patch(
+            f"/repos/{owner}/{repo}/issues/comments/{github_comment_id}",
+            json={"body": body},
+        )
+        response.raise_for_status()
+
+    def update_pull_review_comment(
+        self,
+        github_repo: str,
+        github_comment_id: int,
+        body: str,
+    ) -> None:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.patch(
+            f"/repos/{owner}/{repo}/pulls/comments/{github_comment_id}",
+            json={"body": body},
+        )
+        response.raise_for_status()
+
+    def delete_issue_comment_in_repo(
+        self, github_repo: str, github_comment_id: int
+    ) -> None:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.delete(
+            f"/repos/{owner}/{repo}/issues/comments/{github_comment_id}",
+        )
+        if response.status_code == 404:
+            return
+        response.raise_for_status()
+
     def add_labels(self, github_repo: str, github_pr: int, labels: list[str]) -> list[str]:
         if not labels:
             return []
@@ -253,3 +305,155 @@ class GitHubWritebackClient:
         response = self._http.post(f"/repos/{owner}/{repo}/check-runs", json=payload)
         response.raise_for_status()
         return int(response.json()["id"])
+
+    def list_issue_comments(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
+        owner, repo = self.split_repo(github_repo)
+        results: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = self._http.get(
+                f"/repos/{owner}/{repo}/issues/{github_pr}/comments",
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            results.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                break
+            page += 1
+        return results
+
+    def list_review_comments(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
+        owner, repo = self.split_repo(github_repo)
+        results: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = self._http.get(
+                f"/repos/{owner}/{repo}/pulls/{github_pr}/comments",
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            results.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                break
+            page += 1
+        return results
+
+    def list_reviews(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
+        owner, repo = self.split_repo(github_repo)
+        results: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = self._http.get(
+                f"/repos/{owner}/{repo}/pulls/{github_pr}/reviews",
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            results.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                break
+            page += 1
+        return results
+
+    def list_review_comments_for_review(
+        self, github_repo: str, github_pr: int, review_id: int
+    ) -> list[dict[str, Any]]:
+        owner, repo = self.split_repo(github_repo)
+        results: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = self._http.get(
+                f"/repos/{owner}/{repo}/pulls/{github_pr}/reviews/{review_id}/comments",
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            results.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                break
+            page += 1
+        return results
+
+    def graphql(self, query: str, variables: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        response = self._http.post(
+            "/graphql",
+            json={"query": query, "variables": variables or {}},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError("github graphql: invalid response")
+        errors = payload.get("errors")
+        if errors:
+            raise RuntimeError(f"github graphql errors: {errors}")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise RuntimeError("github graphql: missing data")
+        return data
+
+    def find_review_thread_id_for_comment(
+        self, github_repo: str, github_pr: int, github_comment_id: int
+    ) -> Optional[str]:
+        """Return GraphQL thread node id (PRRT_…) for a review comment database id."""
+        owner, repo = self.split_repo(github_repo)
+        query = """
+        query($owner: String!, $repo: String!, $number: Int!) {
+          repository(owner: $owner, name: $repo) {
+            pullRequest(number: $number) {
+              reviewThreads(first: 100) {
+                nodes {
+                  id
+                  comments(first: 1) {
+                    nodes { databaseId }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        data = self.graphql(
+            query,
+            {"owner": owner, "repo": repo, "number": int(github_pr)},
+        )
+        pr = ((data.get("repository") or {}).get("pullRequest") or {})
+        nodes = ((pr.get("reviewThreads") or {}).get("nodes") or [])
+        target = int(github_comment_id)
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            comments = ((node.get("comments") or {}).get("nodes") or [])
+            for comment in comments:
+                if not isinstance(comment, dict):
+                    continue
+                try:
+                    database_id = int(comment.get("databaseId"))
+                except (TypeError, ValueError):
+                    continue
+                if database_id == target:
+                    thread_id = str(node.get("id") or "").strip()
+                    return thread_id or None
+        return None
+
+    def set_review_thread_resolved(self, thread_id: str, *, resolved: bool) -> None:
+        mutation = (
+            "resolveReviewThread" if resolved else "unresolveReviewThread"
+        )
+        query = f"""
+        mutation($id: ID!) {{
+          {mutation}(input: {{threadId: $id}}) {{
+            thread {{ id isResolved }}
+          }}
+        }}
+        """
+        self.graphql(query, {"id": str(thread_id)})

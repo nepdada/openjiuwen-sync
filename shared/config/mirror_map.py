@@ -92,6 +92,28 @@ class MirrorMap:
                 targets.append(self.default)
         return targets
 
+    def resolve_gitcode_target(
+        self, gitcode_owner: str, gitcode_repo: str
+    ) -> Optional[MirrorTarget]:
+        """Find mapped target by GitCode MR repo, preserving ``@branch_repo``.
+
+        Webhook paths often only know ``owner/repo`` from the payload; rebuilding
+        ``MirrorTarget(owner, repo)`` drops the external branch repo and causes
+        tip lookups in the wrong place.
+        """
+        owner = (gitcode_owner or "").strip()
+        repo = (gitcode_repo or "").strip()
+        if not owner or not repo:
+            return None
+        owner_l, repo_l = owner.lower(), repo.lower()
+        for target in self.unique_gitcode_targets():
+            if (
+                target.gitcode_owner.lower() == owner_l
+                and target.gitcode_repo.lower() == repo_l
+            ):
+                return target
+        return None
+
     def mapped_github_repos(self) -> list[str]:
         return sorted(self.entries.keys())
 

@@ -141,6 +141,19 @@ def test_denylist_blocks_cla_messages() -> None:
     assert is_denylisted_comment(guide) is True
 
 
+def test_denylist_blocks_reverse_sync_marker() -> None:
+    body = (
+        "<!-- bot2-github-comment-sync -->\n"
+        "[@alice on GitHub]:\n"
+        "looks good"
+    )
+    assert is_denylisted_comment(body) is True
+    assert should_sync_comment(
+        GitCodeComment(comment_id="1", body=body),
+        mode=SYNC_MODE_DENYLIST,
+    ) is False
+
+
 def test_denylist_allows_regular_and_ci_comments() -> None:
     # A normal human discussion comment IS synced in denylist mode.
     human = GitCodeComment(comment_id="1", body="这个改动看起来不错，麻烦补个测试。")

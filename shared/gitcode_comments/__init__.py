@@ -4,6 +4,7 @@ from shared.gitcode_comments.format import (
     META_START,
     format_writeback_comment,
     neutralize_github_hash_autolinks,
+    strip_forward_writeback_wrapper,
 )
 from shared.gitcode_comments.loader import list_merge_request_comments
 from shared.gitcode_comments.review import (
@@ -50,4 +51,5 @@ __all__ = [
     "normalize_sync_mode",
     "should_sync_comment",
     "should_use_github_review_comment",
+    "strip_forward_writeback_wrapper",
 ]

@@ -93,7 +93,10 @@ def main(argv: list[str] | None = None) -> int:
     once.add_argument("--gitcode-pr", type=int, help="Process a single mirror PR number")
     once.set_defaults(func=cmd_once)
 
-    serve = sub.add_parser("serve", help="Start webhook HTTP server (triggers full scan)")
+    serve = sub.add_parser(
+        "serve",
+        help="Webhook HTTP server (/gitcode/webhook, /github/webhook) + reconcile loop",
+    )
     serve.set_defaults(func=cmd_serve)
 
     probe = sub.add_parser(

@@ -36,6 +36,17 @@ class GitCodePRSyncState:
     synced_comment_ids: list[str] = field(default_factory=list)
     github_comment_ids: dict[str, int] = field(default_factory=dict)
     github_review_comment_ids: list[str] = field(default_factory=list)
+    # Reverse sync (GitHub → GitCode)
+    synced_github_comment_ids: list[str] = field(default_factory=list)
+    gitcode_comment_ids_from_github: dict[str, str] = field(default_factory=dict)
+    gitcode_review_comment_ids: list[str] = field(default_factory=list)
+    synced_github_review_ids: list[str] = field(default_factory=list)
+    # GitCode discussion resolved → last applied to GitHub (discussion_id → bool)
+    gitcode_discussion_resolved: dict[str, bool] = field(default_factory=dict)
+    # github review comment id → GraphQL thread node id (PRRT_…)
+    github_review_thread_ids: dict[str, str] = field(default_factory=dict)
+    # Edit/delete LWW meta: keys like "gc:123" / "gh:456"
+    comment_sync_meta: dict[str, dict[str, str]] = field(default_factory=dict)
     last_synced_labels: list[str] = field(default_factory=list)
     cleaned_up: bool = False
     cleaned_up_at: str = ""
@@ -92,6 +103,46 @@ class StateStore:
                     str(comment_id)
                     for comment_id in (value.get("github_review_comment_ids") or [])
                 ],
+                synced_github_comment_ids=[
+                    str(comment_id)
+                    for comment_id in (value.get("synced_github_comment_ids") or [])
+                ],
+                gitcode_comment_ids_from_github={
+                    str(github_id): str(gitcode_id)
+                    for github_id, gitcode_id in (
+                        value.get("gitcode_comment_ids_from_github") or {}
+                    ).items()
+                },
+                gitcode_review_comment_ids=[
+                    str(comment_id)
+                    for comment_id in (value.get("gitcode_review_comment_ids") or [])
+                ],
+                synced_github_review_ids=[
+                    str(review_id)
+                    for review_id in (value.get("synced_github_review_ids") or [])
+                ],
+                gitcode_discussion_resolved={
+                    str(disc_id): bool(resolved)
+                    for disc_id, resolved in (
+                        value.get("gitcode_discussion_resolved") or {}
+                    ).items()
+                },
+                github_review_thread_ids={
+                    str(comment_id): str(thread_id)
+                    for comment_id, thread_id in (
+                        value.get("github_review_thread_ids") or {}
+                    ).items()
+                    if str(thread_id or "").strip()
+                },
+                comment_sync_meta={
+                    str(meta_key): {
+                        str(k): str(v)
+                        for k, v in (meta_val or {}).items()
+                        if meta_val is not None
+                    }
+                    for meta_key, meta_val in (value.get("comment_sync_meta") or {}).items()
+                    if isinstance(meta_val, dict)
+                },
                 last_synced_labels=list(value.get("last_synced_labels") or []),
                 cleaned_up=bool(value.get("cleaned_up", False)),
                 cleaned_up_at=str(value.get("cleaned_up_at") or ""),
@@ -171,7 +222,15 @@ class StateStore:
             state = self._state.gitcode_sync.get(gitcode_pr_key)
             if state is None:
                 return False
-            return str(gitcode_comment_id) in set(state.github_review_comment_ids)
+            gc_id = str(gitcode_comment_id)
+            if gc_id in set(state.github_review_comment_ids):
+                return True
+            # Reverse-synced review comments store github ids in gitcode_review_comment_ids.
+            review_github_ids = set(state.gitcode_review_comment_ids)
+            for github_id, mapped_gc in state.gitcode_comment_ids_from_github.items():
+                if str(mapped_gc) == gc_id and str(github_id) in review_github_ids:
+                    return True
+            return False
 
     def mark_github_comment_id(
         self,
@@ -192,6 +251,278 @@ class StateStore:
             state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
             if comment_id not in state.synced_comment_ids:
                 state.synced_comment_ids.append(comment_id)
+
+    def get_synced_github_comment_ids(self, gitcode_pr_key: str) -> set[str]:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return set()
+            return set(state.synced_github_comment_ids)
+
+    def get_gitcode_comment_id_from_github(
+        self, gitcode_pr_key: str, github_comment_id: str | int
+    ) -> Optional[str]:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return None
+            value = state.gitcode_comment_ids_from_github.get(str(github_comment_id))
+            return str(value) if value is not None else None
+
+    def is_gitcode_review_comment_from_github(
+        self, gitcode_pr_key: str, github_comment_id: str | int
+    ) -> bool:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return False
+            return str(github_comment_id) in set(state.gitcode_review_comment_ids)
+
+    def mark_gitcode_comment_from_github(
+        self,
+        gitcode_pr_key: str,
+        github_comment_id: str | int,
+        gitcode_comment_id: str,
+        *,
+        kind: str = "issue",
+    ) -> None:
+        github_id = str(github_comment_id)
+        with self._lock:
+            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state.gitcode_comment_ids_from_github[github_id] = str(gitcode_comment_id)
+            if github_id not in state.synced_github_comment_ids:
+                state.synced_github_comment_ids.append(github_id)
+            if kind == "review" and github_id not in state.gitcode_review_comment_ids:
+                state.gitcode_review_comment_ids.append(github_id)
+
+    def get_synced_github_review_ids(self, gitcode_pr_key: str) -> set[str]:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return set()
+            return set(state.synced_github_review_ids)
+
+    def mark_github_review_synced(
+        self,
+        gitcode_pr_key: str,
+        github_review_id: str | int,
+        gitcode_comment_id: str,
+    ) -> None:
+        review_id = str(github_review_id)
+        with self._lock:
+            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            if review_id not in state.synced_github_review_ids:
+                state.synced_github_review_ids.append(review_id)
+            # Namespace review submissions so they don't collide with comment ids.
+            state.gitcode_comment_ids_from_github[f"review:{review_id}"] = str(
+                gitcode_comment_id
+            )
+
+    def get_discussion_resolved(
+        self, gitcode_pr_key: str, discussion_id: str
+    ) -> Optional[bool]:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return None
+            key = str(discussion_id)
+            if key not in state.gitcode_discussion_resolved:
+                return None
+            return bool(state.gitcode_discussion_resolved[key])
+
+    def set_discussion_resolved(
+        self, gitcode_pr_key: str, discussion_id: str, resolved: bool
+    ) -> None:
+        with self._lock:
+            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state.gitcode_discussion_resolved[str(discussion_id)] = bool(resolved)
+
+    def get_github_review_thread_id(
+        self, gitcode_pr_key: str, github_comment_id: str | int
+    ) -> Optional[str]:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return None
+            value = state.github_review_thread_ids.get(str(github_comment_id))
+            return str(value) if value else None
+
+    def set_github_review_thread_id(
+        self,
+        gitcode_pr_key: str,
+        github_comment_id: str | int,
+        thread_id: str,
+    ) -> None:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state.github_review_thread_ids[str(github_comment_id)] = tid
+
+    def remap_gitcode_id_from_github(
+        self,
+        gitcode_pr_key: str,
+        *,
+        github_comment_id: str | int,
+        old_gitcode_comment_id: str,
+        new_gitcode_comment_id: str,
+    ) -> None:
+        """Rewrite reverse map + meta when a discussion hash is resolved to note_id."""
+        old_id = str(old_gitcode_comment_id).strip()
+        new_id = str(new_gitcode_comment_id).strip()
+        if not old_id or not new_id or old_id == new_id:
+            return
+        github_id = str(github_comment_id)
+        with self._lock:
+            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state.gitcode_comment_ids_from_github[github_id] = new_id
+            mapped_gh = state.github_comment_ids.pop(old_id, None)
+            if mapped_gh is not None:
+                state.github_comment_ids[new_id] = mapped_gh
+            if old_id in state.synced_comment_ids:
+                state.synced_comment_ids = [
+                    new_id if x == old_id else x for x in state.synced_comment_ids
+                ]
+            if old_id in state.github_review_comment_ids:
+                state.github_review_comment_ids = [
+                    new_id if x == old_id else x for x in state.github_review_comment_ids
+                ]
+            old_meta = state.comment_sync_meta.pop(self.meta_key("gc", old_id), None)
+            if old_meta is not None:
+                updated = dict(old_meta)
+                updated["peer_gc"] = new_id
+                state.comment_sync_meta[self.meta_key("gc", new_id)] = updated
+                gh_meta = state.comment_sync_meta.get(self.meta_key("gh", github_id))
+                if gh_meta is not None:
+                    gh_meta["peer_gc"] = new_id
+
+    @staticmethod
+    def meta_key(side: str, comment_id: str | int) -> str:
+        return f"{side}:{comment_id}"
+
+    def set_comment_sync_meta(
+        self,
+        gitcode_pr_key: str,
+        *,
+        gitcode_comment_id: str,
+        github_comment_id: str | int,
+        body_hash: str,
+        last_write_source: str,
+        last_write_at: str,
+        kind: str = "issue",
+    ) -> None:
+        gc_key = self.meta_key("gc", gitcode_comment_id)
+        gh_key = self.meta_key("gh", github_comment_id)
+        payload = {
+            "peer_gc": str(gitcode_comment_id),
+            "peer_gh": str(github_comment_id),
+            "body_hash": body_hash,
+            "last_write_source": last_write_source,
+            "last_write_at": last_write_at,
+            "kind": kind,
+        }
+        with self._lock:
+            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state.comment_sync_meta[gc_key] = dict(payload)
+            state.comment_sync_meta[gh_key] = dict(payload)
+
+    def get_comment_sync_meta(
+        self, gitcode_pr_key: str, side: str, comment_id: str | int
+    ) -> Optional[dict[str, str]]:
+        key = self.meta_key(side, comment_id)
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return None
+            raw = state.comment_sync_meta.get(key)
+            return dict(raw) if raw else None
+
+    def clear_comment_pair(
+        self,
+        gitcode_pr_key: str,
+        *,
+        gitcode_comment_id: Optional[str] = None,
+        github_comment_id: Optional[str | int] = None,
+    ) -> None:
+        """Remove id maps + meta for a mirrored pair (after delete sync)."""
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return
+            gc_id = str(gitcode_comment_id) if gitcode_comment_id is not None else ""
+            gh_id = str(github_comment_id) if github_comment_id is not None else ""
+            if not gc_id and gh_id:
+                gc_id = str(state.gitcode_comment_ids_from_github.get(gh_id) or "")
+                if not gc_id:
+                    for gcid, mapped_gh in state.github_comment_ids.items():
+                        if str(mapped_gh) == gh_id:
+                            gc_id = str(gcid)
+                            break
+            if not gh_id and gc_id:
+                mapped = state.github_comment_ids.get(gc_id)
+                if mapped is not None:
+                    gh_id = str(mapped)
+                else:
+                    for ghid, mapped_gc in state.gitcode_comment_ids_from_github.items():
+                        if str(mapped_gc) == gc_id:
+                            gh_id = str(ghid)
+                            break
+            if gc_id:
+                state.github_comment_ids.pop(gc_id, None)
+                if gc_id in state.synced_comment_ids:
+                    state.synced_comment_ids = [x for x in state.synced_comment_ids if x != gc_id]
+                if gc_id in state.github_review_comment_ids:
+                    state.github_review_comment_ids = [
+                        x for x in state.github_review_comment_ids if x != gc_id
+                    ]
+                state.comment_sync_meta.pop(self.meta_key("gc", gc_id), None)
+            if gh_id:
+                state.gitcode_comment_ids_from_github.pop(gh_id, None)
+                if gh_id in state.synced_github_comment_ids:
+                    state.synced_github_comment_ids = [
+                        x for x in state.synced_github_comment_ids if x != gh_id
+                    ]
+                if gh_id in state.gitcode_review_comment_ids:
+                    state.gitcode_review_comment_ids = [
+                        x for x in state.gitcode_review_comment_ids if x != gh_id
+                    ]
+                state.comment_sync_meta.pop(self.meta_key("gh", gh_id), None)
+
+    def find_gitcode_id_for_github_comment(
+        self, gitcode_pr_key: str, github_comment_id: int | str
+    ) -> Optional[str]:
+        """Resolve a GitHub comment id to a GitCode id (forward map or reverse map)."""
+        github_id = str(github_comment_id)
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return None
+            mapped = state.gitcode_comment_ids_from_github.get(github_id)
+            if mapped is not None:
+                return str(mapped)
+            target = int(github_comment_id)
+            for gitcode_id, mapped_github_id in state.github_comment_ids.items():
+                if int(mapped_github_id) == target:
+                    return str(gitcode_id)
+            return None
+
+    def find_github_id_for_gitcode_comment(
+        self, gitcode_pr_key: str, gitcode_comment_id: str | int
+    ) -> Optional[int]:
+        """Resolve a GitCode comment id to a GitHub id (either map direction)."""
+        gc_id = str(gitcode_comment_id)
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return None
+            mapped = state.github_comment_ids.get(gc_id)
+            if mapped is not None:
+                return int(mapped)
+            for github_id, value in state.gitcode_comment_ids_from_github.items():
+                if str(value) == gc_id:
+                    return int(github_id)
+            return None
 
     def list_probe_github_comment_ids(self, gitcode_pr_key: str) -> dict[str, int]:
         with self._lock:
@@ -298,14 +629,28 @@ class StateStore:
         source_branch: str,
         created_at: str,
         error: str,
-    ) -> None:
+        max_attempts: int = 10,
+    ) -> bool:
+        """Queue or bump a pending writeback.
+
+        Returns ``False`` when the item is abandoned after ``max_attempts``.
+        """
         key = self.dedup_key(payload)
         with self._lock:
             for item in self._state.pending:
-                if self._pending_key(item) == key:
-                    item.attempts += 1
-                    item.last_error = error
-                    return
+                if self._pending_key(item) != key:
+                    continue
+                item.attempts += 1
+                item.last_error = error
+                if max_attempts > 0 and item.attempts >= max_attempts:
+                    self._state.pending = [
+                        x for x in self._state.pending if self._pending_key(x) != key
+                    ]
+                    return False
+                return True
+            if max_attempts > 0 and max_attempts <= 1:
+                # First failure already at/over limit — do not enqueue.
+                return False
             self._state.pending.append(
                 PendingWriteback(
                     payload=_payload_to_dict(payload),
@@ -316,6 +661,7 @@ class StateStore:
                     created_at=created_at,
                 )
             )
+            return True
 
     def remove_pending(self, payload: WritebackPayload) -> None:
         key = self.dedup_key(payload)

@@ -52,15 +52,30 @@ class GitHubWritebackService:
     ) -> list[str]:
         if stale or payload.status == CIStatus.UNKNOWN:
             return []
-        labels = list(payload.labels) or [payload.status.value]
         if not payload.status.is_terminal:
             return []
-        self._client.remove_label(
-            payload.github_repo,
-            payload.github_pr,
-            CIStatus.RUNNING.value,
+
+        # Terminal statuses are mutually exclusive on GitHub (and drop ci-running).
+        opposite = (
+            CIStatus.FAILED
+            if payload.status == CIStatus.SUCCESSFUL
+            else CIStatus.SUCCESSFUL
         )
-        return self._client.add_labels(payload.github_repo, payload.github_pr, labels)
+        desired = [
+            label
+            for label in (list(payload.labels) or [payload.status.value])
+            if label not in {CIStatus.RUNNING.value, opposite.value}
+        ]
+        if payload.status.value not in desired:
+            desired.append(payload.status.value)
+
+        for obsolete in (CIStatus.RUNNING, opposite):
+            self._client.remove_label(
+                payload.github_repo,
+                payload.github_pr,
+                obsolete.value,
+            )
+        return self._client.add_labels(payload.github_repo, payload.github_pr, desired)
 
     def _remap_review_line(self, payload: WritebackPayload) -> Optional[int]:
         if not payload.review_path or payload.review_line <= 0:

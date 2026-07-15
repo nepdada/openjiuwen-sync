@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Optional
 
 from gitcode_api import GitCode
 
+from bot2_ci_writeback.bot1_registry import find_gitcode_pr_for_github
 from bot2_ci_writeback.cla_labels import GitCodeClaLabelService
 from bot2_ci_writeback.cleanup import MirrorCleanupService
 from bot2_ci_writeback.config import Bot2Config
@@ -18,7 +20,14 @@ from bot2_ci_writeback.state.store import StateStore, pending_to_payload
 from bot2_ci_writeback.validator import HeadShaValidator
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from bot2_ci_writeback.writeback.github_writeback import GitHubWritebackService
+from bot2_ci_writeback.writeback.gitcode_discussion_reply import (
+    make_discussion_reply_poster,
+)
+from bot2_ci_writeback.writeback.gitcode_writeback import GitCodeWritebackService
+from bot2_ci_writeback.writeback.github_comment_format import truncate_summary
+from bot2_ci_writeback.sync.reverse import ReverseCommentSync
 from shared.config.mirror_map import MirrorTarget
+from shared.github_app import GitHubAppAuth
 from shared.logging.console import log
 
 
@@ -39,6 +48,7 @@ class CIResultProcessor:
         self._store = store
         self._gitcode = gitcode_client
         self._github = github_client
+        self._github_app_auth: Optional[GitHubAppAuth] = None
         self._gitcode_clients: dict[tuple[str, str], GitCode] = {}
         self._gitcode_branch_clients: dict[tuple[str, str], GitCode] = {}
         self._owns_gitcode = gitcode_client is None
@@ -47,6 +57,9 @@ class CIResultProcessor:
     def close(self) -> None:
         if self._owns_github and self._github is not None:
             self._github.close()
+        if self._github_app_auth is not None:
+            self._github_app_auth.close()
+            self._github_app_auth = None
         if self._owns_gitcode:
             for client in self._gitcode_clients.values():
                 client.close()
@@ -91,20 +104,36 @@ class CIResultProcessor:
 
     def _resolve_target(self, snapshot: MirrorPRSnapshot) -> MirrorTarget:
         if snapshot.gitcode_owner and snapshot.gitcode_repo:
+            mapped = self._config.mirror_map.resolve_gitcode_target(
+                snapshot.gitcode_owner, snapshot.gitcode_repo
+            )
+            if mapped is not None:
+                return mapped
+        resolved = self._config.mirror_map.resolve(snapshot.metadata.github_repo)
+        if resolved is not None:
+            return resolved
+        if snapshot.gitcode_owner and snapshot.gitcode_repo:
             return MirrorTarget(
                 gitcode_owner=snapshot.gitcode_owner,
                 gitcode_repo=snapshot.gitcode_repo,
             )
-        resolved = self._config.mirror_map.resolve(snapshot.metadata.github_repo)
-        if resolved is not None:
-            return resolved
         raise ValueError(
             f"no GitCode mirror target for github repo {snapshot.metadata.github_repo!r}"
         )
 
     def _get_github(self) -> GitHubWritebackClient:
         if self._github is None:
-            self._github = GitHubWritebackClient(self._config.github_token)
+            if self._config.github_app is not None:
+                self._github_app_auth = GitHubAppAuth(self._config.github_app)
+                log(
+                    "bot2",
+                    f"github auth=app app_id={self._config.github_app.app_id} "
+                    f"installation_id={self._config.github_app.installation_id or '(resolve)'} "
+                    f"account={self._config.github_app.account_login or '-'}",
+                )
+                self._github = GitHubWritebackClient(self._github_app_auth.get_token)
+            else:
+                self._github = GitHubWritebackClient(self._config.github_token)
         return self._github
 
     def _sync_key(self, snapshot: MirrorPRSnapshot) -> str:
@@ -128,7 +157,10 @@ class CIResultProcessor:
     ) -> Optional[int]:
         if not parent_gitcode_comment_id:
             return None
-        return self._store.get_github_comment_id(sync_key, parent_gitcode_comment_id)
+        # Bidirectional: forward map (GC→GH) and reverse map (GH→GC).
+        return self._store.find_github_id_for_gitcode_comment(
+            sync_key, parent_gitcode_comment_id
+        )
 
     def _with_reply_target(self, payload: WritebackPayload, sync_key: str) -> WritebackPayload:
         if not payload.parent_gitcode_comment_id:
@@ -243,6 +275,260 @@ class CIResultProcessor:
         self._store.save()
         return outcomes
 
+    def run_for_github_pr(self, github_repo: str, github_pr: int) -> list[ProcessOutcome]:
+        """Process only the mirror PR paired with this GitHub PR (webhook path)."""
+        target = self._config.mirror_map.resolve(github_repo)
+        if target is None:
+            log(
+                "bot2",
+                f"webhook github {github_repo}#{github_pr}: unmapped repo, skip",
+            )
+            return []
+        gitcode_pr = self._lookup_gitcode_pr_for_github(target, github_repo, github_pr)
+        if gitcode_pr is None:
+            log(
+                "bot2",
+                f"webhook github {github_repo}#{github_pr}: no bot1 mirror mapping, skip",
+            )
+            return []
+        return self._process_one_gitcode_pr(target, gitcode_pr)
+
+    def run_for_gitcode_pr(
+        self,
+        gitcode_owner: str,
+        gitcode_repo: str,
+        gitcode_pr: int,
+    ) -> list[ProcessOutcome]:
+        """Process a single GitCode MR when the webhook names that MR."""
+        target = self._config.mirror_map.resolve_gitcode_target(gitcode_owner, gitcode_repo)
+        if target is None:
+            log(
+                "bot2",
+                f"webhook gitcode {gitcode_owner}/{gitcode_repo}!{gitcode_pr}: "
+                f"not in BOT_MIRROR_MAP, skip",
+            )
+            return []
+        return self._process_one_gitcode_pr(target, gitcode_pr)
+
+    def _lookup_gitcode_pr_for_github(
+        self,
+        target: MirrorTarget,
+        github_repo: str,
+        github_pr: int,
+    ) -> Optional[int]:
+        path = self._config.bot1_state_file
+        if path is not None:
+            found = find_gitcode_pr_for_github(
+                path,
+                github_repo=github_repo,
+                github_pr=github_pr,
+                preferred_target=target,
+            )
+            if found is not None:
+                owner, repo, number = found
+                if owner == target.gitcode_owner and repo == target.gitcode_repo:
+                    return number
+
+        # Fallback: inspect tracked open MRs on this mirror target only.
+        scanner = GitCodeScanner(
+            self._get_gitcode(target),
+            target,
+            bot1_state_file=self._config.bot1_state_file,
+            list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
+            branch_client=self._get_gitcode_branch(target),
+            comment_sync_mode=self._config.comment_sync_mode,
+        )
+        for pr_number in scanner.list_tracked_open_pr_numbers():
+            snapshot = scanner.scan_pr(pr_number)
+            if snapshot is None:
+                continue
+            if (
+                snapshot.metadata.github_repo == github_repo
+                and snapshot.metadata.github_pr == github_pr
+            ):
+                return pr_number
+        return None
+
+    def _process_one_gitcode_pr(
+        self,
+        target: MirrorTarget,
+        gitcode_pr: int,
+    ) -> list[ProcessOutcome]:
+        outcomes: list[ProcessOutcome] = []
+        outcomes.extend(self._drain_pending())
+
+        scanner = GitCodeScanner(
+            self._get_gitcode(target),
+            target,
+            bot1_state_file=self._config.bot1_state_file,
+            list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
+            branch_client=self._get_gitcode_branch(target),
+            comment_sync_mode=self._config.comment_sync_mode,
+        )
+        cla = GitCodeClaLabelService(self._get_gitcode(target), target)
+        cla.maybe_flip_cla_label(gitcode_pr)
+
+        synced = self._get_synced_comment_ids(
+            target.gitcode_owner, target.gitcode_repo, gitcode_pr
+        )
+        snapshot = scanner.scan_pr_for_probe(
+            gitcode_pr,
+            synced_comment_ids=synced,
+            github_pr_open=self._is_github_pr_open,
+        )
+        if snapshot is None:
+            log(
+                "bot2",
+                f"targeted {target.gitcode_owner}/{target.gitcode_repo}!{gitcode_pr}: "
+                f"not a bot1 mirror MR or not found",
+            )
+            self._store.save()
+            return outcomes
+
+        log(
+            "bot2",
+            f"targeted process {target.gitcode_owner}/{target.gitcode_repo}!"
+            f"{gitcode_pr} github={snapshot.metadata.github_repo}#"
+            f"{snapshot.metadata.github_pr}",
+        )
+        outcomes.extend(self.process_snapshot(snapshot))
+        self._store.save()
+        return outcomes
+
+    def run_github_comment_mutation(
+        self,
+        *,
+        github_repo: str,
+        github_pr: int,
+        action: str,
+        github_comment_id: int,
+        body: str = "",
+        author: str = "",
+        is_review_comment: bool = False,
+    ) -> list[ProcessOutcome]:
+        if not self._config.enable_github_comment_sync:
+            return []
+        target = self._config.mirror_map.resolve(github_repo)
+        if target is None:
+            return []
+        gitcode_pr = self._lookup_gitcode_pr_for_github(target, github_repo, github_pr)
+        if gitcode_pr is None:
+            log(
+                "bot2",
+                f"github {action} {github_repo}#{github_pr} comment={github_comment_id}: "
+                f"no mirror mapping",
+            )
+            return []
+        sync_key = StateStore.gitcode_pr_key(
+            target.gitcode_owner, target.gitcode_repo, gitcode_pr
+        )
+        from bot2_ci_writeback.sync.edit_delete import CommentEditDeleteSync
+
+        gitcode = self._get_gitcode(target)
+        sync = CommentEditDeleteSync(
+            self._store,
+            github=self._get_github(),
+            gitcode_writeback=GitCodeWritebackService(
+                gitcode, reply_poster=make_discussion_reply_poster(gitcode)
+            ),
+        )
+        if action == "deleted":
+            result = sync.apply_github_delete_to_gitcode(
+                sync_key=sync_key,
+                gitcode_owner=target.gitcode_owner,
+                gitcode_repo=target.gitcode_repo,
+                gitcode_pr=gitcode_pr,
+                github_comment_id=github_comment_id,
+            )
+        else:
+            result = sync.apply_github_edit_to_gitcode(
+                sync_key=sync_key,
+                gitcode_owner=target.gitcode_owner,
+                gitcode_repo=target.gitcode_repo,
+                gitcode_pr=gitcode_pr,
+                github_comment_id=github_comment_id,
+                author=author,
+                body=body,
+            )
+        self._store.save()
+        return [
+            ProcessOutcome(
+                github_repo=github_repo,
+                github_pr=github_pr,
+                head_sha="",
+                gitcode_pr_number=gitcode_pr,
+                ci_status="",
+                writeback_ok=result.ok and not result.skipped,
+                skipped=result.skipped,
+                reason=f"github_{action}:{result.reason or ('ok' if result.ok else 'fail')}",
+            )
+        ]
+
+    def run_gitcode_note_mutation(
+        self,
+        *,
+        gitcode_owner: str,
+        gitcode_repo: str,
+        gitcode_pr: int,
+        action: str,
+        gitcode_note_id: str,
+        body: str = "",
+    ) -> list[ProcessOutcome]:
+        if not self._config.enable_github_comment_sync:
+            return []
+        target = self._config.mirror_map.resolve_gitcode_target(gitcode_owner, gitcode_repo)
+        if target is None:
+            return []
+        sync_key = StateStore.gitcode_pr_key(gitcode_owner, gitcode_repo, gitcode_pr)
+        scanner = GitCodeScanner(
+            self._get_gitcode(target),
+            target,
+            bot1_state_file=self._config.bot1_state_file,
+            list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
+            branch_client=self._get_gitcode_branch(target),
+            comment_sync_mode=self._config.comment_sync_mode,
+        )
+        snapshot = scanner.scan_pr(gitcode_pr)
+        github_repo = snapshot.metadata.github_repo if snapshot else ""
+        github_pr = snapshot.metadata.github_pr if snapshot else 0
+        head_sha = snapshot.metadata.head_sha if snapshot else ""
+        from bot2_ci_writeback.sync.edit_delete import CommentEditDeleteSync
+
+        gitcode = self._get_gitcode(target)
+        sync = CommentEditDeleteSync(
+            self._store,
+            github=self._get_github(),
+            gitcode_writeback=GitCodeWritebackService(gitcode),
+        )
+        if action == "deleted":
+            result = sync.apply_gitcode_delete_to_github(
+                sync_key=sync_key,
+                github_repo=github_repo or "unknown/unknown",
+                gitcode_comment_id=gitcode_note_id,
+            )
+        else:
+            result = sync.apply_gitcode_edit_to_github(
+                sync_key=sync_key,
+                github_repo=github_repo or "unknown/unknown",
+                github_pr=github_pr,
+                gitcode_comment_id=gitcode_note_id,
+                body=body,
+                head_sha=head_sha,
+            )
+        self._store.save()
+        return [
+            ProcessOutcome(
+                github_repo=github_repo,
+                github_pr=github_pr,
+                head_sha=head_sha,
+                gitcode_pr_number=gitcode_pr,
+                ci_status="",
+                writeback_ok=result.ok and not result.skipped,
+                skipped=result.skipped,
+                reason=f"gitcode_{action}:{result.reason or ('ok' if result.ok else 'fail')}",
+            )
+        ]
+
     def process_snapshot(self, snapshot: MirrorPRSnapshot) -> list[ProcessOutcome]:
         meta = snapshot.metadata
         sync_key = self._sync_key(snapshot)
@@ -255,6 +541,10 @@ class CIResultProcessor:
             label_outcome = self._maybe_sync_labels(snapshot, sync_key)
             if label_outcome is not None:
                 outcomes.append(label_outcome)
+
+        if self._config.enable_github_comment_sync:
+            outcomes.extend(self._reverse_sync_snapshot(snapshot))
+            outcomes.extend(self._resolve_sync_snapshot(snapshot))
 
         if outcomes:
             return outcomes
@@ -274,6 +564,40 @@ class CIResultProcessor:
             f"gitcode_pr={snapshot.gitcode_pr_number} — no new CI comments or labels to sync",
         )
         return [outcome]
+
+    def _reverse_sync_snapshot(self, snapshot: MirrorPRSnapshot) -> list[ProcessOutcome]:
+        target = self._resolve_target(snapshot)
+        gitcode = self._get_gitcode(target)
+        writeback = GitCodeWritebackService(
+            gitcode,
+            reply_poster=make_discussion_reply_poster(gitcode),
+        )
+        sync = ReverseCommentSync(
+            self._store,
+            self._get_github(),
+            writeback,
+            extra_bot_logins=self._config.github_bot_logins,
+        )
+        return sync.sync_snapshot(snapshot)
+
+    def _resolve_sync_snapshot(self, snapshot: MirrorPRSnapshot) -> list[ProcessOutcome]:
+        if not snapshot.github_pr_open:
+            return []
+        target = self._resolve_target(snapshot)
+        gitcode = self._get_gitcode(target)
+        from bot2_ci_writeback.sync.resolve import DiscussionResolveSync
+
+        sync = DiscussionResolveSync(self._store, self._get_github(), gitcode)
+        sync_key = self._sync_key(snapshot)
+        return sync.sync_pr(
+            sync_key=sync_key,
+            gitcode_owner=snapshot.gitcode_owner,
+            gitcode_repo=snapshot.gitcode_repo,
+            gitcode_pr=snapshot.gitcode_pr_number,
+            github_repo=snapshot.metadata.github_repo,
+            github_pr=snapshot.metadata.github_pr,
+            head_sha=snapshot.metadata.head_sha,
+        )
 
     def _maybe_sync_labels(
         self,
@@ -416,15 +740,13 @@ class CIResultProcessor:
         )
 
         if ci.parent_gitcode_comment_id and payload.in_reply_to is None:
-            base.skipped = True
-            base.reason = "parent_not_synced"
+            payload = self._apply_missing_parent_reply_fallback(snapshot, payload)
             log(
                 "bot2",
-                f"skip reply {meta.github_repo}#{meta.github_pr} "
+                f"reply fallback {meta.github_repo}#{meta.github_pr} "
                 f"gc_comment={ci.gitcode_comment_id} parent={ci.parent_gitcode_comment_id} "
-                f"— waiting for parent GitHub comment mapping",
+                f"— no GitHub parent mapping; posting conversation with attribution",
             )
-            return base
 
         return self._execute_writeback(
             self._with_reply_target(payload, sync_key),
@@ -433,6 +755,44 @@ class CIResultProcessor:
             gitcode_pr_number=snapshot.gitcode_pr_number,
             source_branch=snapshot.source_branch,
             target=self._resolve_target(snapshot),
+        )
+
+    def _parent_context_for_fallback(
+        self,
+        snapshot: MirrorPRSnapshot,
+        parent_gitcode_comment_id: str,
+    ) -> tuple[str, str]:
+        parent_id = str(parent_gitcode_comment_id).strip()
+        for item in snapshot.ci_results:
+            if str(item.gitcode_comment_id or "").strip() != parent_id:
+                continue
+            author = (item.author or "").strip() or "unknown"
+            summary = truncate_summary(item.comment_body or "")
+            return author, summary or f"GitCode comment #{parent_id}"
+        return "unknown", f"GitCode comment #{parent_id}"
+
+    def _apply_missing_parent_reply_fallback(
+        self,
+        snapshot: MirrorPRSnapshot,
+        payload: WritebackPayload,
+    ) -> WritebackPayload:
+        """Post top-level with attribution when GitHub cannot thread under parent."""
+        parent_id = str(payload.parent_gitcode_comment_id or "").strip()
+        author, summary = self._parent_context_for_fallback(snapshot, parent_id)
+        body = (payload.comment_body or "").rstrip()
+        attribution = f"> 回复 @{author} / 原评论摘要：{summary}"
+        if attribution not in body:
+            body = f"{body}\n\n{attribution}\n"
+        return replace(
+            payload,
+            comment_body=body,
+            # Avoid opening a brand-new DiffNote thread when we cannot attach.
+            use_review_comment=False,
+            review_path="",
+            review_line=0,
+            review_start_line=0,
+            review_commit_sha="",
+            review_side="RIGHT",
         )
 
     def _drain_pending(self) -> list[ProcessOutcome]:
@@ -444,8 +804,31 @@ class CIResultProcessor:
         )
         validator = HeadShaValidator(self._get_github())
 
+        max_attempts = self._config.pending_max_attempts
         for item in self._store.list_pending():
             payload = pending_to_payload(item)
+            if max_attempts > 0 and item.attempts >= max_attempts:
+                self._store.remove_pending(payload)
+                log(
+                    "bot2",
+                    f"pending abandoned {payload.github_repo}#{payload.github_pr} "
+                    f"gc_comment={payload.gitcode_comment_id} "
+                    f"attempts={item.attempts} last_error={item.last_error}",
+                )
+                outcomes.append(
+                    ProcessOutcome(
+                        github_repo=payload.github_repo,
+                        github_pr=payload.github_pr,
+                        head_sha=payload.head_sha,
+                        gitcode_pr_number=item.gitcode_pr_number,
+                        ci_status=payload.status.value,
+                        gitcode_comment_id=payload.gitcode_comment_id,
+                        skipped=True,
+                        reason="pending_abandoned",
+                        error=item.last_error,
+                    )
+                )
+                continue
             target = self._config.mirror_map.resolve(payload.github_repo)
             sync_key = StateStore.gitcode_pr_key(
                 target.gitcode_owner if target else "",
@@ -509,9 +892,6 @@ class CIResultProcessor:
                 writeback=writeback,
                 target=self._config.mirror_map.resolve(payload.github_repo),
             )
-            if not outcome.writeback_ok and outcome.error:
-                item.attempts += 1
-                item.last_error = outcome.error
             outcomes.append(outcome)
         return outcomes
 
@@ -549,19 +929,30 @@ class CIResultProcessor:
         except Exception as exc:
             base.error = str(exc)
             base.writeback_ok = False
-            self._store.enqueue_pending(
+            kept = self._store.enqueue_pending(
                 payload,
                 gitcode_pr_number=gitcode_pr_number,
                 source_branch=source_branch,
                 created_at=_utc_now(),
                 error=str(exc),
+                max_attempts=self._config.pending_max_attempts,
             )
-            log(
-                "bot2",
-                f"writeback failed {payload.github_repo}#{payload.github_pr} "
-                f"head_sha={payload.head_sha} stale={payload.stale} "
-                f"gc_comment={payload.gitcode_comment_id} — queued for retry: {exc}",
-            )
+            if kept:
+                log(
+                    "bot2",
+                    f"writeback failed {payload.github_repo}#{payload.github_pr} "
+                    f"head_sha={payload.head_sha} stale={payload.stale} "
+                    f"gc_comment={payload.gitcode_comment_id} — queued for retry: {exc}",
+                )
+            else:
+                base.skipped = True
+                base.reason = "pending_abandoned"
+                log(
+                    "bot2",
+                    f"writeback abandoned {payload.github_repo}#{payload.github_pr} "
+                    f"gc_comment={payload.gitcode_comment_id} "
+                    f"max_attempts={self._config.pending_max_attempts}: {exc}",
+                )
             return base
 
         self._store.mark_written(payload, written_at=_utc_now())
@@ -574,6 +965,24 @@ class CIResultProcessor:
                     int(result.comment_id),
                     kind=result.comment_kind,
                 )
+                if self._config.enable_github_comment_sync:
+                    from bot2_ci_writeback.sync.comment_hash import hash_comment_body
+                    from bot2_ci_writeback.writeback.comment import format_writeback_comment
+
+                    outbound = format_writeback_comment(
+                        head_sha=payload.head_sha,
+                        body=payload.comment_body,
+                        stale=payload.stale,
+                    )
+                    self._store.set_comment_sync_meta(
+                        sync_key,
+                        gitcode_comment_id=str(payload.gitcode_comment_id),
+                        github_comment_id=int(result.comment_id),
+                        body_hash=hash_comment_body(outbound),
+                        last_write_source="gitcode",
+                        last_write_at=_utc_now(),
+                        kind=result.comment_kind or "issue",
+                    )
         if payload.status.is_terminal and not payload.stale:
             terminal = tuple(
                 label

@@ -60,3 +60,22 @@ def format_writeback_comment(
     lines.append("")
     lines.append(neutralize_github_hash_autolinks(body.strip()))
     return "\n".join(lines)
+
+
+def strip_forward_writeback_wrapper(body: str) -> str:
+    """Remove Bot2 GitCode→GitHub writeback wrapper from a GitHub comment body."""
+    text = (body or "").replace(META_START, "").strip()
+    lines = text.splitlines()
+    while lines:
+        stripped = lines[0].strip()
+        if stripped.startswith("head_sha:"):
+            lines.pop(0)
+            continue
+        if stripped.startswith("_Stale:"):
+            lines.pop(0)
+            continue
+        if not stripped:
+            lines.pop(0)
+            continue
+        break
+    return "\n".join(lines).strip()

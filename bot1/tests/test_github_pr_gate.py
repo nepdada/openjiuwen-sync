@@ -32,15 +32,6 @@ def _pr(
     }
 
 
-def _check_run(
-    name: str,
-    *,
-    status: str = "completed",
-    conclusion: str = "success",
-) -> dict:
-    return {"name": name, "status": status, "conclusion": conclusion}
-
-
 def _commit_status(
     *,
     state: str = "success",
@@ -112,63 +103,40 @@ def test_is_pr_open() -> None:
     assert gate.is_pr_open({"state": "closed"}) is False
 
 
-def test_get_check_runs_paginates() -> None:
-    gate = _gate()
-    first = MagicMock()
-    first.raise_for_status.return_value = None
-    first.json.return_value = {"check_runs": [_check_run("build")] * 100}
-    second = MagicMock()
-    second.raise_for_status.return_value = None
-    second.json.return_value = {"check_runs": [_check_run("lint")]}
-    gate._http = MagicMock()
-    gate._http.get.side_effect = [first, second]
-
-    runs = gate.get_check_runs("abc123def4567890abcdef1234567890abcdef12")
-
-    assert len(runs) == 101
-    assert gate._http.get.call_count == 2
-
-
 def test_is_cla_passed_accepts_license_cla_or_cla_assistant() -> None:
     gate = _gate()
-    gate.get_check_runs = MagicMock(
-        return_value=[
-            _check_run("build"),
-            _check_run("license/cla", status="completed", conclusion="success"),
-        ]
+    gate.get_commit_status = MagicMock(
+        return_value=_commit_status(
+            statuses=[_commit_status_entry("license/cla", state="success")]
+        )
     )
-    gate.get_commit_status = MagicMock(return_value=_commit_status(statuses=[]))
     assert gate.is_cla_passed(_pr()) is True
 
-    gate.get_check_runs.return_value = [
-        _check_run("CLA Assistant", status="completed", conclusion="success"),
-    ]
-    assert gate.is_cla_passed(_pr()) is True
-
-    gate.get_check_runs.return_value = [
-        _check_run("license/cla", status="completed", conclusion="failure"),
-    ]
     gate.get_commit_status.return_value = _commit_status(
-        statuses=[_commit_status_entry("license/cla", state="success")]
+        statuses=[_commit_status_entry("CLA Assistant", state="success")]
     )
     assert gate.is_cla_passed(_pr()) is True
 
-    gate.get_check_runs.return_value = []
     gate.get_commit_status.return_value = _commit_status(
         statuses=[_commit_status_entry("license/cla", state="failure")]
     )
     assert gate.is_cla_passed(_pr()) is False
 
+    gate.get_commit_status.return_value = _commit_status(
+        statuses=[_commit_status_entry("license/cla", state="pending")]
+    )
+    assert gate.is_cla_passed(_pr()) is False
 
-def test_is_cla_passed_from_commit_status_only() -> None:
+
+def test_is_cla_passed_ignores_non_cla_status() -> None:
     gate = _gate()
-    gate.get_check_runs = MagicMock(return_value=[])
     gate.get_commit_status = MagicMock(
         return_value=_commit_status(
-            statuses=[_commit_status_entry("CLA Assistant", state="success")]
+            state="success",
+            statuses=[_commit_status_entry("build", state="success")],
         )
     )
-    assert gate.is_cla_passed(_pr()) is True
+    assert gate.is_cla_passed(_pr()) is False
 
 
 def test_get_commit_status_calls_github_api() -> None:
@@ -189,35 +157,20 @@ def test_get_commit_status_calls_github_api() -> None:
     )
 
 
-def test_are_all_checks_green_ignores_skipped_and_neutral() -> None:
+def test_are_all_checks_green_empty_statuses() -> None:
     gate = _gate()
-    gate.get_check_runs = MagicMock(
-        return_value=[
-            _check_run("build"),
-            _check_run("optional", conclusion="skipped"),
-            _check_run("info", conclusion="neutral"),
-        ]
-    )
     gate.get_commit_status = MagicMock(return_value=_commit_status(statuses=[]))
     assert gate.are_all_checks_green(_pr()) is True
 
-    gate.get_check_runs.return_value = [
-        _check_run("build", status="in_progress", conclusion=None),
-    ]
-    assert gate.are_all_checks_green(_pr()) is False
 
-
-def test_are_all_checks_green_requires_commit_status_success_when_present() -> None:
+def test_are_all_checks_green_requires_combined_success() -> None:
     gate = _gate()
-    gate.get_check_runs = MagicMock(
-        return_value=[_check_run("license/cla")]
-    )
     gate.get_commit_status = MagicMock(
         return_value=_commit_status(
             state="success",
             statuses=[
+                _commit_status_entry("license/cla"),
                 _commit_status_entry("build"),
-                _commit_status_entry("lint"),
             ],
         )
     )
@@ -226,25 +179,11 @@ def test_are_all_checks_green_requires_commit_status_success_when_present() -> N
     gate.get_commit_status.return_value = _commit_status(
         state="pending",
         statuses=[
-            _commit_status_entry("build", state="success"),
-            _commit_status_entry("lint", state="pending"),
+            _commit_status_entry("license/cla", state="success"),
+            _commit_status_entry("build", state="pending"),
         ],
     )
     assert gate.are_all_checks_green(_pr()) is False
-
-
-def test_are_all_checks_green_mixed_check_runs_and_commit_status() -> None:
-    gate = _gate()
-    gate.get_check_runs = MagicMock(
-        return_value=[_check_run("license/cla")]
-    )
-    gate.get_commit_status = MagicMock(
-        return_value=_commit_status(
-            state="success",
-            statuses=[_commit_status_entry("build"), _commit_status_entry("lint")],
-        )
-    )
-    assert gate.are_all_checks_green(_pr()) is True
 
 
 def test_is_ready_for_mirror_success() -> None:
@@ -291,26 +230,20 @@ def test_is_ready_for_mirror_failure_reasons(
     assert result == {"ready": False, "reason": expected_reason}
 
 
-def test_is_ready_for_mirror_reuses_check_run_and_status_cache() -> None:
+def test_is_ready_for_mirror_uses_commit_status_only_once() -> None:
     gate = _gate()
-    check_response = MagicMock()
-    check_response.raise_for_status.return_value = None
-    check_response.json.return_value = {
-        "check_runs": [
-            _check_run("license/cla"),
-            _check_run("build"),
-        ]
-    }
     status_response = MagicMock()
     status_response.raise_for_status.return_value = None
     status_response.json.return_value = _commit_status(
         state="success",
-        statuses=[_commit_status_entry("build")],
+        statuses=[_commit_status_entry("license/cla")],
     )
     gate._http = MagicMock()
-    gate._http.get.side_effect = [check_response, status_response]
+    gate._http.get.return_value = status_response
     gate.get_pr = MagicMock(return_value=_pr())
 
     assert gate.is_ready_for_mirror() == {"ready": True, "reason": "ready"}
 
-    assert gate._http.get.call_count == 2
+    gate._http.get.assert_called_once_with(
+        "/repos/acme/demo/commits/abc123def4567890abcdef1234567890abcdef12/status"
+    )

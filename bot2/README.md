@@ -161,6 +161,7 @@ python -m bot2_ci_writeback poll
 | `BOT2_DATA_DIR` | 状态目录（去重 + pending） | `data/bot2` |
 | `BOT2_POLL_INTERVAL_SECONDS` | 轮询间隔 | `60` |
 | `BOT2_WRITEBACK_RETRY_ATTEMPTS` | GitHub 回写重试次数 | `3` |
+| `BOT2_PENDING_MAX_ATTEMPTS` | Pending 队列累计失败上限（达限后丢弃） | `10` |
 | `BOT2_ENABLE_CHECK_RUN` | 是否创建 GitHub Check Run | `false` |
 | `BOT2_ENABLE_CLEANUP` | 回写成功后清理镜像 MR | `true` |
 | `BOT2_COMMENT_SYNC_MODE` | 评论过滤：`blacklist` / `whitelist`（见 `shared/gitcode_comments/`） | `blacklist` |

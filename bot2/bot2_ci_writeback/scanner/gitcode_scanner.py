@@ -249,12 +249,19 @@ class GitCodeScanner:
         return str(getattr(commit, "sha", None) or getattr(commit, "id", None) or "").strip()
 
     def _latest_meta_comment_sha(self, pr_number: int) -> Optional[str]:
+        # Prefer pulls comments — mirror MRs are often not Issues on GitCode.
         try:
-            raw_comments = self._client.issues.list_comments(
-                number=pr_number,
+            path = self._client._repo_path(  # noqa: SLF001
+                "pulls",
+                pr_number,
+                "comments",
                 owner=self._target.gitcode_owner,
                 repo=self._target.gitcode_repo,
-                per_page=100,
+            )
+            raw_comments = self._client.request(
+                "GET",
+                path,
+                params={"per_page": 100, "comment_type": "pr_comment"},
             )
         except Exception as exc:
             log("bot2", f"gitcode PR #{pr_number} meta comment scan failed: {exc}")
@@ -363,12 +370,18 @@ class GitCodeScanner:
 
         title = pull_title(pull)
         branch = pull_source_branch(pull)
-        meta_comment_sha = self._latest_meta_comment_sha(int(number))
+        # Cleanup only needs identity + open/merged flags; skip tip lookup so
+        # already-deleted github-pr-* branches don't spam 404 every reconcile.
+        meta_comment_sha = (
+            None if for_cleanup else self._latest_meta_comment_sha(int(number))
+        )
         meta = resolve_mirror_metadata(
             meta,
             pull=pull,
-            bot1_last_head_sha=self._bot1_last_head_sha(int(number)),
-            branch_tip_sha=self._branch_tip_sha(branch),
+            bot1_last_head_sha=(
+                None if for_cleanup else self._bot1_last_head_sha(int(number))
+            ),
+            branch_tip_sha="" if for_cleanup else self._branch_tip_sha(branch),
             meta_comment_sha=meta_comment_sha,
             gitcode_pr_number=int(number),
         )
@@ -492,6 +505,9 @@ class GitCodeScanner:
             owner=self._target.gitcode_owner,
             repo=self._target.gitcode_repo,
             mr_number=pr_number,
+            # Mirror MRs are not GitCode Issues; skip that surface to avoid
+            # burning the 50 req/min quota on guaranteed 404s.
+            include_issue_comments=False,
         )
         if comments:
             ci_matches = sum(

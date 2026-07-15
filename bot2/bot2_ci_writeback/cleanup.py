@@ -59,6 +59,15 @@ class MirrorCleanupService:
                     f"gitcode PR #{pr_number} already closed/merged — skip close",
                 )
                 return True
+            # Deferred cleanup: MR may already be closed/gone; GitCode sometimes
+            # returns 403 instead of a terminal-state 400. Mark done so bot2 stops
+            # re-scanning forever (bot1 already flipped status=cleaned).
+            if _is_forbidden(exc):
+                log(
+                    "bot2",
+                    f"gitcode PR #{pr_number} close forbidden — treat as cleaned: {exc}",
+                )
+                return True
             raise
 
     def _delete_mirror_branches(self, *, source_branch: str, github_pr: int) -> bool:
@@ -76,7 +85,13 @@ class MirrorCleanupService:
                 self._branch_client.request("DELETE", path)
                 return True
             except Exception as exc:
-                if _is_branch_not_found(exc):
+                if _is_branch_not_found(exc) or _is_forbidden(exc):
+                    if _is_forbidden(exc):
+                        log(
+                            "bot2",
+                            f"delete branch {self._target.branch_full_name}:{branch} "
+                            f"forbidden — treat as already gone: {exc}",
+                        )
                     continue
                 raise
         return True
@@ -96,6 +111,13 @@ def _is_branch_not_found(exc: Exception) -> bool:
         return True
     text = str(exc).lower()
     return "404" in text and ("branch or tag not found" in text or "not found" in text)
+
+
+def _is_forbidden(exc: Exception) -> bool:
+    if isinstance(exc, GitCodeAPIError) and exc.status_code == 403:
+        return True
+    text = str(exc).lower()
+    return "403" in text and ("forbidden" in text or "unauthorized" in text)
 
 
 def _is_already_terminal_close_error(exc: GitCodeAPIError) -> bool:

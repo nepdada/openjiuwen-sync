@@ -89,3 +89,40 @@ def test_close_pr_still_raises_unexpected_400() -> None:
             source_branch="github-pr-1-abc",
             close_pr=True,
         )
+
+
+def test_delete_branch_403_forbidden_treated_as_already_gone() -> None:
+    """GitCode often returns 403 instead of 404 when the branch is already deleted."""
+    svc, client = _service()
+    client.request.side_effect = GitCodeHTTPStatusError(
+        '{"error_code":403,"error_message":"403 Forbidden - Unauthorized access"}',
+        status_code=403,
+    )
+
+    assert svc.cleanup(
+        gitcode_pr_number=58,
+        github_pr=43,
+        source_branch="github-pr-43",
+        close_pr=False,
+    ) is True
+    assert client.request.call_count >= 1
+    client.pulls.update.assert_not_called()
+
+
+def test_close_pr_403_forbidden_treated_as_done() -> None:
+    svc, client = _service()
+    client.pulls.update.side_effect = GitCodeHTTPStatusError(
+        '{"error_code":403,"error_message":"403 Forbidden - Unauthorized access"}',
+        status_code=403,
+    )
+    client.request.side_effect = GitCodeHTTPStatusError(
+        '{"error_message":"branch or tag not found"}',
+        status_code=404,
+    )
+
+    assert svc.cleanup(
+        gitcode_pr_number=58,
+        github_pr=43,
+        source_branch="github-pr-43",
+        close_pr=True,
+    ) is True
