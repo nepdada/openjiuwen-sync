@@ -1,0 +1,352 @@
+import pytest
+
+from bot3_issue_sync.events import (
+    IssueClosed,
+    IssueCommentCreated,
+    IssueCommentUpdated,
+    IssueOpened,
+    IssueReopened,
+    IssueUpdated,
+    parse_gitcode_webhook,
+)
+
+
+def _issue_payload(action: str) -> dict[str, object]:
+    return {
+        "action": action,
+        "repository": {"full_name": "acme/widgets"},
+        "issue": {
+            "id": 42,
+            "number": 7,
+            "title": "Widget is broken",
+            "body": "Steps to reproduce",
+            "html_url": "https://gitcode.com/acme/widgets/issues/7",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("action", "event_type"),
+    [
+        ("opened", IssueOpened),
+        ("open", IssueOpened),
+        ("updated", IssueUpdated),
+        ("update", IssueUpdated),
+        ("closed", IssueClosed),
+        ("close", IssueClosed),
+        ("reopened", IssueReopened),
+        ("reopen", IssueReopened),
+    ],
+)
+def test_parses_issue_actions(action: str, event_type: type[object]) -> None:
+    event = parse_gitcode_webhook(
+        _issue_payload(action),
+        headers={"X-GitCode-Delivery": "delivery-1"},
+    )
+
+    assert isinstance(event, event_type)
+    assert event.gitcode_repo == "acme/widgets"
+    assert event.gitcode_issue_number == 7
+    assert event.gitcode_issue_id == "42"
+    assert event.title == "Widget is broken"
+    assert event.body == "Steps to reproduce"
+    assert event.html_url == "https://gitcode.com/acme/widgets/issues/7"
+    assert event.delivery_id == "delivery-1"
+
+
+@pytest.mark.parametrize(
+    ("action", "event_type"),
+    [
+        ("created", IssueCommentCreated),
+        ("note_create", IssueCommentCreated),
+        ("edited", IssueCommentUpdated),
+    ],
+)
+def test_parses_nested_comment_actions(
+    action: str, event_type: type[object]
+) -> None:
+    payload = _issue_payload(action)
+    payload["note"] = {
+        "id": "note-9",
+        "body": "A useful comment",
+        "html_url": "https://gitcode.com/acme/widgets/issues/7#note_9",
+    }
+
+    event = parse_gitcode_webhook(payload)
+
+    assert isinstance(event, event_type)
+    assert event.gitcode_repo == "acme/widgets"
+    assert event.gitcode_issue_number == 7
+    assert event.gitcode_issue_id == "42"
+    assert event.title == "Widget is broken"
+    assert event.gitcode_comment_id == "note-9"
+    assert event.comment_body == "A useful comment"
+    assert event.comment_html_url.endswith("#note_9")
+
+
+def test_parses_flat_comment_payload_and_payload_delivery_id() -> None:
+    event = parse_gitcode_webhook(
+        {
+            "action": "comment_updated",
+            "repo": "acme/widgets",
+            "issue_number": "7",
+            "issue_id": 42,
+            "issue_title": "Widget is broken",
+            "issue_body": "Steps to reproduce",
+            "issue_html_url": "https://gitcode.com/acme/widgets/issues/7",
+            "comment_id": 9,
+            "comment_body": "Updated comment",
+            "comment_html_url": "https://gitcode.com/acme/widgets/issues/7#note_9",
+            "request_id": "request-1",
+        }
+    )
+
+    assert isinstance(event, IssueCommentUpdated)
+    assert event.gitcode_comment_id == "9"
+    assert event.delivery_id == "request-1"
+
+
+def test_ignores_top_level_object_id_for_delivery_id() -> None:
+    payload = _issue_payload("opened")
+    payload["id"] = 999
+
+    event = parse_gitcode_webhook(payload)
+
+    assert isinstance(event, IssueOpened)
+    assert event.delivery_id is None
+
+
+def test_returns_none_for_unsupported_event() -> None:
+    assert parse_gitcode_webhook(_issue_payload("labeled")) is None
+
+
+def test_returns_none_for_malformed_payload() -> None:
+    assert parse_gitcode_webhook({"action": "opened", "issue": {"number": "nope"}}) is None
+
+
+def test_parses_gitlab_style_issue_open_in_object_attributes() -> None:
+    """GitCode issue hooks put action/iid under object_attributes (GitLab-like)."""
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello from gitcode",
+                "description": "body text",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "open",
+                "state": "opened",
+            },
+            "user": {"username": "alice", "name": "Alice"},
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueOpened)
+    assert event.gitcode_repo == "openJiuwen/test-sync"
+    assert event.gitcode_issue_number == 3
+    assert event.gitcode_issue_id == "301"
+    assert event.title == "hello from gitcode"
+    assert event.body == "body text"
+    assert event.html_url.endswith("/issues/3")
+    assert event.labels is None
+    assert event.priority is None
+    assert event.issue_type is None
+    assert event.gitcode_author == "@alice"
+
+
+def test_parses_issue_labels_priority_and_type() -> None:
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello from gitcode",
+                "description": "body text",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "open",
+                "priority": "P0",
+                "issue_type": "缺陷",
+            },
+            "labels": [
+                {"title": "api"},
+                {"name": "urgent"},
+                "plain-string",
+            ],
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueOpened)
+    assert event.labels == ("api", "urgent", "plain-string")
+    assert event.priority == "P0"
+    assert event.issue_type == "缺陷"
+
+
+def test_parses_priority_and_type_from_extend_attributes() -> None:
+    """GitCode also ships extra fields in a top-level extend_attributes object."""
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "update",
+            },
+            "extend_attributes": {"priority": 2, "issue_type": "task"},
+            "labels": [],
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueUpdated)
+    assert event.labels == ()
+    assert event.priority == "2"
+    assert event.issue_type == "task"
+
+
+def test_parses_nested_priority_and_issue_type_detail() -> None:
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "update",
+                "priority": {"id": 3, "title": "致命"},
+                "issue_type_detail": {"id": 9, "title": "缺陷"},
+                "severity": "Major",
+            },
+            "labels": [],
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueUpdated)
+    assert event.priority == "致命"
+    assert event.issue_type == "缺陷"
+
+
+def test_parses_issue_type_from_changes_current() -> None:
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "update",
+            },
+            "changes": {
+                "issue_type": {"previous": "需求", "current": "缺陷"},
+                "priority": {"previous": 1, "current": 3},
+            },
+            "labels": [],
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueUpdated)
+    assert event.issue_type == "缺陷"
+    assert event.priority == "3"
+
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "update",
+                "severity": "Critical",
+            },
+            "labels": [],
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueUpdated)
+    assert event.priority == "Critical"
+    assert event.issue_type is None
+
+
+def test_parses_gitlab_style_issue_note_create() -> None:
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "note",
+            "action": "create",
+            "object_attributes": {
+                "id": 99,
+                "note": "a comment",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3#note_99",
+                "noteable_type": "Issue",
+            },
+            "user": {"username": "bob"},
+            "issue": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello from gitcode",
+                "description": "body text",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+            },
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+            "repository": {
+                "name": "test-sync",
+                "url": "git@gitcode.com:openJiuwen/test-sync.git",
+                "homepage": "https://gitcode.com/openJiuwen/test-sync",
+            },
+        }
+    )
+
+    assert isinstance(event, IssueCommentCreated)
+    assert event.gitcode_issue_number == 3
+    assert event.gitcode_comment_id == "99"
+    assert event.comment_body == "a comment"
+    assert event.gitcode_author == "@bob"
+
+
+def test_skips_merge_request_note_even_when_object_kind_is_note() -> None:
+    """PR/MR notes share object_kind=note; only Issue notes are in Bot3 scope."""
+    # Include an ``issue``-shaped sibling so missing-parent alone is not why we skip.
+    assert (
+        parse_gitcode_webhook(
+            {
+                "object_kind": "note",
+                "object_attributes": {
+                    "id": 88,
+                    "note": "review comment on MR",
+                    "url": "https://gitcode.com/openJiuwen/test-sync/merge_requests/2#note_88",
+                    "noteable_type": "MergeRequest",
+                    "action": "create",
+                },
+                "merge_request": {
+                    "id": 200,
+                    "iid": 2,
+                    "title": "a pr",
+                    "description": "pr body",
+                    "url": "https://gitcode.com/openJiuwen/test-sync/merge_requests/2",
+                },
+                "issue": {
+                    "id": 200,
+                    "iid": 2,
+                    "title": "a pr",
+                    "description": "pr body",
+                    "url": "https://gitcode.com/openJiuwen/test-sync/merge_requests/2",
+                },
+                "project": {"path_with_namespace": "openJiuwen/test-sync"},
+            }
+        )
+        is None
+    )

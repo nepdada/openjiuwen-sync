@@ -1,0 +1,153 @@
+# Bot 3 studio: separate Deployment/ConfigMap/PVC for test-repo issue sync.
+# GitHub App: same Secret as Bot2 / Bot3 production — `bot2-studio-github-app`
+# (PEM: openjiuwen-ai-bot.pem).
+# Webhook secret: same as Bot0 — `bot0-webhook` (gitcode-webhook-secret).
+# Scope repos via bot3-studio-env; do NOT overlap main bot3-env.
+#
+#   export BOT3_IMAGE=bot3-issue-sync-studio:TAG
+#   sed "s|REPLACE_ME_IMAGE|${BOT3_IMAGE}|g" bot3/deploy/bot3-deploy-studio.yaml | kubectl apply -f -
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bot3-studio-data
+  namespace: prow
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bot3-issue-sync-studio
+  namespace: prow
+  labels:
+    app: bot3-issue-sync-studio
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bot3-issue-sync-studio
+  template:
+    metadata:
+      labels:
+        app: bot3-issue-sync-studio
+    spec:
+      containers:
+        - name: bot3
+          image: REPLACE_ME_IMAGE
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "bot3_issue_sync", "serve"]
+          ports:
+            - name: http
+              containerPort: 8086
+          env:
+            - name: BOT3_DATA_DIR
+              value: /data/bot3-studio
+            - name: BOT3_HOST
+              value: "0.0.0.0"
+            - name: BOT3_PORT
+              value: "8086"
+            - name: PROW_CONFIG
+              value: /config/config.yaml
+            # Same GitHub App as Bot2 / production Bot3 (openjiuwen-ai-bot.pem)
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-studio-github-app
+                  key: app-id
+            - name: GITHUB_APP_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-studio-github-app
+                  key: installation-id
+                  optional: true
+            - name: GITHUB_APP_ACCOUNT
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-studio-github-app
+                  key: account
+                  optional: true
+            - name: GITHUB_APP_PRIVATE_KEY_FILE
+              value: /secrets/github-app/private-key.pem
+            - name: GITCODE_TOKEN_FILE
+              value: /secrets/gitcode-token/token
+            - name: BOT3_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  # Same as Bot0 / Bot3 production (gitcode-webhook-secret)
+                  name: bot0-webhook
+                  key: secret
+                  optional: true
+          envFrom:
+            - configMapRef:
+                name: bot3-studio-env
+                optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data/bot3-studio
+            - name: github-app
+              mountPath: /secrets/github-app
+              readOnly: true
+            - name: gitcode-token
+              mountPath: /secrets/gitcode-token
+              readOnly: true
+            - name: prow-config
+              mountPath: /config
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: bot3-studio-data
+        - name: github-app
+          secret:
+            # Shared with Bot2 studio / production Bot3
+            secretName: bot2-studio-github-app
+            items:
+              - key: private-key.pem
+                path: private-key.pem
+        - name: gitcode-token
+          secret:
+            secretName: bot3-gitcode-token
+            optional: true
+        - name: prow-config
+          configMap:
+            name: config
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bot3-issue-sync-studio
+  namespace: prow
+  labels:
+    app: bot3-issue-sync-studio
+spec:
+  type: ClusterIP
+  selector:
+    app: bot3-issue-sync-studio
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

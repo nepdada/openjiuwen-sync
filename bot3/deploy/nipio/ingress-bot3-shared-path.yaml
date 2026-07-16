@@ -1,0 +1,55 @@
+# Share an existing nip.io host (e.g. Bot 1) — use /bot3/* paths only.
+# Do NOT take /gitcode/webhook (that belongs to Bot 0 / Bot 1 shared layouts).
+#
+#   export PUBLIC_IP=111.119.247.215
+#   export NIPIO_HOST="${PUBLIC_IP}.nip.io"
+#   export INGRESS_CLASS=traefik
+#   export CLUSTER_ISSUER=letsencrypt-prod
+#
+#   sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+#       -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+#       -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+#       bot3/deploy/nipio/ingress-bot3-shared-path.yaml | kubectl apply -f -
+#
+# URLs:
+#   GitCode: https://${NIPIO_HOST}/bot3/gitcode/webhook
+#   Health:  https://${NIPIO_HOST}/bot3/healthz
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bot3-webhook-shared
+  namespace: prow
+  annotations:
+    cert-manager.io/cluster-issuer: REPLACE_ME_CLUSTER_ISSUER
+spec:
+  ingressClassName: REPLACE_ME_INGRESS_CLASS
+  tls:
+    - hosts:
+        - REPLACE_ME_NIPIO_HOST
+      secretName: bot1-webhook-tls
+  rules:
+    - host: REPLACE_ME_NIPIO_HOST
+      http:
+        paths:
+          - path: /bot3/gitcode/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot3-issue-sync
+                port:
+                  number: 80
+          - path: /bot3/healthz
+            pathType: Prefix
+            backend:
+              service:
+                name: bot3-issue-sync
+                port:
+                  number: 80
+          - path: /bot3/health
+            pathType: Prefix
+            backend:
+              service:
+                name: bot3-issue-sync
+                port:
+                  number: 80

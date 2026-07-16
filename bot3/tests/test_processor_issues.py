@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bot3_issue_sync.config import Bot3Config
+from bot3_issue_sync.events import (
+    IssueClosed,
+    IssueOpened,
+    IssueReopened,
+    IssueUpdated,
+)
+from bot3_issue_sync.metadata import format_github_issue_body
+from bot3_issue_sync.processor import IssueSyncProcessor
+from bot3_issue_sync.state import IssueMapping, StateStore
+from shared.config.mirror_map import MirrorMap, MirrorTarget
+
+
+class FakeGH:
+    def __init__(self) -> None:
+        self.created: list[tuple[str, str, str]] = []
+        self.updated: list[tuple[str, int, dict[str, Any]]] = []
+        self.issues: list[dict[str, Any]] = []
+
+    def create_issue(self, repo: str, title: str, body: str) -> dict[str, Any]:
+        number = len(self.created) + 1
+        self.created.append((repo, title, body))
+        return {"number": number, "node_id": f"I_{number}"}
+
+    def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
+        self.updated.append((repo, number, kwargs))
+        return {"number": number, **kwargs}
+
+    def close_issue(self, repo: str, number: int) -> dict[str, Any]:
+        return self.update_issue(repo, number, state="closed")
+
+    def reopen_issue(self, repo: str, number: int) -> dict[str, Any]:
+        return self.update_issue(repo, number, state="open")
+
+    def list_issues(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+        return list(self.issues)
+
+
+@pytest.fixture
+def fake_gh() -> FakeGH:
+    return FakeGH()
+
+
+@pytest.fixture
+def cfg(tmp_path: Path) -> Bot3Config:
+    return Bot3Config(
+        github_app=None,  # type: ignore[arg-type]
+        mirror_map=MirrorMap(entries={"gh/repo": MirrorTarget("gc", "repo")}),
+        data_dir=tmp_path,
+        state_file=tmp_path / "state.json",
+        host="127.0.0.1",
+        port=8080,
+        webhook_secret="",
+        enable_reopen_sync=True,
+        api_retry_attempts=1,
+        api_timeout_seconds=1,
+    )
+
+
+def opened_event(**overrides: Any) -> IssueOpened:
+    values = {
+        "gitcode_repo": "gc/repo",
+        "gitcode_issue_number": 7,
+        "gitcode_issue_id": "77",
+        "title": "GitCode title",
+        "body": "GitCode body",
+        "html_url": "https://gitcode.example/gc/repo/issues/7",
+        "delivery_id": None,
+    }
+    values.update(overrides)
+    return IssueOpened(**values)
+
+
+def test_duplicate_opened_does_not_recreate(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    event = opened_event()
+
+    assert processor.process(event) == "created"
+    assert processor.process(event) == "updated"
+    assert len(fake_gh.created) == 1
+
+
+def test_duplicate_opened_with_partial_content_does_not_blank_issue(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(opened_event(title=" ", body="Existing")) == "skipped"
+    assert fake_gh.updated == []
+    assert fake_gh.created == []
+
+
+def test_opened_with_title_only_creates_issue(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+
+    assert processor.process(opened_event(body="")) == "created"
+    assert fake_gh.created[0][1] == "GitCode title"
+
+
+def test_partial_update_does_not_blank_body(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(**{**opened_event().__dict__, "title": " ", "body": "Existing"})
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.updated == []
+
+
+def test_close_already_closed_is_success(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(IssueClosed(**opened_event().__dict__)) == "closed"
+    assert fake_gh.updated == [("gh/repo", 21, {"state": "closed"})]
+
+
+def test_ambiguous_map_skips_without_creating(
+    tmp_path: Path,
+    cfg: Bot3Config,
+    fake_gh: FakeGH,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ambiguous = Bot3Config(
+        **{
+            **cfg.__dict__,
+            "mirror_map": MirrorMap(
+                entries={
+                    "gh/one": MirrorTarget("gc", "repo"),
+                    "gh/two": MirrorTarget("gc", "repo"),
+                }
+            ),
+        }
+    )
+    processor = IssueSyncProcessor(
+        ambiguous, StateStore(tmp_path / "state.json"), fake_gh
+    )
+
+    assert processor.process(opened_event()) == "ambiguous"
+    assert fake_gh.created == []
+    assert "action=ambiguous" in capsys.readouterr().out
+
+
+def test_second_open_recovers_metadata_without_creating(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = opened_event()
+    fake_gh.issues = [
+        {
+            "number": 42,
+            "body": format_github_issue_body(
+                body=event.body,
+                gitcode_repo=event.gitcode_repo,
+                gitcode_issue_id=event.gitcode_issue_id,
+                gitcode_issue_number=event.gitcode_issue_number,
+                gitcode_issue_url=event.html_url,
+                github_repo="gh/repo",
+                github_issue_number=42,
+            ),
+        }
+    ]
+    state = StateStore(tmp_path / "state.json")
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(event) == "updated"
+    assert fake_gh.created == []
+    assert state.get_issue("gc/repo", 7).github_issue_number == 42  # type: ignore[union-attr]
+
+
+def test_ambiguous_recovery_skips_without_creating_or_updating(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = opened_event()
+    body = format_github_issue_body(
+        body=event.body,
+        gitcode_repo=event.gitcode_repo,
+        gitcode_issue_id=event.gitcode_issue_id,
+        gitcode_issue_number=event.gitcode_issue_number,
+        gitcode_issue_url=event.html_url,
+        github_repo="gh/repo",
+        github_issue_number=42,
+    )
+    fake_gh.issues = [{"number": 42, "body": body}, {"number": 43, "body": body}]
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.created == []
+    assert fake_gh.updated == []
+
+
+def test_recovery_ignores_malformed_metadata_and_uses_later_match(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = opened_event()
+    fake_gh.issues = [
+        {"number": 41, "body": "<!-- bot3-issue-sync-meta\nmissing end"},
+        {
+            "number": 42,
+            "body": format_github_issue_body(
+                body=event.body,
+                gitcode_repo=event.gitcode_repo,
+                gitcode_issue_id=event.gitcode_issue_id,
+                gitcode_issue_number=event.gitcode_issue_number,
+                gitcode_issue_url=event.html_url,
+                github_repo="gh/repo",
+                github_issue_number=42,
+            ),
+        },
+    ]
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+
+    assert processor.process(event) == "updated"
+    assert fake_gh.created == []
+    assert fake_gh.updated[0][1] == 42
+
+
+def test_recovery_does_not_match_issue_url_prefix(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = opened_event()
+    fake_gh.issues = [
+        {
+            "number": 42,
+            "body": "Source URL: https://gitcode.example/gc/repo/issues/70",
+        }
+    ]
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+
+    assert processor.process(event) == "created"
+    assert fake_gh.created != []
+    assert fake_gh.updated[0][1] == 1
+
+
+def test_reopen_when_enabled(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(IssueReopened(**opened_event().__dict__)) == "reopened"
+    assert fake_gh.updated == [("gh/repo", 21, {"state": "open"})]
+
+
+def test_opened_event_syncs_labels_priority_and_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    event = opened_event(labels=("api",), priority="严重", issue_type="缺陷")
+
+    assert processor.process(event) == "created"
+    # Post-create rewrite carries body plus mirrored fields.
+    _, _, kwargs = fake_gh.updated[-1]
+    assert kwargs["labels"] == ["api", "priority/major"]
+    assert kwargs["type"] == "缺陷"
+
+
+def test_updated_event_replaces_labels_and_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "labels": (),
+            "priority": None,
+            "issue_type": "安全漏洞",
+        }
+    )
+
+    assert processor.process(event) == "updated"
+    _, number, kwargs = fake_gh.updated[-1]
+    assert number == 21
+    # GitCode is authoritative: empty label set clears GitHub labels.
+    assert kwargs["labels"] == []
+    assert kwargs["type"] == "安全漏洞"
+
+
+def test_unknown_native_type_falls_back_to_update_without_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """A 422 on native issue type must not break body/label sync."""
+    import httpx
+
+    original_update = fake_gh.update_issue
+
+    def strict_update(repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
+        if "type" in kwargs:
+            request = httpx.Request("PATCH", "https://api.github.com/x")
+            raise httpx.HTTPStatusError(
+                "422",
+                request=request,
+                response=httpx.Response(422, request=request),
+            )
+        return original_update(repo, number, **kwargs)
+
+    fake_gh.update_issue = strict_update  # type: ignore[method-assign]
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{**opened_event().__dict__, "labels": ("api",), "issue_type": "bug"}
+    )
+
+    assert processor.process(event) == "updated"
+    _, number, kwargs = fake_gh.updated[-1]
+    assert number == 21
+    assert kwargs["labels"] == ["api"]
+    assert "type" not in kwargs
+
+
+def test_event_without_field_data_does_not_touch_labels(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(IssueUpdated(**opened_event().__dict__)) == "updated"
+    _, _, kwargs = fake_gh.updated[-1]
+    assert "labels" not in kwargs
+    assert "type" not in kwargs

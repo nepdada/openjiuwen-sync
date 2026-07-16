@@ -418,12 +418,12 @@ kubectl -n prow create configmap bot2-studio-env \
 
 **Installation ID：** GitHub → App → Install App → 点 org，浏览器 URL 中 `.../installations/<数字>` 即为 ID。
 
-在 server 上放好 PEM（勿提交 git）：
+在 server 上放好 PEM（勿提交 git）。推荐与 Bot3 共用文件名：
 
 ```bash
 sudo mkdir -p /opt/prowx-secrets
-sudo cp /path/to/app.private-key.pem /opt/prowx-secrets/bot2-studio-github-app.pem
-sudo chmod 600 /opt/prowx-secrets/bot2-studio-github-app.pem
+sudo cp /path/to/openjiuwen-ai-bot.pem /opt/prowx-secrets/openjiuwen-ai-bot.pem
+sudo chmod 600 /opt/prowx-secrets/openjiuwen-ai-bot.pem
 echo -n 'YOUR_APP_ID' | sudo tee /opt/prowx-secrets/bot2-studio-github-app-id
 echo -n 'YOUR_INSTALLATION_ID' | sudo tee /opt/prowx-secrets/bot2-studio-github-app-installation-id
 ```
@@ -433,11 +433,12 @@ kubectl -n prow create secret generic bot2-studio-github-app \
   --from-literal=app-id="$(tr -d '[:space:]' < /opt/prowx-secrets/bot2-studio-github-app-id)" \
   --from-literal=installation-id="$(tr -d '[:space:]' < /opt/prowx-secrets/bot2-studio-github-app-installation-id)" \
   --from-literal=account=openJiuwen-ai \
-  --from-file=private-key.pem=/opt/prowx-secrets/bot2-studio-github-app.pem \
+  --from-file=private-key.pem=/opt/prowx-secrets/openjiuwen-ai-bot.pem \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-`installation-id` 与 `account` 二选一即可。重建 studio 镜像并 apply `bot2-deploy-studio.yaml` 后，日志应出现 `github auth=app app_id=...`。
+`installation-id` 与 `account` 二选一即可。重建 studio 镜像并 apply `bot2-deploy-studio.yaml` 后，日志应出现 `github auth=app app_id=...`。  
+同一 Secret 也会被 **Bot3**（`bot3-issue-sync`）挂载，无需再复制一份 PEM。
 
 ### B. Webhook Secret
 

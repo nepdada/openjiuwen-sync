@@ -1,0 +1,123 @@
+"""Bot 3 configuration from environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from shared.config import (
+    DEFAULT_CONFIG_FILE,
+    DEFAULT_GITCODE_TOKEN_FILES,
+    MirrorMap,
+    first_existing_file,
+    load_env_file_into_os,
+    load_mirror_map,
+    parse_env_bool,
+    read_token_file,
+    resolve_env_file,
+)
+from shared.github_app import GitHubAppCredentials, load_github_app_credentials_from_env
+
+DEFAULT_BOT3_ENV_FILES = (
+    "/opt/prowx-deploy/bot3.env",
+    "/root/bot3.env",
+)
+DEFAULT_BOT3_DATA_DIR = "/data/bot3"
+
+
+@dataclass(frozen=True)
+class Bot3Config:
+    github_app: GitHubAppCredentials
+    mirror_map: MirrorMap
+    data_dir: Path
+    state_file: Path
+    host: str
+    port: int
+    webhook_secret: str
+    enable_reopen_sync: bool
+    api_retry_attempts: int
+    api_timeout_seconds: int
+    gitcode_token: str = ""
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _resolve_bot3_env_file(script_dir: Path) -> Optional[Path]:
+    explicit = os.getenv("ENV_FILE", "").strip()
+    if explicit:
+        path = Path(explicit)
+        return path if _safe_is_file(path) else None
+    for candidate in (*DEFAULT_BOT3_ENV_FILES, script_dir / "bot3.env", script_dir / ".env"):
+        path = Path(candidate)
+        if _safe_is_file(path):
+            return path
+    found = resolve_env_file(script_dir)
+    return found if found and _safe_is_file(found) else None
+
+
+def _resolve_data_dir() -> Path:
+    data_dir = os.getenv("BOT3_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir)
+    return Path(DEFAULT_BOT3_DATA_DIR)
+
+
+def _resolve_state_file(data_dir: Path) -> Path:
+    return data_dir / "bot3-issue-state.json"
+
+
+def _resolve_gitcode_token() -> str:
+    token = os.getenv("GITCODE_TOKEN", "").strip()
+    if not token:
+        token = os.getenv("GITCODE_ACCESS_TOKEN", "").strip()
+    if not token:
+        token = read_token_file(
+            os.getenv("GITCODE_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITCODE_TOKEN_FILES)
+        )
+    return token
+
+
+def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
+    script_dir = env_dir or Path(__file__).resolve().parents[1]
+    env_file = _resolve_bot3_env_file(script_dir)
+    if env_file:
+        load_env_file_into_os(env_file)
+
+    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
+    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
+
+    github_app = load_github_app_credentials_from_env()
+    if github_app is None:
+        raise ValueError(
+            "GitHub App auth required: set GITHUB_APP_ID + private key "
+            "(GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE)"
+        )
+
+    if not mirror_map.entries and mirror_map.default is None:
+        raise ValueError("BOT_MIRROR_MAP or GITCODE_OWNER/GITCODE_REPO is required")
+
+    data_dir = _resolve_data_dir()
+
+    return Bot3Config(
+        github_app=github_app,
+        mirror_map=mirror_map,
+        data_dir=data_dir,
+        state_file=_resolve_state_file(data_dir),
+        host=os.getenv("BOT3_HOST", "0.0.0.0").strip() or "0.0.0.0",
+        port=int(os.getenv("BOT3_PORT", "8080")),
+        webhook_secret=os.getenv("BOT3_WEBHOOK_SECRET", "").strip(),
+        enable_reopen_sync=parse_env_bool(
+            os.getenv("BOT3_ENABLE_REOPEN_SYNC", ""), default=True
+        ),
+        api_retry_attempts=int(os.getenv("BOT3_API_RETRY_ATTEMPTS", "3")),
+        api_timeout_seconds=int(os.getenv("BOT3_API_TIMEOUT_SECONDS", "60")),
+        gitcode_token=_resolve_gitcode_token(),
+    )

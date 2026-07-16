@@ -1,0 +1,56 @@
+# Dedicated nip.io host for Bot 3 GitCode issue webhooks.
+#
+#   export PUBLIC_IP=111.119.247.215
+#   export NIPIO_HOST="bot3.${PUBLIC_IP}.nip.io"
+#   export INGRESS_CLASS=traefik    # or nginx
+#   export CLUSTER_ISSUER=letsencrypt-prod
+#
+#   sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+#       -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+#       -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+#       bot3/deploy/nipio/ingress-bot3.yaml | kubectl apply -f -
+#
+# URLs:
+#   GitCode: https://${NIPIO_HOST}/gitcode/webhook
+#   Health:  https://${NIPIO_HOST}/healthz
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bot3-webhook
+  namespace: prow
+  annotations:
+    cert-manager.io/cluster-issuer: REPLACE_ME_CLUSTER_ISSUER
+    traefik.ingress.kubernetes.io/service.responseforwarding.flushinterval: "1s"
+    traefik.ingress.kubernetes.io/service.passhostheader: "true"
+spec:
+  ingressClassName: REPLACE_ME_INGRESS_CLASS
+  tls:
+    - hosts:
+        - REPLACE_ME_NIPIO_HOST
+      secretName: bot3-webhook-tls
+  rules:
+    - host: REPLACE_ME_NIPIO_HOST
+      http:
+        paths:
+          - path: /gitcode/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot3-issue-sync
+                port:
+                  number: 80
+          - path: /healthz
+            pathType: Prefix
+            backend:
+              service:
+                name: bot3-issue-sync
+                port:
+                  number: 80
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: bot3-issue-sync
+                port:
+                  number: 80
