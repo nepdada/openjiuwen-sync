@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import httpx
@@ -29,7 +30,20 @@ from .metadata import (
     parse_issue_meta,
 )
 from .mirror import resolve_github_repo
-from .state import CommentMapping, IssueMapping, StateStore
+from .state import CommentMapping, IssueMapping, StateStore, issue_key
+
+_issue_create_locks: dict[str, threading.Lock] = {}
+_issue_create_locks_guard = threading.Lock()
+
+
+def _issue_create_lock(gitcode_repo: str, gitcode_issue_number: int) -> threading.Lock:
+    key = issue_key(gitcode_repo, gitcode_issue_number)
+    with _issue_create_locks_guard:
+        lock = _issue_create_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _issue_create_locks[key] = lock
+        return lock
 
 
 def find_github_issue_by_meta(
@@ -125,6 +139,82 @@ def _find_github_comment_match(
     return None, len(matches) > 1
 
 
+def _string(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _labels_from_detail(detail: dict[str, Any]) -> tuple[str, ...] | None:
+    """Label names from a GitCode issue detail, or None when field is absent."""
+    raw = detail.get("labels")
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)):
+        return None
+    names: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            name = item.strip()
+        elif isinstance(item, dict):
+            name = _string(item.get("name") or item.get("title")).strip()
+        else:
+            continue
+        if name:
+            names.append(name)
+    return tuple(names)
+
+
+def _field_text_from_detail(detail: dict[str, Any], *keys: str) -> str | None:
+    """First non-empty display string among ``keys`` (handles nested detail)."""
+    for key in keys:
+        value = detail.get(key)
+        if isinstance(value, dict):
+            text = _string(value.get("title") or value.get("name")).strip()
+        else:
+            text = _string(value).strip()
+        if text and text.lower() not in {"none", "null"}:
+            return text
+    return None
+
+
+def _detail_is_closed(detail: dict[str, Any]) -> bool:
+    state = _string(detail.get("state")).strip().lower()
+    if state in {"closed", "rejected"}:
+        return True
+    issue_state = _string(detail.get("issue_state")).strip().lower()
+    return issue_state in {"closed", "rejected"}
+
+
+def _comment_sort_key(raw: dict[str, Any]) -> tuple[str, int]:
+    created = _string(raw.get("created_at"))
+    try:
+        cid = int(raw.get("id"))
+    except (TypeError, ValueError):
+        cid = 0
+    return (created, cid)
+
+
+def _comment_author(raw: dict[str, Any]) -> str | None:
+    for key in ("user", "author"):
+        value = raw.get(key)
+        if isinstance(value, dict):
+            login = _string(
+                value.get("login") or value.get("username") or value.get("name")
+            ).strip()
+            if login and not login.isdigit():
+                return login if login.startswith("@") else f"@{login}"
+    return None
+
+
+def _comment_html_url(
+    raw: dict[str, Any], event: IssueEvent, comment_id: str
+) -> str:
+    for key in ("html_url", "url"):
+        url = _string(raw.get(key)).strip()
+        if url:
+            return url
+    return f"{event.html_url}#note_{comment_id}"
+
+
 def _body_contains_source_url(body: str, source_url: str) -> bool:
     """Match a source URL without treating an issue-number prefix as a match."""
     if not source_url:
@@ -143,10 +233,17 @@ def _body_contains_source_url(body: str, source_url: str) -> bool:
 class IssueSyncProcessor:
     """Process normalized GitCode issue events using local state and recovery."""
 
-    def __init__(self, config: Bot3Config, state: StateStore, client: Any) -> None:
+    def __init__(
+        self,
+        config: Bot3Config,
+        state: StateStore,
+        client: Any,
+        gitcode_client: Any | None = None,
+    ) -> None:
         self._config = config
         self._state = state
         self._client = client
+        self._gitcode_client = gitcode_client
 
     def process(self, event: IssueEvent) -> str:
         if event.delivery_id and self._state.seen_delivery(event.delivery_id):
@@ -347,7 +444,7 @@ class IssueSyncProcessor:
             gitcode_issue_number=event.gitcode_issue_number,
             gitcode_comment_id=event.gitcode_comment_id,
             gitcode_comment_url=event.comment_html_url,
-            gitcode_author=event.gitcode_author,
+            gitcode_author=event.gitcode_comment_author,
         )
 
     @staticmethod
@@ -389,25 +486,222 @@ class IssueSyncProcessor:
         return mapping, True, False
 
     def _create_issue(self, event: IssueEvent, github_repo: str) -> IssueMapping:
-        initial_body = self._render_body(event, github_repo, github_issue_number=0)
-        created = self._client.create_issue(github_repo, event.title, initial_body)
-        number = int(created["number"])
-        mapping = IssueMapping(
-            gitcode_repo=event.gitcode_repo,
-            gitcode_issue_number=event.gitcode_issue_number,
-            gitcode_issue_id=event.gitcode_issue_id,
-            github_repo=github_repo,
-            github_issue_number=number,
-            github_issue_node_id=str(created.get("node_id") or created.get("id") or ""),
+        lock = _issue_create_lock(event.gitcode_repo, event.gitcode_issue_number)
+        with lock:
+            mapping, _, ambiguous_recovery = self._get_or_recover(event, github_repo)
+            if ambiguous_recovery:
+                raise RuntimeError("ambiguous recovery match during issue create")
+            if mapping is not None:
+                # Another thread (or prior event) already created the mirror.
+                # Apply THIS event's fields when it carries a real signal —
+                # otherwise an empty IssueOpened can wipe a concurrent
+                # IssueUpdated that already set labels/priority/type.
+                if (
+                    isinstance(event, (IssueOpened, IssueUpdated))
+                    and self._event_has_field_signal(event)
+                ):
+                    self._update_issue(event, mapping)
+                return mapping
+
+            initial_body = self._render_body(
+                event, github_repo, github_issue_number=0
+            )
+            created = self._client.create_issue(
+                github_repo, event.title, initial_body
+            )
+            number = int(created["number"])
+            mapping = IssueMapping(
+                gitcode_repo=event.gitcode_repo,
+                gitcode_issue_number=event.gitcode_issue_number,
+                gitcode_issue_id=event.gitcode_issue_id,
+                github_repo=github_repo,
+                github_issue_number=number,
+                github_issue_node_id=str(
+                    created.get("node_id") or created.get("id") or ""
+                ),
+            )
+            self._persist_mapping(mapping)
+            self._update_issue_resilient(
+                github_repo,
+                number,
+                body=self._render_body(
+                    event, github_repo, github_issue_number=number
+                ),
+                **self._field_kwargs(event),
+            )
+            if self._gitcode_is_closed(event):
+                self._client.close_issue(github_repo, number)
+            self._enrich_from_gitcode(event, mapping)
+            return mapping
+
+    def _enrich_from_gitcode(self, event: IssueEvent, mapping: IssueMapping) -> None:
+        """Best-effort enrichment from the GitCode API after first create.
+
+        Issue ``open`` webhooks often omit labels/priority/type. Fetch the
+        authoritative issue detail and apply fields. Comment history backfill is
+        opt-in (``enable_comment_backfill``). Failures never roll back the
+        already-created GitHub issue.
+        """
+        if self._gitcode_client is None:
+            return
+        self._enrich_issue_fields(event, mapping)
+        if self._config.enable_comment_backfill:
+            self._backfill_comments(event, mapping)
+
+    def _enrich_issue_fields(self, event: IssueEvent, mapping: IssueMapping) -> None:
+        try:
+            detail = self._gitcode_client.get_issue(
+                event.gitcode_repo, event.gitcode_issue_number
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort enrichment
+            log(
+                "bot3",
+                f"gitcode issue detail fetch failed gitcode_repo={event.gitcode_repo} "
+                f"gitcode_issue={event.gitcode_issue_number}: {exc}",
+            )
+            return
+        if not isinstance(detail, dict) or not detail:
+            return
+
+        labels = _labels_from_detail(detail)
+        # Prefer *_detail.title over bare numeric codes (priority:4 ≠ "一般").
+        priority = _field_text_from_detail(detail, "priority_detail", "priority")
+        issue_type = _field_text_from_detail(
+            detail, "issue_type_detail", "issue_type"
         )
-        self._persist_mapping(mapping)
-        self._update_issue_resilient(
-            github_repo,
-            number,
-            body=self._render_body(event, github_repo, github_issue_number=number),
-            **self._field_kwargs(event),
+        gh_labels, native_type = github_issue_fields(
+            labels=labels, priority=priority, issue_type=issue_type
         )
-        return mapping
+        kwargs: dict[str, Any] = {}
+        if gh_labels is not None:
+            kwargs["labels"] = gh_labels
+        if native_type is not None:
+            kwargs["type"] = native_type
+        log(
+            "bot3",
+            "gitcode enrich fields "
+            f"gitcode_issue={event.gitcode_issue_number} "
+            f"raw_labels={labels!r} raw_priority={priority!r} "
+            f"raw_issue_type={issue_type!r} "
+            f"github_labels={kwargs.get('labels')!r} "
+            f"github_type={kwargs.get('type')!r}",
+        )
+        if kwargs:
+            try:
+                self._update_issue_resilient(
+                    mapping.github_repo, mapping.github_issue_number, **kwargs
+                )
+            except Exception as exc:  # noqa: BLE001 - best-effort enrichment
+                log(
+                    "bot3",
+                    "gitcode enrich field update failed "
+                    f"{mapping.github_repo}#{mapping.github_issue_number}: {exc}",
+                )
+        if _detail_is_closed(detail) and not self._gitcode_is_closed(event):
+            try:
+                self._client.close_issue(
+                    mapping.github_repo, mapping.github_issue_number
+                )
+            except Exception as exc:  # noqa: BLE001 - best-effort enrichment
+                log(
+                    "bot3",
+                    "gitcode enrich close failed "
+                    f"{mapping.github_repo}#{mapping.github_issue_number}: {exc}",
+                )
+
+    def _backfill_comments(self, event: IssueEvent, mapping: IssueMapping) -> None:
+        try:
+            comments = self._gitcode_client.list_issue_comments(
+                event.gitcode_repo, event.gitcode_issue_number
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort enrichment
+            log(
+                "bot3",
+                f"gitcode comment history fetch failed gitcode_repo="
+                f"{event.gitcode_repo} gitcode_issue={event.gitcode_issue_number}: "
+                f"{exc}",
+            )
+            return
+
+        created = 0
+        for raw in sorted(comments, key=_comment_sort_key):
+            comment_id = _string(raw.get("id")).strip()
+            body = _string(raw.get("body"))
+            if not comment_id or not body.strip():
+                continue
+            if denylist_block_reason(body):
+                continue
+            if self._state.get_comment(
+                event.gitcode_repo, event.gitcode_issue_number, comment_id
+            ):
+                continue
+            comment_url = _comment_html_url(raw, event, comment_id)
+            github_comment_id, ambiguous = _find_github_comment_match(
+                self._client,
+                mapping.github_repo,
+                mapping.github_issue_number,
+                event.gitcode_repo,
+                event.gitcode_issue_number,
+                comment_id,
+                comment_url,
+            )
+            if ambiguous:
+                continue
+            rendered = format_github_comment_body(
+                body=body,
+                gitcode_repo=event.gitcode_repo,
+                gitcode_issue_number=event.gitcode_issue_number,
+                gitcode_comment_id=comment_id,
+                gitcode_comment_url=comment_url,
+                gitcode_author=_comment_author(raw),
+            )
+            try:
+                if github_comment_id is None:
+                    result = self._client.create_comment(
+                        mapping.github_repo, mapping.github_issue_number, rendered
+                    )
+                    github_comment_id = int(result["id"])
+                    created += 1
+            except Exception as exc:  # noqa: BLE001 - best-effort per comment
+                log(
+                    "bot3",
+                    "gitcode backfill comment failed "
+                    f"gitcode_comment_id={comment_id} "
+                    f"{mapping.github_repo}#{mapping.github_issue_number}: {exc}",
+                )
+                continue
+            self._persist_comment_mapping(
+                CommentMapping(
+                    gitcode_repo=event.gitcode_repo,
+                    gitcode_issue_number=event.gitcode_issue_number,
+                    gitcode_comment_id=comment_id,
+                    github_repo=mapping.github_repo,
+                    github_issue_number=mapping.github_issue_number,
+                    github_comment_id=github_comment_id,
+                )
+            )
+        if created:
+            log(
+                "bot3",
+                "gitcode backfilled comments "
+                f"gitcode_repo={event.gitcode_repo} "
+                f"gitcode_issue={event.gitcode_issue_number} count={created}",
+            )
+
+    @staticmethod
+    def _event_has_field_signal(event: IssueEvent) -> bool:
+        """True when the event carries labels/priority/type worth applying."""
+        if event.priority is not None or event.issue_type is not None:
+            return True
+        return bool(event.labels)
+
+    @staticmethod
+    def _gitcode_is_closed(event: IssueEvent) -> bool:
+        if isinstance(event, IssueClosed):
+            return True
+        if isinstance(event, IssueReopened):
+            return False
+        return event.gitcode_closed
 
     def _update_issue(self, event: IssueEvent, mapping: IssueMapping) -> None:
         self._update_issue_resilient(

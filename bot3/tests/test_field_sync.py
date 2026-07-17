@@ -24,19 +24,28 @@ def test_priority_becomes_english_namespaced_label() -> None:
 
 def test_priority_maps_to_english_labels() -> None:
     for raw, expected in [
-        ("0", "hint"),
-        ("1", "normal"),
+        ("1", "unspecified"),
         ("2", "major"),
-        ("3", "critical"),
+        ("3", "hint"),
+        ("4", "normal"),
+        ("5", "critical"),
         ("提示", "hint"),
         ("一般", "normal"),
         ("严重", "major"),
         ("致命", "critical"),
+        ("未指定", "unspecified"),
+        ("不指定", "unspecified"),
         ("Major", "major"),
         ("critical", "critical"),
     ]:
         labels, _ = github_issue_fields(labels=(), priority=raw, issue_type=None)
         assert labels == [f"priority/{expected}"], raw
+
+
+def test_unknown_numeric_priority_is_ignored() -> None:
+    """Opaque GitCode ids outside the known 1–5 map must not become labels."""
+    labels, _ = github_issue_fields(labels=("api",), priority="9", issue_type=None)
+    assert labels == ["api"]
 
 
 def test_issue_type_passes_through_as_native_name() -> None:

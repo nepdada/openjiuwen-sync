@@ -40,6 +40,7 @@ class Bot3Config:
     api_retry_attempts: int
     api_timeout_seconds: int
     gitcode_token: str = ""
+    enable_comment_backfill: bool = False
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -120,4 +121,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
         api_retry_attempts=int(os.getenv("BOT3_API_RETRY_ATTEMPTS", "3")),
         api_timeout_seconds=int(os.getenv("BOT3_API_TIMEOUT_SECONDS", "60")),
         gitcode_token=_resolve_gitcode_token(),
+        enable_comment_backfill=parse_env_bool(
+            os.getenv("BOT3_ENABLE_COMMENT_BACKFILL", ""), default=False
+        ),
     )

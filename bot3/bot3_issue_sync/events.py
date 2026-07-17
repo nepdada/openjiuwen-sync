@@ -21,6 +21,7 @@ class IssueEvent:
     priority: str | None = None
     issue_type: str | None = None
     gitcode_author: str | None = None
+    gitcode_closed: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class IssueCommentEvent(IssueEvent):
     gitcode_comment_id: str
     comment_body: str
     comment_html_url: str
+    gitcode_comment_author: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,9 @@ def parse_gitcode_webhook(
             "body": body,
             "html_url": html_url,
             "delivery_id": _delivery_id(headers, payload),
-            "gitcode_author": _extract_author(payload, attrs, parent_issue, comment),
+            # Issue attribution is always the issue's ORIGINAL author, never the
+            # webhook actor (who may just be editing labels/category).
+            "gitcode_author": _extract_issue_author(attrs, parent_issue),
         }
 
         if not is_comment:
@@ -155,6 +159,9 @@ def parse_gitcode_webhook(
             common["issue_type"] = _extract_issue_type(
                 attrs, extend, parent_issue, changes, payload
             )
+            common["gitcode_closed"] = _extract_gitcode_closed(
+                action, attrs, extend, parent_issue, changes, payload
+            )
             return event_type(**common)
 
         comment_id = _string(
@@ -165,6 +172,7 @@ def parse_gitcode_webhook(
         return event_type(
             **common,
             gitcode_comment_id=comment_id,
+            gitcode_comment_author=_extract_comment_author(payload, comment),
             comment_body=_string(
                 _first_value(
                     comment, payload, "body", "note", "comment_body", "note_body"
@@ -309,33 +317,48 @@ def _labels(payload: Mapping[str, Any]) -> tuple[str, ...] | None:
     return tuple(names)
 
 
-def _extract_author(
-    payload: Mapping[str, Any],
+def _extract_issue_author(
     attrs: Mapping[str, Any] | None,
     parent_issue: Mapping[str, Any] | None,
+) -> str | None:
+    """Original issue author, taken only from the issue object (not the actor).
+
+    For issue events ``attrs`` (object_attributes) is the issue; for note events
+    the parent issue is under ``issue``. The top-level ``user`` is the webhook
+    actor (e.g. someone editing labels) and must never be used here.
+    """
+    for source in (attrs, parent_issue):
+        author = _author_login(source)
+        if author:
+            return author
+    return None
+
+
+def _extract_comment_author(
+    payload: Mapping[str, Any],
     comment: Mapping[str, Any] | None,
 ) -> str | None:
-    """Return ``@username`` from webhook user/author objects when present."""
-    candidates: list[Any] = [
-        payload.get("user"),
-        (attrs or {}).get("author") if attrs else None,
-        (attrs or {}).get("user") if attrs else None,
-        (comment or {}).get("author") if comment else None,
-        (comment or {}).get("user") if comment else None,
-        (parent_issue or {}).get("author") if parent_issue else None,
-        (parent_issue or {}).get("user") if parent_issue else None,
-    ]
-    for candidate in candidates:
-        if isinstance(candidate, Mapping):
+    """Comment author: the note's own user, else the webhook actor."""
+    for source in (comment, payload):
+        author = _author_login(source)
+        if author:
+            return author
+    return None
+
+
+def _author_login(source: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(source, Mapping):
+        return None
+    for key in ("author", "creator", "created_by", "user"):
+        value = source.get(key)
+        if isinstance(value, Mapping):
             login = _string(
-                candidate.get("username")
-                or candidate.get("login")
-                or candidate.get("name")
+                value.get("username") or value.get("login") or value.get("name")
             ).strip()
-            if login:
+            if login and not login.isdigit():
                 return login if login.startswith("@") else f"@{login}"
         else:
-            login = _string(candidate).strip()
+            login = _string(value).strip()
             if login and not login.isdigit():
                 return login if login.startswith("@") else f"@{login}"
     return None
@@ -344,10 +367,13 @@ def _extract_author(
 def _extract_priority(
     *sources: Mapping[str, Any] | None,
 ) -> str | None:
+    # Prefer human-readable titles (priority_detail) over bare numeric codes.
+    # GitCode numeric priority values are opaque ids and do not reliably match
+    # 0=hint/1=normal/... — 「一般」 has been observed as ``4``.
     for source in sources:
         if not isinstance(source, Mapping):
             continue
-        for key in ("priority", "priority_detail", "severity"):
+        for key in ("priority_detail", "priority", "severity"):
             text = _field_text(source.get(key))
             if text:
                 return text
@@ -376,6 +402,31 @@ def _extract_issue_type(
             }:
                 return text
     return None
+
+
+def _extract_gitcode_closed(
+    action: str,
+    *sources: Mapping[str, Any] | None,
+) -> bool:
+    if action in {"closed", "close"}:
+        return True
+    if action in {"reopened", "reopen", "opened", "open", "created", "create"}:
+        for source in sources:
+            if not isinstance(source, Mapping):
+                continue
+            state = _string(source.get("state")).lower()
+            if state in {"closed", "close"}:
+                return True
+        return False
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        state = _string(source.get("state")).lower()
+        if state in {"closed", "close"}:
+            return True
+        if state in {"opened", "open", "reopened", "reopen"}:
+            return False
+    return False
 
 
 def _changes_current(payload: Mapping[str, Any]) -> dict[str, Any]:

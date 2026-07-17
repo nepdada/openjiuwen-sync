@@ -7,6 +7,7 @@ import argparse
 from shared.logging.console import log
 
 from .config import load_config
+from .gitcode_client import GitCodeIssuesClient
 from .github_app_auth import GitHubAppAuth
 from .github_client import GitHubIssuesClient
 from .processor import IssueSyncProcessor
@@ -36,7 +37,19 @@ def cmd_serve(_: argparse.Namespace) -> int:
         timeout=config.api_timeout_seconds,
         retry_attempts=config.api_retry_attempts,
     )
-    processor = IssueSyncProcessor(config, store, client)
+    gitcode_client = None
+    if config.gitcode_token:
+        gitcode_client = GitCodeIssuesClient(
+            config.gitcode_token,
+            timeout=config.api_timeout_seconds,
+            retry_attempts=config.api_retry_attempts,
+        )
+    else:
+        log(
+            "bot3",
+            "GITCODE_TOKEN not set; skipping field/comment backfill on issue create",
+        )
+    processor = IssueSyncProcessor(config, store, client, gitcode_client)
     server = start_server(config, store, processor)
     try:
         server.serve_forever()
@@ -46,6 +59,8 @@ def cmd_serve(_: argparse.Namespace) -> int:
         server.shutdown()
         server.server_close()
         client.close()
+        if gitcode_client is not None:
+            gitcode_client.close()
         auth.close()
     return 0
 

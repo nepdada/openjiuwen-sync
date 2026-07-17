@@ -10,20 +10,27 @@ _PRIORITY_NORMAL = "normal"
 _PRIORITY_MAJOR = "major"
 _PRIORITY_CRITICAL = "critical"
 
-# GitCode numeric codes → English label suffix.
+# GitCode numeric priority codes → English label suffix.
+# Observed on openJiuwen (not a sequential severity scale):
+#   1=未指定, 2=严重, 3=提示, 4=一般, 5=致命
 _PRIORITY_CODE_MAP = {
-    "0": _PRIORITY_HINT,
-    "1": _PRIORITY_NORMAL,
+    "1": "unspecified",
     "2": _PRIORITY_MAJOR,
-    "3": _PRIORITY_CRITICAL,
+    "3": _PRIORITY_HINT,
+    "4": _PRIORITY_NORMAL,
+    "5": _PRIORITY_CRITICAL,
 }
 
 # Chinese UI labels and English severity aliases → English label suffix.
 _PRIORITY_ALIAS_MAP = {
+    "未指定": "unspecified",
+    "不指定": "unspecified",
     "提示": _PRIORITY_HINT,
     "一般": _PRIORITY_NORMAL,
     "严重": _PRIORITY_MAJOR,
     "致命": _PRIORITY_CRITICAL,
+    "unspecified": "unspecified",
+    "none": "unspecified",
     "trivial": _PRIORITY_HINT,
     "hint": _PRIORITY_HINT,
     "low": _PRIORITY_HINT,
@@ -78,4 +85,8 @@ def _normalize_priority(priority: str | None) -> str | None:
     aliased = _PRIORITY_ALIAS_MAP.get(text) or _PRIORITY_ALIAS_MAP.get(text.lower())
     if aliased:
         return aliased
+    # Bare numeric codes that are not in the known map are opaque GitCode
+    # enum/ids (e.g. ``4`` for 「一般」). Do not invent ``priority/4``.
+    if text.isdigit():
+        return None
     return text

@@ -73,9 +73,155 @@ def opened_event(**overrides: Any) -> IssueOpened:
         "body": "GitCode body",
         "html_url": "https://gitcode.example/gc/repo/issues/7",
         "delivery_id": None,
+        "gitcode_closed": False,
     }
     values.update(overrides)
     return IssueOpened(**values)
+
+
+def test_creates_closed_gitcode_issue_as_closed_on_github(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    event = IssueUpdated(**{**opened_event().__dict__, "gitcode_closed": True})
+
+    assert processor.process(event) == "created"
+    assert len(fake_gh.created) == 1
+    assert any(
+        repo == "gh/repo" and number == 1 and kwargs.get("state") == "closed"
+        for repo, number, kwargs in fake_gh.updated
+    )
+
+
+def test_concurrent_create_only_creates_one_github_issue(
+    tmp_path: Path, cfg: Bot3Config,
+) -> None:
+    import threading
+
+    state = StateStore(tmp_path / "state.json")
+    gh = FakeGH()
+    processor = IssueSyncProcessor(cfg, state, gh)
+    event = IssueUpdated(**opened_event().__dict__)
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            processor.process(event)
+        except BaseException as exc:  # pragma: no cover - test harness
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert not errors
+    assert len(gh.created) == 1
+    assert state.get_issue("gc/repo", 7) is not None
+
+
+def test_concurrent_create_loser_still_applies_fields(
+    tmp_path: Path, cfg: Bot3Config,
+) -> None:
+    """Lock early-return must still write the loser's labels/type/priority.
+
+    Reproduces: IssueOpened creates with empty fields, then a concurrent
+    IssueUpdated (label bot) enters ``_create_issue``, finds the mapping, and
+    previously returned without applying its fields.
+    """
+    import threading
+
+    state = StateStore(tmp_path / "state.json")
+    gh = FakeGH()
+    processor = IssueSyncProcessor(cfg, state, gh)
+    open_event = opened_event()
+    update_event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "labels": ("sig/jiuwenswarm",),
+            "priority": "一般",
+            "issue_type": "Bug-Report",
+        }
+    )
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def run_open() -> None:
+        try:
+            barrier.wait(timeout=5)
+            processor.process(open_event)
+        except BaseException as exc:  # pragma: no cover - test harness
+            errors.append(exc)
+
+    def run_update() -> None:
+        try:
+            barrier.wait(timeout=5)
+            processor.process(update_event)
+        except BaseException as exc:  # pragma: no cover - test harness
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=run_open),
+        threading.Thread(target=run_update),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert not errors
+    assert len(gh.created) == 1
+    field_updates = [kw for _, _, kw in gh.updated if "labels" in kw]
+    assert any(
+        "sig/jiuwenswarm" in (kw.get("labels") or [])
+        and kw.get("type") == "Bug-Report"
+        for kw in field_updates
+    ), field_updates
+
+
+def test_create_issue_early_return_applies_update_fields(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Sequential: create then another create-path update must apply fields."""
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    assert processor.process(opened_event()) == "created"
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "labels": ("api",),
+            "priority": "严重",
+            "issue_type": "缺陷",
+        }
+    )
+    # Force the update through ``_create_issue`` early-return by calling it
+    # directly after mapping exists (simulates race loser).
+    mapping = processor._create_issue(event, "gh/repo")
+    assert mapping.github_issue_number == 1
+    field_updates = [kw for _, _, kw in fake_gh.updated if "labels" in kw]
+    assert field_updates[-1]["labels"] == ["api", "priority/major"]
+    assert field_updates[-1]["type"] == "缺陷"
+
+
+def test_empty_open_early_return_does_not_wipe_labels(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Empty IssueOpened losing the create race must not clear applied fields."""
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    update = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "labels": ("api",),
+            "priority": "严重",
+            "issue_type": "缺陷",
+        }
+    )
+    assert processor.process(update) == "created"
+    # Simulate empty open entering ``_create_issue`` after mapping exists.
+    processor._create_issue(opened_event(labels=()), "gh/repo")
+    field_updates = [kw for _, _, kw in fake_gh.updated if "labels" in kw]
+    assert field_updates[-1]["labels"] == ["api", "priority/major"]
+    assert field_updates[-1]["type"] == "缺陷"
 
 
 def test_duplicate_opened_does_not_recreate(

@@ -137,8 +137,9 @@ def test_parses_gitlab_style_issue_open_in_object_attributes() -> None:
                 "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
                 "action": "open",
                 "state": "opened",
+                "author": {"username": "alice", "name": "Alice"},
             },
-            "user": {"username": "alice", "name": "Alice"},
+            "user": {"username": "editor-bob"},
             "project": {"path_with_namespace": "openJiuwen/test-sync"},
         }
     )
@@ -153,7 +154,52 @@ def test_parses_gitlab_style_issue_open_in_object_attributes() -> None:
     assert event.labels is None
     assert event.priority is None
     assert event.issue_type is None
+    # Original issue author, not the webhook actor (editor-bob).
     assert event.gitcode_author == "@alice"
+
+
+def test_issue_author_ignores_webhook_actor() -> None:
+    """A label edit by another user must not change the mirrored issue author."""
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "old issue",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "update",
+                "author": {"username": "original-author"},
+            },
+            "user": {"username": "label-editor"},
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueUpdated)
+    assert event.gitcode_author == "@original-author"
+
+
+def test_parses_closed_state_from_object_attributes() -> None:
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 301,
+                "iid": 3,
+                "title": "old closed issue",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "action": "update",
+                "state": "closed",
+            },
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueUpdated)
+    assert event.gitcode_closed is True
 
 
 def test_parses_issue_labels_priority_and_type() -> None:
@@ -314,7 +360,37 @@ def test_parses_gitlab_style_issue_note_create() -> None:
     assert event.gitcode_issue_number == 3
     assert event.gitcode_comment_id == "99"
     assert event.comment_body == "a comment"
-    assert event.gitcode_author == "@bob"
+    assert event.gitcode_comment_author == "@bob"
+
+
+def test_note_uses_issue_author_for_issue_and_actor_for_comment() -> None:
+    """Comment author = note user; issue author = parent issue's own author."""
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "note",
+            "action": "create",
+            "object_attributes": {
+                "id": 99,
+                "note": "a comment",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3#note_99",
+                "noteable_type": "Issue",
+            },
+            "user": {"username": "commenter"},
+            "issue": {
+                "id": 301,
+                "iid": 3,
+                "title": "hello",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/3",
+                "author": {"username": "issue-owner"},
+            },
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+
+    assert isinstance(event, IssueCommentCreated)
+    assert event.gitcode_comment_author == "@commenter"
+    assert event.gitcode_author == "@issue-owner"
 
 
 def test_skips_merge_request_note_even_when_object_kind_is_note() -> None:
