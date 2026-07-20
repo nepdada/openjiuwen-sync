@@ -29,6 +29,9 @@ class IssueMapping:
     created_at: str = ""
     updated_at: str = ""
     last_synced_gitcode_updated_at: str = ""
+    body_hash: str = ""
+    last_write_source: str = ""
+    last_write_at: str = ""
 
 
 @dataclass
@@ -42,13 +45,18 @@ class CommentMapping:
     created_at: str = ""
     updated_at: str = ""
     last_synced_gitcode_updated_at: str = ""
+    body_hash: str = ""
+    last_write_source: str = ""
+    last_write_at: str = ""
 
 
 @dataclass
 class _Bot3State:
     issues: dict[str, IssueMapping] = field(default_factory=dict)
     issue_id_index: dict[str, str] = field(default_factory=dict)
+    github_issue_index: dict[str, str] = field(default_factory=dict)
     comments: dict[str, CommentMapping] = field(default_factory=dict)
+    github_comment_index: dict[str, str] = field(default_factory=dict)
     processed_deliveries: list[str] = field(default_factory=list)
 
 
@@ -62,6 +70,29 @@ def comment_key(gitcode_repo: str, issue_number: int, comment_id: str) -> str:
 
 def _issue_id_index_key(gitcode_repo: str, issue_id: str) -> str:
     return f"{gitcode_repo}#{issue_id}"
+
+
+def github_issue_index_key(github_repo: str, github_issue_number: int) -> str:
+    return f"{github_repo}#{github_issue_number}"
+
+
+def github_comment_index_key(github_repo: str, github_comment_id: int) -> str:
+    return f"{github_repo}#{github_comment_id}"
+
+
+def _rebuild_github_indexes(state: _Bot3State) -> None:
+    for key, mapping in state.issues.items():
+        if mapping.github_repo and mapping.github_issue_number:
+            gh_key = github_issue_index_key(
+                mapping.github_repo, mapping.github_issue_number
+            )
+            state.github_issue_index[gh_key] = key
+    for key, mapping in state.comments.items():
+        if mapping.github_repo and mapping.github_comment_id:
+            gh_key = github_comment_index_key(
+                mapping.github_repo, mapping.github_comment_id
+            )
+            state.github_comment_index[gh_key] = key
 
 
 def _utc_now() -> str:
@@ -96,13 +127,19 @@ class StateStore:
             for key, value in (raw.get("comments") or {}).items()
         }
         issue_id_index = dict(raw.get("issue_id_index") or {})
+        github_issue_index = dict(raw.get("github_issue_index") or {})
         processed_deliveries = list(raw.get("processed_deliveries") or [])
-        return _Bot3State(
+        github_comment_index = dict(raw.get("github_comment_index") or {})
+        state = _Bot3State(
             issues=issues,
             issue_id_index=issue_id_index,
+            github_issue_index=github_issue_index,
             comments=comments,
+            github_comment_index=github_comment_index,
             processed_deliveries=processed_deliveries,
         )
+        _rebuild_github_indexes(state)
+        return state
 
     def save(self) -> None:
         with self._lock:
@@ -112,10 +149,12 @@ class StateStore:
                     key: asdict(mapping) for key, mapping in self._state.issues.items()
                 },
                 "issue_id_index": dict(self._state.issue_id_index),
+                "github_issue_index": dict(self._state.github_issue_index),
                 "comments": {
                     key: asdict(mapping)
                     for key, mapping in self._state.comments.items()
                 },
+                "github_comment_index": dict(self._state.github_comment_index),
                 "processed_deliveries": list(self._state.processed_deliveries),
             }
             fd, tmp_name = tempfile.mkstemp(
@@ -149,6 +188,39 @@ class StateStore:
                     mapping.gitcode_repo, mapping.gitcode_issue_id
                 )
                 self._state.issue_id_index[index_key] = key
+            if mapping.github_repo and mapping.github_issue_number:
+                gh_key = github_issue_index_key(
+                    mapping.github_repo, mapping.github_issue_number
+                )
+                self._state.github_issue_index[gh_key] = key
+
+    def get_issue_by_github(
+        self, github_repo: str, github_issue_number: int
+    ) -> Optional[IssueMapping]:
+        with self._lock:
+            gh_key = github_issue_index_key(github_repo, github_issue_number)
+            primary_key = self._state.github_issue_index.get(gh_key)
+            if primary_key is None:
+                return None
+            return self._state.issues.get(primary_key)
+
+    def set_issue_sync_meta(
+        self,
+        gitcode_repo: str,
+        gitcode_issue_number: int,
+        *,
+        body_hash: str,
+        last_write_source: str,
+        last_write_at: str,
+    ) -> None:
+        with self._lock:
+            mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
+            if mapping is None:
+                return
+            mapping.body_hash = body_hash
+            mapping.last_write_source = last_write_source
+            mapping.last_write_at = last_write_at
+            mapping.updated_at = _utc_now()
 
     def get_issue_by_id(
         self, gitcode_repo: str, issue_id: str
@@ -175,11 +247,77 @@ class StateStore:
                 mapping.gitcode_issue_number,
                 mapping.gitcode_comment_id,
             )
+            existing = self._state.comments.get(key)
+            if (
+                existing is not None
+                and existing.github_repo
+                and existing.github_comment_id
+                and (
+                    existing.github_repo != mapping.github_repo
+                    or existing.github_comment_id != mapping.github_comment_id
+                )
+            ):
+                old_gh = github_comment_index_key(
+                    existing.github_repo, existing.github_comment_id
+                )
+                if self._state.github_comment_index.get(old_gh) == key:
+                    del self._state.github_comment_index[old_gh]
             now = _utc_now()
             if not mapping.created_at:
                 mapping.created_at = now
             mapping.updated_at = now
             self._state.comments[key] = mapping
+            if mapping.github_repo and mapping.github_comment_id:
+                gh_key = github_comment_index_key(
+                    mapping.github_repo, mapping.github_comment_id
+                )
+                self._state.github_comment_index[gh_key] = key
+
+    def get_comment_by_github(
+        self, github_repo: str, github_comment_id: int
+    ) -> Optional[CommentMapping]:
+        with self._lock:
+            gh_key = github_comment_index_key(github_repo, github_comment_id)
+            primary_key = self._state.github_comment_index.get(gh_key)
+            if primary_key is None:
+                return None
+            return self._state.comments.get(primary_key)
+
+    def delete_comment(
+        self, gitcode_repo: str, issue_number: int, comment_id: str
+    ) -> None:
+        with self._lock:
+            key = comment_key(gitcode_repo, issue_number, comment_id)
+            mapping = self._state.comments.pop(key, None)
+            if mapping is None:
+                return
+            if mapping.github_repo and mapping.github_comment_id:
+                gh_key = github_comment_index_key(
+                    mapping.github_repo, mapping.github_comment_id
+                )
+                if self._state.github_comment_index.get(gh_key) == key:
+                    del self._state.github_comment_index[gh_key]
+
+    def set_comment_sync_meta(
+        self,
+        gitcode_repo: str,
+        gitcode_issue_number: int,
+        gitcode_comment_id: str,
+        *,
+        body_hash: str,
+        last_write_source: str,
+        last_write_at: str,
+    ) -> None:
+        with self._lock:
+            mapping = self._state.comments.get(
+                comment_key(gitcode_repo, gitcode_issue_number, gitcode_comment_id)
+            )
+            if mapping is None:
+                return
+            mapping.body_hash = body_hash
+            mapping.last_write_source = last_write_source
+            mapping.last_write_at = last_write_at
+            mapping.updated_at = _utc_now()
 
     def mark_delivery(self, delivery_id: str) -> None:
         with self._lock:

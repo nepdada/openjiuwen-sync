@@ -8,6 +8,7 @@
 #
 # URLs:
 #   GitCode: https://${NIPIO_HOST}/bot3-studio/gitcode/webhook
+#   GitHub:  https://${NIPIO_HOST}/bot3-studio/github/webhook
 #   Health:  https://${NIPIO_HOST}/bot3-studio/healthz
 ---
 apiVersion: networking.k8s.io/v1
@@ -28,6 +29,13 @@ spec:
       http:
         paths:
           - path: /bot3-studio/gitcode/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot3-issue-sync-studio
+                port:
+                  number: 80
+          - path: /bot3-studio/github/webhook
             pathType: Prefix
             backend:
               service:

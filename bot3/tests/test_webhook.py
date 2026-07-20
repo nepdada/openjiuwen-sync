@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import threading
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -9,7 +11,10 @@ from urllib.request import Request, urlopen
 import pytest
 
 from bot3_issue_sync.server import start_server
-from bot3_issue_sync.webhook import verify_gitcode_webhook_secret
+from bot3_issue_sync.webhook import (
+    verify_github_signature,
+    verify_gitcode_webhook_secret,
+)
 
 
 def _request(server, method: str, path: str, body: bytes = b"", headers=None):
@@ -54,6 +59,20 @@ def test_verify_gitcode_webhook_secret_allows_empty_secret() -> None:
 def test_verify_gitcode_webhook_secret_requires_matching_token() -> None:
     assert verify_gitcode_webhook_secret(header_token="shared-secret", secret="shared-secret")
     assert not verify_gitcode_webhook_secret(header_token="wrong", secret="shared-secret")
+
+
+def test_verify_github_signature_requires_valid_sha256_digest() -> None:
+    body = b'{"action":"opened"}'
+    secret = "shared-secret"
+    signature = "sha256=" + hmac.new(
+        secret.encode(), body, hashlib.sha256
+    ).hexdigest()
+
+    assert verify_github_signature(body, signature_header=signature, secret=secret)
+    assert not verify_github_signature(
+        body, signature_header="sha256=invalid", secret=secret
+    )
+    assert not verify_github_signature(body, signature_header="", secret=secret)
 
 
 def test_unsupported_webhook_returns_skipped_without_processing(running_server) -> None:
@@ -105,6 +124,66 @@ def test_bad_webhook_secret_returns_unauthorized() -> None:
         with pytest.raises(HTTPError) as error:
             urlopen(request, timeout=2)
         assert error.value.code == 401
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_github_webhook_verifies_signature_and_dispatches_reverse_processor() -> None:
+    reverse_processor = _Processor()
+    secret = "github-secret"
+    config = SimpleNamespace(
+        host="127.0.0.1",
+        port=0,
+        webhook_secret="",
+        github_webhook_secret=secret,
+    )
+    server = start_server(config, None, _Processor(), reverse_processor)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    body = json.dumps(
+        {
+            "action": "opened",
+            "repository": {"full_name": "gh/repo"},
+            "issue": {
+                "number": 7,
+                "title": "Title",
+                "body": "Body",
+                "html_url": "https://github.com/gh/repo/issues/7",
+                "state": "open",
+            },
+            "sender": {"login": "alice"},
+        }
+    ).encode()
+    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    try:
+        bad_request = Request(
+            f"http://127.0.0.1:{server.server_port}/github/webhook",
+            data=body,
+            headers={"X-GitHub-Event": "issues", "X-Hub-Signature-256": "sha256=bad"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(bad_request, timeout=2)
+        assert error.value.code == 401
+        assert reverse_processor.events == []
+
+        status, payload = _request(
+            server,
+            "POST",
+            "/github/webhook",
+            body,
+            {
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "issues",
+                "X-Hub-Signature-256": signature,
+            },
+        )
+        assert status == 200
+        assert payload == {"ok": True, "action": "created"}
+        assert reverse_processor.events[0].github_repo == "gh/repo"
+        assert reverse_processor.events[0].github_issue_number == 7
     finally:
         server.shutdown()
         thread.join(timeout=2)

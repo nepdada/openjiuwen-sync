@@ -27,3 +27,25 @@ def test_load_config_defaults(monkeypatch, tmp_path: Path, github_app_env) -> No
     assert cfg.port == 8080
     assert cfg.enable_reopen_sync is True
     assert cfg.gitcode_token == ""
+    assert cfg.enable_reverse_state_sync is False
+    assert cfg.github_webhook_secret == ""
+    assert cfg.ignore_github_actors == frozenset()
+    assert cfg.github_app_bot_login == ""
+
+
+def test_load_config_reads_reverse_sync_settings(
+    monkeypatch, tmp_path: Path, github_app_env
+) -> None:
+    monkeypatch.setenv("BOT_MIRROR_MAP", "gh-org/repo:gc-org/repo")
+    monkeypatch.setenv("BOT3_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BOT3_ENABLE_REVERSE_STATE_SYNC", "true")
+    monkeypatch.setenv("BOT3_GITHUB_WEBHOOK_SECRET", "github-secret")
+    monkeypatch.setenv("BOT3_IGNORE_GITHUB_ACTORS", "mirror[bot],  another-bot  ,")
+    monkeypatch.setenv("BOT3_GITHUB_APP_BOT_LOGIN", "bot3-app[bot]")
+
+    cfg = load_config()
+
+    assert cfg.enable_reverse_state_sync is True
+    assert cfg.github_webhook_secret == "github-secret"
+    assert cfg.ignore_github_actors == frozenset({"mirror[bot]", "another-bot"})
+    assert cfg.github_app_bot_login == "bot3-app[bot]"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -10,9 +11,11 @@ import httpx
 from shared.logging.console import log
 
 from .config import Bot3Config
+from .echo import hash_user_body, is_create_echo, is_edit_echo, normalize_user_body
 from .events import (
     IssueClosed,
     IssueCommentCreated,
+    IssueCommentDeleted,
     IssueCommentUpdated,
     IssueEvent,
     IssueOpened,
@@ -258,17 +261,25 @@ class IssueSyncProcessor:
             )
         github_repo = resolution.github_repo
 
-        if isinstance(event, (IssueCommentCreated, IssueCommentUpdated)):
+        if isinstance(event, (IssueCommentCreated, IssueCommentUpdated, IssueCommentDeleted)):
             return self._process_comment(event, github_repo)
 
         if isinstance(event, IssueOpened):
+            meta = self._parse_issue_meta(event.body)
+            if is_create_echo(
+                meta_source=(meta or {}).get("source"), inbound_side="gitcode"
+            ):
+                if self._recover_issue_create_echo(event, github_repo, meta):
+                    return self._finish(event, "recovered", "recovered create-echo mapping")
+                return self._finish(event, "skipped", "invalid create-echo metadata")
             mapping, _, ambiguous_recovery = self._get_or_recover(event, github_repo)
             if ambiguous_recovery:
                 return self._finish(event, "skipped", "ambiguous recovery match")
             if not self._has_title(event):
                 return self._finish(event, "skipped", "partial issue content")
             if mapping:
-                self._update_issue(event, mapping)
+                if self._update_issue(event, mapping) == "skipped":
+                    return self._finish(event, "skipped", "edit echo")
                 return self._finish(event, "updated", "updated existing issue")
             mapping = self._create_issue(event, github_repo)
             return self._finish(event, "created", "created issue")
@@ -282,7 +293,8 @@ class IssueSyncProcessor:
             if mapping is None:
                 self._create_issue(event, github_repo)
                 return self._finish(event, "created", "created issue from update")
-            self._update_issue(event, mapping)
+            if self._update_issue(event, mapping) == "skipped":
+                return self._finish(event, "skipped", "edit echo")
             return self._finish(event, "updated", "updated issue")
 
         if isinstance(event, IssueClosed):
@@ -316,9 +328,22 @@ class IssueSyncProcessor:
 
     def _process_comment(
         self,
-        event: IssueCommentCreated | IssueCommentUpdated,
+        event: IssueCommentCreated | IssueCommentUpdated | IssueCommentDeleted,
         github_repo: str,
     ) -> str:
+        if isinstance(event, IssueCommentDeleted):
+            return self._delete_comment(event)
+
+        if isinstance(event, IssueCommentCreated):
+            meta = self._parse_comment_meta(event.comment_body)
+            if is_create_echo(
+                meta_source=(meta or {}).get("source"), inbound_side="gitcode"
+            ):
+                if self._recover_comment_create_echo(event, github_repo, meta):
+                    return self._finish(
+                        event, "recovered", "recovered comment create-echo mappings"
+                    )
+                return self._finish(event, "skipped", "invalid comment create-echo metadata")
         if not event.comment_body.strip():
             return self._finish(event, "skipped", "blank comment body")
 
@@ -350,6 +375,19 @@ class IssueSyncProcessor:
 
         mapping = self._create_comment(event, parent)
         return self._finish(event, "created", "created comment")
+
+    def _delete_comment(self, event: IssueCommentDeleted) -> str:
+        mapping = self._state.get_comment(
+            event.gitcode_repo, event.gitcode_issue_number, event.gitcode_comment_id
+        )
+        if mapping is None:
+            return self._finish(event, "skipped", "missing comment mapping")
+        self._client.delete_comment(mapping.github_repo, mapping.github_comment_id)
+        self._state.delete_comment(
+            event.gitcode_repo, event.gitcode_issue_number, event.gitcode_comment_id
+        )
+        self._state.save()
+        return self._finish(event, "deleted", "deleted GitHub comment")
 
     def _ensure_parent_issue(
         self,
@@ -423,23 +461,52 @@ class IssueSyncProcessor:
             github_comment_id=int(created["id"]),
         )
         self._persist_comment_mapping(mapping)
+        self._set_comment_sync_meta(event)
         return mapping
 
     def _update_comment(
         self, event: IssueCommentCreated | IssueCommentUpdated, mapping: CommentMapping
     ) -> None:
-        self._client.update_comment(
-            mapping.github_repo,
-            mapping.github_comment_id,
-            self._render_comment_body(event),
-        )
+        if is_edit_echo(
+            inbound_hash=hash_user_body(event.comment_body),
+            stored_hash=mapping.body_hash or None,
+            last_write_source=mapping.last_write_source or None,
+            inbound_side="gitcode",
+        ):
+            return
+        body = self._render_comment_body(event)
+        try:
+            self._client.update_comment(
+                mapping.github_repo,
+                mapping.github_comment_id,
+                body,
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            # GitHub comment was deleted (or never existed); recreate and remap.
+            created = self._client.create_comment(
+                mapping.github_repo,
+                mapping.github_issue_number,
+                body,
+            )
+            mapping.github_comment_id = int(created["id"])
+            self._persist_comment_mapping(mapping)
+            log(
+                "bot3",
+                f"recreated GitHub comment after 404 "
+                f"{mapping.github_repo}#{mapping.github_issue_number} "
+                f"gitcode_comment={event.gitcode_comment_id} "
+                f"github_comment={mapping.github_comment_id}",
+            )
+        self._set_comment_sync_meta(event)
 
     @staticmethod
     def _render_comment_body(
         event: IssueCommentCreated | IssueCommentUpdated,
     ) -> str:
         return format_github_comment_body(
-            body=event.comment_body,
+            body=normalize_user_body(event.comment_body),
             gitcode_repo=event.gitcode_repo,
             gitcode_issue_number=event.gitcode_issue_number,
             gitcode_comment_id=event.gitcode_comment_id,
@@ -529,6 +596,7 @@ class IssueSyncProcessor:
                 ),
                 **self._field_kwargs(event),
             )
+            self._set_issue_sync_meta(event)
             if self._gitcode_is_closed(event):
                 self._client.close_issue(github_repo, number)
             self._enrich_from_gitcode(event, mapping)
@@ -703,7 +771,38 @@ class IssueSyncProcessor:
             return False
         return event.gitcode_closed
 
-    def _update_issue(self, event: IssueEvent, mapping: IssueMapping) -> None:
+    def _update_issue(self, event: IssueEvent, mapping: IssueMapping) -> str:
+        """Mirror a GitCode issue edit to GitHub, skipping our own bounce.
+
+        Symmetric with the reverse processor: if this inbound GitCode content
+        matches the hash we last wrote to GitCode (``last_write_source=gitcode``)
+        it is the echo of a reverse (GitHub->GitCode) write and GitHub already
+        holds the body, so we skip title/body to avoid a redundant write and
+        nested meta.
+
+        Field-only changes (labels/priority/type) are invisible to body-hash
+        echo detection. When the body is an echo but the event carries field
+        data, still apply those fields without rewriting title/body or flipping
+        ``last_write_source`` (so subsequent pure body echoes still skip).
+        """
+        body_is_echo = is_edit_echo(
+            inbound_hash=hash_user_body(event.body),
+            stored_hash=mapping.body_hash or None,
+            last_write_source=mapping.last_write_source or None,
+            inbound_side="gitcode",
+        )
+        if body_is_echo:
+            if not self._event_has_field_signal(event):
+                return "skipped"
+            field_kwargs = self._field_kwargs(event)
+            if not field_kwargs:
+                return "skipped"
+            self._update_issue_resilient(
+                mapping.github_repo,
+                mapping.github_issue_number,
+                **field_kwargs,
+            )
+            return "updated"
         self._update_issue_resilient(
             mapping.github_repo,
             mapping.github_issue_number,
@@ -715,9 +814,11 @@ class IssueSyncProcessor:
             ),
             **self._field_kwargs(event),
         )
+        self._set_issue_sync_meta(event)
         if event.gitcode_issue_id and not mapping.gitcode_issue_id:
             mapping.gitcode_issue_id = event.gitcode_issue_id
             self._persist_mapping(mapping)
+        return "updated"
 
     def _update_issue_resilient(
         self, repo: str, number: int, **kwargs: Any
@@ -772,7 +873,7 @@ class IssueSyncProcessor:
         event: IssueEvent, github_repo: str, *, github_issue_number: int
     ) -> str:
         return format_github_issue_body(
-            body=event.body,
+            body=normalize_user_body(event.body),
             gitcode_repo=event.gitcode_repo,
             gitcode_issue_id=event.gitcode_issue_id,
             gitcode_issue_number=event.gitcode_issue_number,
@@ -788,6 +889,121 @@ class IssueSyncProcessor:
 
     def _persist_comment_mapping(self, mapping: CommentMapping) -> None:
         self._state.put_comment(mapping)
+        self._state.save()
+
+    @staticmethod
+    def _parse_issue_meta(body: str) -> dict[str, str] | None:
+        try:
+            return parse_issue_meta(body)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_comment_meta(body: str) -> dict[str, str] | None:
+        try:
+            return parse_comment_meta(body)
+        except (TypeError, ValueError):
+            return None
+
+    def _recover_issue_create_echo(
+        self, event: IssueEvent, github_repo: str, meta: dict[str, str] | None
+    ) -> bool:
+        if not meta:
+            return False
+        try:
+            github_issue_number = int(meta["github_issue_number"])
+            gitcode_issue_number = int(meta["gitcode_issue_number"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if (
+            meta.get("github_repo", "").strip() != github_repo
+            or meta.get("gitcode_repo", "").strip() != event.gitcode_repo
+            or github_issue_number <= 0
+            or gitcode_issue_number != event.gitcode_issue_number
+        ):
+            return False
+        if self._state.get_issue(event.gitcode_repo, event.gitcode_issue_number):
+            return True
+        self._persist_mapping(
+            IssueMapping(
+                gitcode_repo=event.gitcode_repo,
+                gitcode_issue_number=event.gitcode_issue_number,
+                gitcode_issue_id=event.gitcode_issue_id,
+                github_repo=github_repo,
+                github_issue_number=github_issue_number,
+            )
+        )
+        return True
+
+    def _recover_comment_create_echo(
+        self,
+        event: IssueCommentCreated,
+        github_repo: str,
+        meta: dict[str, str] | None,
+    ) -> bool:
+        parent = self._state.get_issue(event.gitcode_repo, event.gitcode_issue_number)
+        if parent is None:
+            issue_meta = self._parse_issue_meta(event.body)
+            if not self._recover_issue_create_echo(event, github_repo, issue_meta):
+                return False
+            parent = self._state.get_issue(
+                event.gitcode_repo, event.gitcode_issue_number
+            )
+        if not meta:
+            return False
+        try:
+            github_issue_number = int(meta["github_issue_number"])
+            github_comment_id = int(meta["github_comment_id"])
+            gitcode_issue_number = int(meta["gitcode_issue_number"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if (
+            parent is None
+            or meta.get("github_repo", "").strip() != github_repo
+            or meta.get("gitcode_repo", "").strip() != event.gitcode_repo
+            or github_issue_number != parent.github_issue_number
+            or github_comment_id <= 0
+            or gitcode_issue_number != event.gitcode_issue_number
+            or meta.get("gitcode_comment_id", "").strip() != event.gitcode_comment_id
+        ):
+            return False
+        if self._state.get_comment(
+            event.gitcode_repo, event.gitcode_issue_number, event.gitcode_comment_id
+        ):
+            return True
+        self._persist_comment_mapping(
+            CommentMapping(
+                gitcode_repo=event.gitcode_repo,
+                gitcode_issue_number=event.gitcode_issue_number,
+                gitcode_comment_id=event.gitcode_comment_id,
+                github_repo=github_repo,
+                github_issue_number=github_issue_number,
+                github_comment_id=github_comment_id,
+            )
+        )
+        return True
+
+    def _set_issue_sync_meta(self, event: IssueEvent) -> None:
+        self._state.set_issue_sync_meta(
+            event.gitcode_repo,
+            event.gitcode_issue_number,
+            body_hash=hash_user_body(event.body),
+            last_write_source="github",
+            last_write_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._state.save()
+
+    def _set_comment_sync_meta(
+        self, event: IssueCommentCreated | IssueCommentUpdated
+    ) -> None:
+        self._state.set_comment_sync_meta(
+            event.gitcode_repo,
+            event.gitcode_issue_number,
+            event.gitcode_comment_id,
+            body_hash=hash_user_body(event.comment_body),
+            last_write_source="github",
+            last_write_at=datetime.now(timezone.utc).isoformat(),
+        )
         self._state.save()
 
     def _finish(self, event: IssueEvent, action: str, message: str) -> str:

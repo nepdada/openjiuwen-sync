@@ -40,7 +40,55 @@ class Bot3Config:
     api_retry_attempts: int
     api_timeout_seconds: int
     gitcode_token: str = ""
+    gitcode_web_token: str = ""
+    gitcode_web_refresh_token: str = ""
     enable_comment_backfill: bool = False
+    enable_reverse_state_sync: bool = False
+    github_webhook_secret: str = ""
+    ignore_github_actors: frozenset[str] = frozenset()
+    github_app_bot_login: str = ""
+
+
+def _resolve_gitcode_token() -> str:
+    token = os.getenv("GITCODE_TOKEN", "").strip()
+    if not token:
+        token = os.getenv("GITCODE_ACCESS_TOKEN", "").strip()
+    if not token:
+        token = read_token_file(
+            os.getenv("GITCODE_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITCODE_TOKEN_FILES)
+        )
+    return token
+
+
+DEFAULT_GITCODE_WEB_TOKEN_FILES = (
+    "/opt/prowx-secrets/bot3-gitcode-web-token",
+    "/opt/prowx-secrets/bot3-gitcode-web-token/access_token",
+)
+DEFAULT_GITCODE_WEB_REFRESH_FILES = (
+    "/opt/prowx-secrets/bot3-gitcode-web-refresh-token",
+    "/opt/prowx-secrets/bot3-gitcode-web-token/refresh_token",
+)
+
+
+def _resolve_gitcode_web_token() -> str:
+    token = os.getenv("GITCODE_WEB_TOKEN", "").strip()
+    if token:
+        return token
+    return read_token_file(
+        os.getenv("GITCODE_WEB_TOKEN_FILE", "").strip()
+        or first_existing_file(DEFAULT_GITCODE_WEB_TOKEN_FILES)
+    )
+
+
+def _resolve_gitcode_web_refresh_token() -> str:
+    token = os.getenv("GITCODE_WEB_REFRESH_TOKEN", "").strip()
+    if token:
+        return token
+    return read_token_file(
+        os.getenv("GITCODE_WEB_REFRESH_TOKEN_FILE", "").strip()
+        or first_existing_file(DEFAULT_GITCODE_WEB_REFRESH_FILES)
+    )
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -74,16 +122,21 @@ def _resolve_state_file(data_dir: Path) -> Path:
     return data_dir / "bot3-issue-state.json"
 
 
-def _resolve_gitcode_token() -> str:
-    token = os.getenv("GITCODE_TOKEN", "").strip()
-    if not token:
-        token = os.getenv("GITCODE_ACCESS_TOKEN", "").strip()
-    if not token:
-        token = read_token_file(
-            os.getenv("GITCODE_TOKEN_FILE", "").strip()
-            or first_existing_file(DEFAULT_GITCODE_TOKEN_FILES)
-        )
-    return token
+DEFAULT_GITHUB_WEBHOOK_SECRET_FILES = (
+    "/opt/prowx-secrets/github-webhook-secret",
+    "/opt/prowx-secrets/github-webhook-secret/token",
+)
+
+
+def _resolve_github_webhook_secret() -> str:
+    """GitHub webhook HMAC secret — same host file as Bot1 (`github-webhook-secret`)."""
+    secret = os.getenv("BOT3_GITHUB_WEBHOOK_SECRET", "").strip()
+    if secret:
+        return secret
+    return read_token_file(
+        os.getenv("BOT3_GITHUB_WEBHOOK_SECRET_FILE", "").strip()
+        or first_existing_file(DEFAULT_GITHUB_WEBHOOK_SECRET_FILES)
+    )
 
 
 def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
@@ -121,7 +174,19 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
         api_retry_attempts=int(os.getenv("BOT3_API_RETRY_ATTEMPTS", "3")),
         api_timeout_seconds=int(os.getenv("BOT3_API_TIMEOUT_SECONDS", "60")),
         gitcode_token=_resolve_gitcode_token(),
+        gitcode_web_token=_resolve_gitcode_web_token(),
+        gitcode_web_refresh_token=_resolve_gitcode_web_refresh_token(),
         enable_comment_backfill=parse_env_bool(
             os.getenv("BOT3_ENABLE_COMMENT_BACKFILL", ""), default=False
         ),
+        enable_reverse_state_sync=parse_env_bool(
+            os.getenv("BOT3_ENABLE_REVERSE_STATE_SYNC", ""), default=False
+        ),
+        github_webhook_secret=_resolve_github_webhook_secret(),
+        ignore_github_actors=frozenset(
+            actor.strip()
+            for actor in os.getenv("BOT3_IGNORE_GITHUB_ACTORS", "").split(",")
+            if actor.strip()
+        ),
+        github_app_bot_login=os.getenv("BOT3_GITHUB_APP_BOT_LOGIN", "").strip(),
     )

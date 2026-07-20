@@ -1,7 +1,8 @@
 # Bot 3 studio: separate Deployment/ConfigMap/PVC for test-repo issue sync.
 # GitHub App: same Secret as Bot2 / Bot3 production — `bot2-studio-github-app`
 # (PEM: openjiuwen-ai-bot.pem).
-# Webhook secret: same as Bot0 — `bot0-webhook` (gitcode-webhook-secret).
+# GitCode webhook secret: same as Bot0 — `bot0-webhook` (gitcode-webhook-secret).
+# GitHub webhook secret: same as Bot1 — `bot1-webhook` (github-webhook-secret).
 # Scope repos via bot3-studio-env; do NOT overlap main bot3-env.
 #
 #   export BOT3_IMAGE=bot3-issue-sync-studio:TAG
@@ -75,11 +76,22 @@ spec:
               value: /secrets/github-app/private-key.pem
             - name: GITCODE_TOKEN_FILE
               value: /secrets/gitcode-token/token
+            - name: GITCODE_WEB_TOKEN_FILE
+              value: /secrets/gitcode-web-token/access_token
+            - name: GITCODE_WEB_REFRESH_TOKEN_FILE
+              value: /secrets/gitcode-web-token/refresh_token
             - name: BOT3_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
                   # Same as Bot0 / Bot3 production (gitcode-webhook-secret)
                   name: bot0-webhook
+                  key: secret
+                  optional: true
+            - name: BOT3_GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  # Same as Bot1 — host file: /opt/prowx-secrets/github-webhook-secret
+                  name: bot1-webhook
                   key: secret
                   optional: true
           envFrom:
@@ -94,6 +106,9 @@ spec:
               readOnly: true
             - name: gitcode-token
               mountPath: /secrets/gitcode-token
+              readOnly: true
+            - name: gitcode-web-token
+              mountPath: /secrets/gitcode-web-token
               readOnly: true
             - name: prow-config
               mountPath: /config
@@ -130,6 +145,10 @@ spec:
         - name: gitcode-token
           secret:
             secretName: bot3-gitcode-token
+            optional: true
+        - name: gitcode-web-token
+          secret:
+            secretName: bot3-gitcode-web-token
             optional: true
         - name: prow-config
           configMap:

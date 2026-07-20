@@ -62,6 +62,11 @@ class IssueCommentUpdated(IssueCommentEvent):
     """A GitCode issue comment was edited."""
 
 
+@dataclass(frozen=True)
+class IssueCommentDeleted(IssueCommentEvent):
+    """A GitCode issue comment was deleted."""
+
+
 def parse_gitcode_webhook(
     payload: dict[str, Any], *, headers: dict[str, str] | None = None
 ) -> IssueEvent | IssueCommentEvent | None:
@@ -247,6 +252,17 @@ def _event_type(action: str, is_comment: bool) -> type[IssueEvent] | None:
             "note_edited",
         }:
             return IssueCommentUpdated
+        if action in {
+            "deleted",
+            "delete",
+            "destroy",
+            "comment_deleted",
+            "comment_delete",
+            "note_deleted",
+            "note_delete",
+            "note_destroy",
+        }:
+            return IssueCommentDeleted
         return None
 
     return {

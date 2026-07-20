@@ -3,12 +3,18 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-BUILD_ID="$(date +%Y%m%d-%H%M%S)"
-TAG="bot1-pr-mirror:${BUILD_ID}"
+BUILD_ID="${BUILD_ID:-$(date +%Y%m%d-%H%M%S)}"
+IMAGE_NAME="${IMAGE_NAME:-bot1-pr-mirror}"
+DEPLOYMENT_NAME="${DEPLOYMENT_NAME:-bot1-pr-mirror}"
+CONTAINER_NAME="${CONTAINER_NAME:-bot1}"
+LISTEN_PORT="${LISTEN_PORT:-8080}"
+TAG="${IMAGE_NAME}:${BUILD_ID}"
 
 echo "==> build context: ${ROOT}"
+echo "==> image name:   ${IMAGE_NAME}"
 echo "==> image tag:    ${TAG}"
 echo "==> build id:     ${BUILD_ID}"
+echo "==> deployment:   ${DEPLOYMENT_NAME}"
 
 # Quick sanity check before docker build
 grep -q "cmd_serve" "${ROOT}/bot1/bot1_pr_mirror/__main__.py" \
@@ -25,12 +31,14 @@ docker build --no-cache \
   "${ROOT}"
 
 echo ""
+echo "export BOT1_IMAGE=${TAG}"
+echo ""
 echo "Import into k3s:"
 echo "  docker save ${TAG} | sudo k3s ctr images import -"
 echo ""
 echo "Rollout:"
-echo "  kubectl -n prow set image deployment/bot1-pr-mirror bot1=${TAG}"
-echo "  kubectl -n prow rollout status deployment/bot1-pr-mirror"
+echo "  kubectl -n prow set image deployment/${DEPLOYMENT_NAME} ${CONTAINER_NAME}=${TAG}"
+echo "  kubectl -n prow rollout status deployment/${DEPLOYMENT_NAME}"
 echo ""
 echo "Verify build id:"
-echo "  kubectl -n prow exec deploy/bot1-pr-mirror -- curl -sS http://127.0.0.1:8080/health"
+echo "  kubectl -n prow exec deploy/${DEPLOYMENT_NAME} -- curl -sS http://127.0.0.1:${LISTEN_PORT}/health"

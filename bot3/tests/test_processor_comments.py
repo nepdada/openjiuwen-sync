@@ -6,8 +6,17 @@ from typing import Any
 import pytest
 
 from bot3_issue_sync.config import Bot3Config
-from bot3_issue_sync.events import IssueCommentCreated, IssueCommentUpdated
-from bot3_issue_sync.metadata import format_github_comment_body
+from bot3_issue_sync.events import (
+    IssueCommentCreated,
+    IssueCommentDeleted,
+    IssueCommentUpdated,
+)
+from bot3_issue_sync.echo import hash_user_body
+from bot3_issue_sync.metadata import (
+    format_github_comment_body,
+    format_gitcode_comment_body,
+    format_gitcode_issue_body,
+)
 from bot3_issue_sync.processor import IssueSyncProcessor
 from bot3_issue_sync.state import CommentMapping, IssueMapping, StateStore
 from shared.config.mirror_map import MirrorMap, MirrorTarget
@@ -18,9 +27,11 @@ class FakeGH:
         self.created_issues: list[tuple[str, str, str]] = []
         self.created_comments: list[tuple[str, int, str]] = []
         self.updated_comments: list[tuple[str, int, str]] = []
+        self.deleted_comments: list[tuple[str, int]] = []
         self.issues: list[dict[str, Any]] = []
         self.comments: dict[int, list[dict[str, Any]]] = {}
         self.comment_list_calls: list[tuple[str, int]] = []
+        self.update_comment_errors: dict[int, Exception] = {}
 
     def create_issue(self, repo: str, title: str, body: str) -> dict[str, Any]:
         number = len(self.created_issues) + 1
@@ -41,8 +52,14 @@ class FakeGH:
         return {"id": comment_id}
 
     def update_comment(self, repo: str, comment_id: int, body: str) -> dict[str, Any]:
+        err = self.update_comment_errors.get(comment_id)
+        if err is not None:
+            raise err
         self.updated_comments.append((repo, comment_id, body))
         return {"id": comment_id, "body": body}
+
+    def delete_comment(self, repo: str, comment_id: int) -> None:
+        self.deleted_comments.append((repo, comment_id))
 
     def list_issue_comments(
         self, repo: str, issue_number: int, **kwargs: Any
@@ -125,6 +142,11 @@ def test_comment_updated_updates_existing_mapping(
             ),
         )
     ]
+    mapping = state.get_comment("gc/repo", 7, "700")
+    assert mapping is not None
+    assert mapping.body_hash == hash_user_body(event.comment_body)
+    assert mapping.last_write_source == "github"
+    assert mapping.last_write_at
 
 
 def test_comment_updated_creates_when_mapping_is_missing(
@@ -166,6 +188,58 @@ def test_comment_before_title_only_parent_creates_parent_then_comment(
     assert processor.process(comment_event(body="")) == "created"
     assert fake_gh.created_issues[0][1] == "GitCode title"
     assert len(fake_gh.created_comments) == 1
+
+
+def test_github_sourced_comment_create_recovers_mappings_without_github_write(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = comment_event(
+        body=format_gitcode_issue_body(
+            body="GitHub issue body",
+            github_repo="gh/repo",
+            github_issue_number=21,
+            gitcode_repo="gc/repo",
+            gitcode_issue_id="77",
+            gitcode_issue_number=7,
+            gitcode_issue_url="https://gitcode.example/gc/repo/issues/7",
+        ),
+        comment_body=format_gitcode_comment_body(
+            body="GitHub comment body",
+            github_repo="gh/repo",
+            github_issue_number=21,
+            github_comment_id="101",
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=7,
+            gitcode_comment_id="700",
+            gitcode_comment_url="https://gitcode.example/gc/repo/issues/7#note_700",
+        ),
+    )
+    state = StateStore(tmp_path / "state.json")
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(event) == "recovered"
+    assert fake_gh.created_issues == []
+    assert fake_gh.created_comments == []
+    assert state.get_issue("gc/repo", 7) is not None
+    mapping = state.get_comment("gc/repo", 7, "700")
+    assert mapping is not None
+    assert mapping.github_comment_id == 101
+
+
+def test_forward_comment_create_seeds_github_write_sync_meta(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = comment_event()
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(event) == "created"
+    mapping = state.get_comment("gc/repo", 7, "700")
+    assert mapping is not None
+    assert mapping.body_hash == hash_user_body(event.comment_body)
+    assert mapping.last_write_source == "github"
+    assert mapping.last_write_at
 
 
 def test_comment_recovery_scans_only_parent_issue(
@@ -221,3 +295,57 @@ def test_denylisted_welcome_comment_is_skipped(
     assert processor.process(event) == "skipped"
     assert fake_gh.created_comments == []
     assert state.get_comment("gc/repo", 7, "700") is None
+
+
+def test_comment_deleted_removes_github_comment_and_mapping(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    state.put_comment(CommentMapping("gc/repo", 7, "700", "gh/repo", 21, 101))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueCommentDeleted(
+        **{**comment_event(comment_body="").__dict__, "comment_body": ""}
+    )
+
+    assert processor.process(event) == "deleted"
+    assert fake_gh.deleted_comments == [("gh/repo", 101)]
+    assert state.get_comment("gc/repo", 7, "700") is None
+    assert state.get_comment_by_github("gh/repo", 101) is None
+
+
+def test_comment_deleted_without_mapping_is_skipped(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueCommentDeleted(**{**comment_event().__dict__, "comment_body": ""})
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.deleted_comments == []
+
+
+def test_comment_updated_recreates_when_github_comment_404(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    import httpx
+
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    state.put_comment(CommentMapping("gc/repo", 7, "700", "gh/repo", 21, 101))
+    request = httpx.Request("PATCH", "https://api.github.com/issues/comments/101")
+    response = httpx.Response(404, request=request)
+    fake_gh.update_comment_errors[101] = httpx.HTTPStatusError(
+        "Not Found", request=request, response=response
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueCommentUpdated(**comment_event(comment_body="Edited after delete").__dict__)
+
+    assert processor.process(event) == "updated"
+    assert fake_gh.updated_comments == []
+    assert len(fake_gh.created_comments) == 1
+    mapping = state.get_comment("gc/repo", 7, "700")
+    assert mapping is not None
+    assert mapping.github_comment_id == 100
+    assert mapping.body_hash == hash_user_body(event.comment_body)

@@ -1,0 +1,683 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bot3_issue_sync.config import Bot3Config
+from bot3_issue_sync.echo import hash_user_body
+from bot3_issue_sync.github_events import (
+    GitHubCommentCreated,
+    GitHubCommentDeleted,
+    GitHubCommentEdited,
+    GitHubIssueClosed,
+    GitHubIssueEdited,
+    GitHubIssueOpened,
+)
+from bot3_issue_sync.metadata import (
+    format_github_comment_body,
+    format_github_issue_body,
+)
+from bot3_issue_sync.reverse_processor import ReverseIssueSyncProcessor
+from bot3_issue_sync.state import CommentMapping, IssueMapping, StateStore
+from shared.config.mirror_map import MirrorMap, MirrorTarget
+
+
+class FakeGitCode:
+    def __init__(self) -> None:
+        self.created: list[tuple[str, str, str]] = []
+        self.updated: list[tuple[str, int, dict[str, Any]]] = []
+        self.labels: list[tuple[str, str]] = []
+        self.comments: list[tuple[str, int, str]] = []
+        self.updated_comments: list[tuple[str, int, str]] = []
+        self.deleted_comments: list[tuple[str, int]] = []
+
+    def create_issue(
+        self, repo: str, title: str, body: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        number = len(self.created) + 1
+        self.created.append((repo, title, body))
+        return {"number": number, "id": f"gc-{number}"}
+
+    def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
+        self.updated.append((repo, number, kwargs))
+        return {}
+
+    def ensure_label(self, repo: str, name: str) -> bool:
+        self.labels.append((repo, name))
+        return True
+
+    def create_issue_comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
+        self.comments.append((repo, number, body))
+        return {"id": len(self.comments)}
+
+    def update_issue_comment(self, repo: str, comment_id: int, body: str) -> dict[str, Any]:
+        self.updated_comments.append((repo, comment_id, body))
+        return {"id": comment_id}
+
+    def delete_issue_comment(self, repo: str, comment_id: int) -> None:
+        self.deleted_comments.append((repo, comment_id))
+
+
+class FieldUpdateFailingGitCode(FakeGitCode):
+    def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
+        self.updated.append((repo, number, kwargs))
+        if "labels" in kwargs:
+            raise RuntimeError("field enrichment failed")
+        return {}
+
+
+@pytest.fixture
+def cfg(tmp_path: Path) -> Bot3Config:
+    return Bot3Config(
+        github_app=None,  # type: ignore[arg-type]
+        mirror_map=MirrorMap(entries={"gh/repo": MirrorTarget("gc", "repo")}),
+        data_dir=tmp_path,
+        state_file=tmp_path / "state.json",
+        host="127.0.0.1",
+        port=8080,
+        webhook_secret="",
+        enable_reopen_sync=True,
+        api_retry_attempts=1,
+        api_timeout_seconds=1,
+    )
+
+
+def opened_event(**overrides: Any) -> GitHubIssueOpened:
+    values = {
+        "github_repo": "gh/repo",
+        "github_issue_number": 7,
+        "title": "GitHub title",
+        "body": "GitHub body",
+        "html_url": "https://github.com/gh/repo/issues/7",
+        "actor_login": "alice",
+        "delivery_id": None,
+        "labels": ("bug", "priority/major"),
+        "issue_type": "Bug",
+        "state": "open",
+    }
+    values.update(overrides)
+    return GitHubIssueOpened(**values)
+
+
+def edited_event(**overrides: Any) -> GitHubIssueEdited:
+    return GitHubIssueEdited(**opened_event(**overrides).__dict__)
+
+
+def closed_event(**overrides: Any) -> GitHubIssueClosed:
+    values = dict(opened_event(**overrides).__dict__)
+    values["state"] = "closed"
+    return GitHubIssueClosed(**values)
+
+
+def comment_created_event(**overrides: Any) -> GitHubCommentCreated:
+    values = dict(opened_event().__dict__)
+    values.update(
+        github_comment_id=11,
+        comment_body="GitHub comment",
+        comment_html_url="https://github.com/gh/repo/issues/7#issuecomment-11",
+    )
+    values.update(overrides)
+    return GitHubCommentCreated(**values)
+
+
+def comment_edited_event(**overrides: Any) -> GitHubCommentEdited:
+    return GitHubCommentEdited(**comment_created_event(**overrides).__dict__)
+
+
+def comment_deleted_event(**overrides: Any) -> GitHubCommentDeleted:
+    return GitHubCommentDeleted(**comment_created_event(**overrides).__dict__)
+
+
+def mapped_state(tmp_path: Path, *, body_hash: str = "", last_write_source: str = "") -> StateStore:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=3,
+            gitcode_issue_id="gc-3",
+            github_repo="gh/repo",
+            github_issue_number=7,
+            body_hash=body_hash,
+            last_write_source=last_write_source,
+        )
+    )
+    return state
+
+
+def test_native_github_open_creates_gitcode_issue_once(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(opened_event()) == "created"
+    assert processor.process(opened_event()) == "skipped"
+    assert gitcode.created == [("gc/repo", "GitHub title", gitcode.created[0][2])]
+    assert "source: github" in gitcode.created[0][2]
+    assert state.get_issue_by_github("gh/repo", 7).gitcode_issue_number == 1  # type: ignore[union-attr]
+
+
+def test_gitcode_create_echo_recovers_missing_mapping(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    body = format_github_issue_body(
+        body="GitCode body",
+        gitcode_repo="gc/repo",
+        gitcode_issue_id="gc-12",
+        gitcode_issue_number=12,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/12",
+        github_repo="gh/repo",
+        github_issue_number=7,
+    )
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            opened_event(body=body)
+        )
+        == "recovered"
+    )
+    assert gitcode.created == []
+    mapping = StateStore(tmp_path / "state.json").get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert (
+        mapping.gitcode_repo,
+        mapping.gitcode_issue_number,
+        mapping.gitcode_issue_id,
+        mapping.github_repo,
+        mapping.github_issue_number,
+    ) == ("gc/repo", 12, "gc-12", "gh/repo", 7)
+
+
+@pytest.mark.parametrize("source", ["github", "typo"])
+def test_github_or_unknown_source_open_is_a_native_create(
+    tmp_path: Path, cfg: Bot3Config, source: str
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    body = format_github_issue_body(
+        body="GitHub body",
+        gitcode_repo="gc/repo",
+        gitcode_issue_id="gc-12",
+        gitcode_issue_number=12,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/12",
+        github_repo="gh/repo",
+        github_issue_number=7,
+        source=source,
+    )
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event(body=body)) == "created"
+    assert len(gitcode.created) == 1
+
+
+def test_existing_create_echo_mapping_is_not_overwritten(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=1,
+            gitcode_issue_id="gc-1",
+            github_repo="gh/repo",
+            github_issue_number=7,
+        )
+    )
+    gitcode = FakeGitCode()
+    body = format_github_issue_body(
+        body="GitCode body",
+        gitcode_repo="gc/repo",
+        gitcode_issue_id="gc-12",
+        gitcode_issue_number=12,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/12",
+        github_repo="gh/repo",
+        github_issue_number=7,
+    )
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event(body=body)) == "skipped"
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert (mapping.gitcode_issue_number, mapping.gitcode_issue_id) == (1, "gc-1")
+
+
+@pytest.mark.parametrize(
+    ("meta_github_repo", "meta_github_issue_number", "meta_gitcode_repo"),
+    [
+        ("gh/other", 7, "gc/repo"),
+        ("gh/repo", 8, "gc/repo"),
+        ("gh/repo", 7, "gc/other"),
+    ],
+)
+def test_create_echo_recovery_rejects_metadata_for_a_different_issue_or_target(
+    tmp_path: Path,
+    cfg: Bot3Config,
+    meta_github_repo: str,
+    meta_github_issue_number: int,
+    meta_gitcode_repo: str,
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    body = format_github_issue_body(
+        body="GitCode body",
+        gitcode_repo=meta_gitcode_repo,
+        gitcode_issue_id="gc-12",
+        gitcode_issue_number=12,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/12",
+        github_repo=meta_github_repo,
+        github_issue_number=meta_github_issue_number,
+    )
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event(body=body)) == "skipped"
+    assert state.get_issue_by_github("gh/repo", 7) is None
+    assert gitcode.created == []
+
+
+def test_identity_metadata_is_rewritten_before_optional_field_enrichment(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FieldUpdateFailingGitCode()
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event()) == "created"
+    # body rewrite, then labels (fails), then type/priority best-effort
+    assert len(gitcode.updated) == 3
+    identity_update = gitcode.updated[0][2]
+    assert set(identity_update) == {"body"}
+    assert "gitcode_issue_number: 1" in identity_update["body"]
+    assert "gitcode_issue_number: 0" not in identity_update["body"]
+    assert gitcode.updated[1][2] == {"labels": ["bug"]}
+    assert gitcode.updated[2][2] == {"issue_type": "Bug", "priority": "严重"}
+
+
+def test_unmapped_github_repo_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(
+            cfg, StateStore(tmp_path / "state.json"), gitcode
+        ).process(opened_event(github_repo="gh/unmapped"))
+        == "skipped"
+    )
+    assert gitcode.created == []
+
+
+def test_human_issue_edit_updates_body_and_fields(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            edited_event(title="Edited title", body="Edited body", labels=("feature", "priority/critical"), issue_type="Feature")
+        )
+        == "updated"
+    )
+    assert gitcode.labels == [("gc/repo", "feature")]
+    assert gitcode.updated[0][0:2] == ("gc/repo", 3)
+    assert gitcode.updated[0][2]["title"] == "Edited title"
+    assert "Edited body" in gitcode.updated[0][2]["body"]
+    assert "source: github" in gitcode.updated[0][2]["body"]
+    assert gitcode.updated[0][2]["labels"] == ["feature"]
+    assert "issue_type" not in gitcode.updated[0][2]
+    assert "priority" not in gitcode.updated[0][2]
+    assert gitcode.updated[1][2] == {"issue_type": "Feature", "priority": "致命"}
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert (mapping.body_hash, mapping.last_write_source) == (
+        hash_user_body("Edited body"),
+        "gitcode",
+    )
+
+
+def test_type_priority_failure_does_not_block_label_sync(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Undocumented type/priority fields must not poison the labels PATCH."""
+
+    class TypePriorityFailingGitCode(FakeGitCode):
+        def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
+            self.updated.append((repo, number, kwargs))
+            if "issue_type" in kwargs or "priority" in kwargs:
+                raise RuntimeError("400 Bad Request: unknown field")
+            return {}
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = TypePriorityFailingGitCode()
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event()) == "created"
+    assert any(u[2] == {"labels": ["bug"]} for u in gitcode.updated)
+    assert state.get_issue_by_github("gh/repo", 7) is not None
+
+
+def test_edit_echo_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:
+    state = mapped_state(
+        tmp_path,
+        body_hash=hash_user_body("Our prior update"),
+        last_write_source="github",
+    )
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            edited_event(body="Our prior update")
+        )
+        == "skipped"
+    )
+    assert gitcode.updated == []
+
+
+def test_label_event_without_mapping_creates_then_updates(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """GitHub often delivers ``labeled`` before ``opened`` finishes mapping."""
+    from bot3_issue_sync.github_events import GitHubIssueLabeled
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    labeled = GitHubIssueLabeled(**opened_event(labels=("bug",)).__dict__)
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(labeled) == "updated"
+    assert len(gitcode.created) == 1
+    assert state.get_issue_by_github("gh/repo", 7) is not None
+    assert any(u[2].get("labels") == ["bug"] for u in gitcode.updated)
+
+
+def test_create_from_closed_github_issue_closes_gitcode_mirror(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Auto-create must preserve GitHub closed state on the new GitCode issue."""
+    from bot3_issue_sync.github_events import GitHubIssueLabeled
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    labeled = GitHubIssueLabeled(
+        **{**opened_event(labels=("bug",)).__dict__, "state": "closed"}
+    )
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(labeled) == "updated"
+    assert len(gitcode.created) == 1
+    assert any(u[2].get("state") == "closed" for u in gitcode.updated)
+
+
+def test_closed_event_without_mapping_creates_then_closes(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    cfg = replace(cfg, enable_reverse_state_sync=True)
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(closed_event())
+        == "updated"
+    )
+    assert len(gitcode.created) == 1
+    assert state.get_issue_by_github("gh/repo", 7) is not None
+    assert ("gc/repo", 1, {"state": "closed"}) in [
+        (repo, number, kwargs)
+        for repo, number, kwargs in gitcode.updated
+        if kwargs.get("state") == "closed"
+    ]
+
+
+def test_label_only_event_syncs_fields_even_when_body_hash_matches(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """A GitHub labeled event must reach GitCode even though the body is unchanged.
+
+    Regression for I2: body-hash echo detection silently dropped human label
+    changes because a ``labeled`` payload carries an unchanged body.
+    """
+    from bot3_issue_sync.github_events import GitHubIssueLabeled
+
+    state = mapped_state(
+        tmp_path,
+        body_hash=hash_user_body("Unchanged body"),
+        last_write_source="github",
+    )
+    gitcode = FakeGitCode()
+    labeled = GitHubIssueLabeled(
+        **{
+            **opened_event(body="Unchanged body").__dict__,
+            "labels": ("bug", "priority/critical"),
+        }
+    )
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(labeled) == "updated"
+    assert len(gitcode.updated) == 2
+    assert gitcode.updated[0][2] == {"labels": ["bug"]}
+    assert gitcode.updated[1][2] == {"issue_type": "Bug", "priority": "致命"}
+    # Field-only change must not rewrite the body/title.
+    assert "body" not in gitcode.updated[0][2]
+    assert "title" not in gitcode.updated[0][2]
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.last_write_source == "gitcode"
+
+
+def test_typed_event_syncs_issue_type_without_rewriting_body(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    from bot3_issue_sync.github_events import GitHubIssueTyped
+
+    state = mapped_state(
+        tmp_path,
+        body_hash=hash_user_body("Unchanged body"),
+        last_write_source="github",
+    )
+    gitcode = FakeGitCode()
+    typed = GitHubIssueTyped(
+        **{
+            **opened_event(body="Unchanged body").__dict__,
+            "issue_type": "Feature",
+            "labels": ("bug",),
+        }
+    )
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(typed) == "updated"
+    assert any(u[2].get("issue_type") == "Feature" for u in gitcode.updated)
+    assert all("body" not in u[2] for u in gitcode.updated)
+
+
+def test_duplicate_delivery_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:
+    """Redelivered GitHub webhooks must be idempotent on the reverse path."""
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(closed_event(delivery_id="dup-1")) == "notified"
+    assert processor.process(closed_event(delivery_id="dup-1")) == "skipped"
+    # No duplicate notification comment on redelivery.
+    assert len(gitcode.comments) == 1
+
+
+def test_configured_app_bot_edit_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+    cfg = replace(cfg, github_app_bot_login="bot3-app[bot]")
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            edited_event(actor_login="bot3-app[bot]")
+        )
+        == "skipped"
+    )
+    assert gitcode.updated == []
+
+
+def test_closed_issue_posts_notification_when_reverse_state_sync_disabled(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(closed_event())
+        == "notified"
+    )
+    assert gitcode.updated == []
+    assert len(gitcode.comments) == 1
+    repo, number, body = gitcode.comments[0]
+    assert (repo, number) == ("gc/repo", 3)
+    assert "GitHub issue gh/repo#7 was closed." in body
+    # Create-echo style marker so the forward path does not re-mirror it.
+    assert "source: github" in body
+    assert "github_comment_id:" not in body
+
+
+def test_closed_issue_updates_gitcode_state_when_reverse_state_sync_enabled(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+    cfg = replace(cfg, enable_reverse_state_sync=True)
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(closed_event())
+        == "updated"
+    )
+    assert gitcode.updated == [("gc/repo", 3, {"state": "closed"})]
+    assert gitcode.comments == []
+
+
+def test_native_github_comment_creates_parent_and_gitcode_comment(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(comment_created_event())
+        == "created"
+    )
+    assert len(gitcode.created) == 1
+    assert gitcode.comments == [
+        ("gc/repo", 1, gitcode.comments[0][2])
+    ]
+    assert "GitHub comment" in gitcode.comments[0][2]
+    assert "source: github" in gitcode.comments[0][2]
+    mapping = state.get_comment_by_github("gh/repo", 11)
+    assert mapping is not None
+    assert (mapping.gitcode_issue_number, mapping.gitcode_comment_id) == (1, "1")
+
+
+def test_gitcode_comment_create_echo_is_skipped_after_parent_recovery(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    body = format_github_comment_body(
+        body="GitCode comment",
+        gitcode_repo="gc/repo",
+        gitcode_issue_number=3,
+        gitcode_comment_id="13",
+        gitcode_comment_url="https://gitcode.example/gc/repo/issues/3#note_13",
+    )
+    parent_body = format_github_issue_body(
+        body="GitCode issue",
+        gitcode_repo="gc/repo",
+        gitcode_issue_id="gc-3",
+        gitcode_issue_number=3,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/3",
+        github_repo="gh/repo",
+        github_issue_number=7,
+    )
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            comment_created_event(body=parent_body, comment_body=body)
+        )
+        == "skipped"
+    )
+    assert gitcode.comments == []
+    assert state.get_issue_by_github("gh/repo", 7) is not None
+
+
+def test_human_github_comment_edit_updates_gitcode_comment_and_sync_meta(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = mapped_state(tmp_path)
+    state.put_comment(CommentMapping("gc/repo", 3, "13", "gh/repo", 7, 11))
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            comment_edited_event(actor_login="alice", comment_body="Edited comment")
+        )
+        == "updated"
+    )
+    assert gitcode.updated_comments == [
+        ("gc/repo", 13, gitcode.updated_comments[0][2])
+    ]
+    assert "Edited comment" in gitcode.updated_comments[0][2]
+    assert "github_author: @alice" in gitcode.updated_comments[0][2]
+    mapping = state.get_comment_by_github("gh/repo", 11)
+    assert mapping is not None
+    assert (mapping.body_hash, mapping.last_write_source) == (
+        hash_user_body("Edited comment"),
+        "gitcode",
+    )
+
+
+def test_gitcode_comment_edit_echo_is_skipped(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = mapped_state(tmp_path)
+    state.put_comment(
+        CommentMapping(
+            "gc/repo",
+            3,
+            "13",
+            "gh/repo",
+            7,
+            11,
+            body_hash=hash_user_body("Our prior comment update"),
+            last_write_source="github",
+        )
+    )
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            comment_edited_event(comment_body="Our prior comment update")
+        )
+        == "skipped"
+    )
+    assert gitcode.updated_comments == []
+
+
+def test_github_comment_delete_skipped_when_reverse_state_sync_disabled(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = mapped_state(tmp_path)
+    state.put_comment(CommentMapping("gc/repo", 3, "13", "gh/repo", 7, 11))
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(comment_deleted_event())
+        == "skipped"
+    )
+    assert gitcode.deleted_comments == []
+    assert state.get_comment_by_github("gh/repo", 11) is not None
+
+
+def test_github_comment_delete_removes_gitcode_when_reverse_state_sync_enabled(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = mapped_state(tmp_path)
+    state.put_comment(CommentMapping("gc/repo", 3, "13", "gh/repo", 7, 11))
+    gitcode = FakeGitCode()
+    cfg = replace(cfg, enable_reverse_state_sync=True)
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(comment_deleted_event())
+        == "deleted"
+    )
+    assert gitcode.deleted_comments == [("gc/repo", 13)]
+    assert state.get_comment_by_github("gh/repo", 11) is None
+    assert state.get_comment("gc/repo", 3, "13") is None

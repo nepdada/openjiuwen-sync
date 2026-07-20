@@ -9,28 +9,45 @@ _PRIORITY_HINT = "hint"
 _PRIORITY_NORMAL = "normal"
 _PRIORITY_MAJOR = "major"
 _PRIORITY_CRITICAL = "critical"
+_PRIORITY_UNSPECIFIED = "unspecified"
+
+# GitCode UI priority titles (authoritative for reverse writes).
+_GC_HINT = "提示"
+_GC_NORMAL = "一般"
+_GC_MAJOR = "严重"
+_GC_CRITICAL = "致命"
+_GC_UNSPECIFIED = "未指定"
 
 # GitCode numeric priority codes → English label suffix.
 # Observed on openJiuwen (not a sequential severity scale):
 #   1=未指定, 2=严重, 3=提示, 4=一般, 5=致命
 _PRIORITY_CODE_MAP = {
-    "1": "unspecified",
+    "1": _PRIORITY_UNSPECIFIED,
     "2": _PRIORITY_MAJOR,
     "3": _PRIORITY_HINT,
     "4": _PRIORITY_NORMAL,
     "5": _PRIORITY_CRITICAL,
 }
 
+# English GitHub label suffix → GitCode Chinese priority title.
+_PRIORITY_LABEL_TO_NAME = {
+    _PRIORITY_UNSPECIFIED: _GC_UNSPECIFIED,
+    _PRIORITY_HINT: _GC_HINT,
+    _PRIORITY_NORMAL: _GC_NORMAL,
+    _PRIORITY_MAJOR: _GC_MAJOR,
+    _PRIORITY_CRITICAL: _GC_CRITICAL,
+}
+
 # Chinese UI labels and English severity aliases → English label suffix.
 _PRIORITY_ALIAS_MAP = {
-    "未指定": "unspecified",
-    "不指定": "unspecified",
-    "提示": _PRIORITY_HINT,
-    "一般": _PRIORITY_NORMAL,
-    "严重": _PRIORITY_MAJOR,
-    "致命": _PRIORITY_CRITICAL,
-    "unspecified": "unspecified",
-    "none": "unspecified",
+    _GC_UNSPECIFIED: _PRIORITY_UNSPECIFIED,
+    "不指定": _PRIORITY_UNSPECIFIED,
+    _GC_HINT: _PRIORITY_HINT,
+    _GC_NORMAL: _PRIORITY_NORMAL,
+    _GC_MAJOR: _PRIORITY_MAJOR,
+    _GC_CRITICAL: _PRIORITY_CRITICAL,
+    "unspecified": _PRIORITY_UNSPECIFIED,
+    "none": _PRIORITY_UNSPECIFIED,
     "trivial": _PRIORITY_HINT,
     "hint": _PRIORITY_HINT,
     "low": _PRIORITY_HINT,
@@ -74,6 +91,43 @@ def github_issue_fields(
     return result, native_type
 
 
+def gitcode_issue_fields_from_github(
+    *,
+    labels: list[str] | None,
+    issue_type: str | None,
+) -> tuple[list[str] | None, str | None, str | None]:
+    """Return ``(labels, issue_type, priority_name)`` for the GitCode issue.
+
+    ``labels`` is ``None`` when GitHub provided no label data; otherwise it is
+    the replacement set with ``priority/*`` labels removed.
+
+    Known ``priority/<english>`` labels map to GitCode Chinese titles
+    (未指定/提示/一般/严重/致命); the label is stripped from the list passed to
+    GitCode. Reverse writes should send that title by name, not a numeric code.
+    """
+    if labels is None and issue_type is None:
+        return None, None, None
+
+    priority_name: str | None = None
+    gitcode_labels: list[str] | None = None
+
+    if labels is not None:
+        gitcode_labels = []
+        for label in labels:
+            if label.startswith(PRIORITY_LABEL_PREFIX):
+                suffix = label[len(PRIORITY_LABEL_PREFIX) :]
+                mapped = _PRIORITY_LABEL_TO_NAME.get(suffix) or _PRIORITY_LABEL_TO_NAME.get(
+                    suffix.lower()
+                )
+                if mapped is not None:
+                    priority_name = mapped
+                    continue
+            gitcode_labels.append(label)
+
+    native_type = issue_type.strip() if issue_type and issue_type.strip() else None
+    return gitcode_labels, native_type, priority_name
+
+
 def _normalize_priority(priority: str | None) -> str | None:
     if priority is None:
         return None
@@ -86,7 +140,7 @@ def _normalize_priority(priority: str | None) -> str | None:
     if aliased:
         return aliased
     # Bare numeric codes that are not in the known map are opaque GitCode
-    # enum/ids (e.g. ``4`` for 「一般」). Do not invent ``priority/4``.
+    # enum/ids (e.g. ``9``). Do not invent ``priority/9``.
     if text.isdigit():
         return None
     return text

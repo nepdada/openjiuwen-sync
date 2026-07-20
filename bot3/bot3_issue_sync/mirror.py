@@ -15,6 +15,13 @@ class ReverseMapResult:
     candidates: tuple[str, ...] = ()
 
 
+def resolve_gitcode_repo(
+    mirror_map: MirrorMap, github_repo: str
+) -> MirrorTarget | None:
+    """Resolve a GitHub repository to its configured GitCode mirror."""
+    return mirror_map.resolve(github_repo)
+
+
 def _parse_gitcode_repo(gitcode_repo: str) -> tuple[str, str] | None:
     cleaned = (gitcode_repo or "").strip().strip("/")
     if "/" not in cleaned:

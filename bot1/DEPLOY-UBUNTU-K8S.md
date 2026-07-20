@@ -117,7 +117,8 @@ sudo nano /opt/prowx-deploy/bot1.env
 必改项示例：
 
 ```bash
-BOT_MIRROR_MAP=openJiuwen-ai/test-sync:openJiuwen/test-sync openJiuwen-ai/agent-core:openJiuwen/agent-core
+# 生产仓；测试仓交给 bot1-studio，勿与 studio 的 BOT_MIRROR_MAP 重叠
+BOT_MIRROR_MAP=openJiuwen-ai/agent-core:openJiuwen/agent-core
 CODEARTS_TEST_ENV=ci
 # 华为云流水线已监听 MR 创建时保持 0（默认，无需 request_test）
 BOT1_TRIGGER_CODEARTS_CI=0
@@ -127,7 +128,7 @@ GITHUB_WEBHOOK_SECRET=与GitHub后台一致
 PROW_CONFIG=/config/config.yaml
 ```
 
-**不要**在 `bot1.env` 里写明文 token（Pod 内用挂载文件，见第 7 节）。
+**不要**在 `bot1.env` 里写明文 token（Pod 内用挂载文件，见第 7 节）。测试仓请用 §11.1 Studio。
 
 ---
 
@@ -432,6 +433,114 @@ kubectl -n prow rollout restart deployment/bot1-pr-mirror
 ```
 
 **状态与 git 缓存**在 PVC `/data/bot1` 中，滚动升级不会丢失（只要不删 PVC）。
+
+---
+
+## 11.1 Studio / 测试仓第二实例（可选）
+
+与 Bot 0 / Bot 2 studio 同模式：单独 Deployment / ConfigMap / Ingress，**复用** `bot1-github-token` / `bot1-gitcode-token` / `bot1-gitcode-branch-token` / `bot1-webhook`，以及 **同一块 PVC `bot1-data`**（`/data/bot1/bot1-state.json`）。用窄的 `BOT_MIRROR_MAP` 只盯测试仓。生产 bot1 与 studio **不得**映射同一仓，否则会重复建镜像 MR，并可能在整文件 state 上互相覆盖写入。
+
+
+| 资源             | 生产                         | Studio                                         |
+| -------------- | -------------------------- | ---------------------------------------------- |
+| Deployment     | `bot1-pr-mirror`           | `bot1-pr-mirror-studio`                        |
+| PVC            | `bot1-data` → `/data/bot1` | **共用** `bot1-data` → `/data/bot1`               |
+| ConfigMap      | `bot1-env` ← `bot1.env`    | `bot1-studio-env` ← `bot1-studio.env`          |
+| Webhook Secret | `bot1-webhook` ← `github-webhook-secret` | **复用同一套** `bot1-webhook` |
+| Ingress host   | `${PUBLIC_IP}.nip.io`      | `bot1-studio.${PUBLIC_IP}.nip.io`              |
+| 健康检查端口         | 8080                       | 8087                                           |
+| Token Secret   | `bot1-*`                   | **复用同一套**                                      |
+
+
+### A. env（ConfigMap）
+
+编辑 `/opt/prowx-deploy/bot1-studio.env`（模板：`bot1/bot1-studio.env.example`）：
+
+```bash
+BOT_MIRROR_MAP=openJiuwen-ai/test-sync:openJiuwen/test-sync@openjiuwen-sync/bot1-branches-test-sync
+BOT1_DATA_DIR=/data/bot1
+BOT1_TRIGGER_CODEARTS_CI=0
+BOT1_LISTEN_PORT=8087
+```
+
+**不要**把 webhook secret 写进 env（会进明文 ConfigMap）。Studio 与生产共用 K8s Secret `bot1-webhook`（来自 `/opt/prowx-secrets/github-webhook-secret`），无需新建。State 也共用，这样能读到旧的 test-sync 镜像映射，且 bot2 仍从同一文件发现新 sync。
+
+```bash
+# 生产 bot1.env 先去掉测试仓，再：
+kubectl -n prow create configmap bot1-env \
+  --from-env-file=/opt/prowx-deploy/bot1.env \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n prow rollout restart deployment/bot1-pr-mirror
+
+kubectl -n prow create configmap bot1-studio-env \
+  --from-env-file=/opt/prowx-deploy/bot1-studio.env \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+### B. 构建并 apply Deployment
+
+```bash
+cd /opt/github-gitcode-pr-src-bot1-studio
+sudo tar xzf /opt/github-gitcode-pr.tgz -C /opt/github-gitcode-pr-src-bot1-studio
+
+export BUILD_ID="v1-$(date +%Y%m%d-%H%M%S)"
+bash bot1/scripts/build-image-studio.sh
+export BOT1_IMAGE="bot1-pr-mirror-studio:${BUILD_ID}"
+docker images | grep bot1-pr-mirror-studio   # 确认存在
+docker save "${BOT1_IMAGE}" | sudo k3s ctr images import -
+sed "s|REPLACE_ME_IMAGE|${BOT1_IMAGE}|g" \
+  bot1/deploy/bot1-deploy-studio.yaml | kubectl apply -f -
+kubectl -n prow rollout restart deployment/bot1-pr-mirror-studio
+kubectl -n prow rollout status deployment/bot1-pr-mirror-studio
+kubectl -n prow get pod -l app=bot1-pr-mirror-studio \
+  -o jsonpath='{.items[0].spec.containers[0].image}'; echo
+```
+
+### C. Ingress（独立主机名）
+
+```bash
+export PUBLIC_IP=111.119.247.215   # 换成公网 IP
+export NIPIO_HOST="bot1-studio.${PUBLIC_IP}.nip.io"
+export INGRESS_CLASS=traefik
+export CLUSTER_ISSUER=letsencrypt-prod
+
+sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+    bot1/deploy/nipio/ingress-bot1-studio.yaml | kubectl apply -f -
+
+# GitHub webhook: https://${NIPIO_HOST}/webhook
+# Health:         https://${NIPIO_HOST}/health
+curl -sS "https://${NIPIO_HOST}/health"
+```
+
+### D. GitHub Webhook（只绑测试仓）
+
+在 **GitHub** `openJiuwen-ai/test-sync` → Settings → Webhooks：
+
+- Payload URL：`https://bot1-studio.${PUBLIC_IP}.nip.io/webhook`
+- Content type：`application/json`
+- Secret：与生产相同，即 `/opt/prowx-secrets/github-webhook-secret`（K8s Secret `bot1-webhook`）
+- 事件：勾选 **Pull requests**（与生产 bot1 相同）
+
+生产 bot1 的 webhook 继续只服务生产仓；不要把 `test-sync` 也投递给生产 `/webhook`。
+
+### E. 冒烟
+
+在 `openJiuwen-ai/test-sync` 开/更新一个 PR，确认 GitCode 出现镜像分支与 MR；或看 studio 日志：
+
+```bash
+kubectl -n prow logs -f deployment/bot1-pr-mirror-studio
+```
+
+只改 studio 配置时：
+
+```bash
+kubectl -n prow create configmap bot1-studio-env \
+  --from-env-file=/opt/prowx-deploy/bot1-studio.env \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n prow rollout restart deployment/bot1-pr-mirror-studio
+```
 
 ---
 

@@ -10,7 +10,8 @@ from urllib.parse import urlparse
 from shared.logging.console import log
 
 from .events import parse_gitcode_webhook
-from .webhook import verify_gitcode_webhook_secret
+from .github_events import parse_github_webhook
+from .webhook import verify_github_signature, verify_gitcode_webhook_secret
 
 _CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
@@ -26,10 +27,14 @@ def _path_kind(path: str) -> str | None:
         return "health"
     if normalized.endswith("/gitcode/webhook"):
         return "gitcode"
+    if normalized.endswith("/github/webhook"):
+        return "github"
     return None
 
 
-def start_server(config: Any, store: Any, processor: Any) -> ThreadingHTTPServer:
+def start_server(
+    config: Any, store: Any, processor: Any, reverse_processor: Any | None = None
+) -> ThreadingHTTPServer:
     """Create the Bot3 HTTP server; callers own its serve/shutdown lifecycle."""
     del store
 
@@ -41,8 +46,24 @@ def start_server(config: Any, store: Any, processor: Any) -> ThreadingHTTPServer
             self._write_json({"ok": False, "action": "not_found"}, status=404)
 
         def do_POST(self) -> None:
-            if _path_kind(self.path) != "gitcode":
+            kind = _path_kind(self.path)
+            if kind not in {"gitcode", "github"}:
                 self._write_json({"ok": False, "action": "not_found"}, status=404)
+                return
+
+            body = self._read_body()
+            if body is None:
+                return
+            if kind == "github":
+                signature = self.headers.get("X-Hub-Signature-256", "")
+                if not verify_github_signature(
+                    body,
+                    signature_header=signature,
+                    secret=getattr(config, "github_webhook_secret", ""),
+                ):
+                    self._write_json({"ok": False, "action": "unauthorized"}, status=401)
+                    return
+                self._process_github_webhook(body)
                 return
 
             token = self.headers.get("X-GitCode-Token") or self.headers.get(
@@ -52,10 +73,6 @@ def start_server(config: Any, store: Any, processor: Any) -> ThreadingHTTPServer
                 header_token=token, secret=config.webhook_secret
             ):
                 self._write_json({"ok": False, "action": "unauthorized"}, status=401)
-                return
-
-            body = self._read_body()
-            if body is None:
                 return
             try:
                 payload = json.loads(body.decode("utf-8"))
@@ -70,21 +87,60 @@ def start_server(config: Any, store: Any, processor: Any) -> ThreadingHTTPServer
                 kind = str(payload.get("object_kind") or payload.get("event_type") or "")
                 attrs = payload.get("object_attributes")
                 nested_action = ""
+                noteable = ""
                 if isinstance(attrs, dict):
                     nested_action = str(attrs.get("action") or "")
+                    noteable = str(attrs.get("noteable_type") or "")
                 top_action = str(payload.get("action") or "")
-                log(
-                    "bot3",
-                    "action=skipped webhook malformed or unsupported "
-                    f"object_kind={kind!r} action={top_action or nested_action!r} "
-                    f"keys={sorted(payload.keys())}",
-                )
+                # MR/Commit notes are expected noise on shared GitCode webhooks.
+                if kind.lower() == "note" and (
+                    noteable.lower() in {"mergerequest", "merge_request", "commit"}
+                    or ("merge_request" in payload and "issue" not in payload)
+                ):
+                    log(
+                        "bot3",
+                        "action=skipped non-issue note "
+                        f"noteable_type={noteable!r} action={top_action or nested_action!r}",
+                    )
+                else:
+                    log(
+                        "bot3",
+                        "action=skipped webhook malformed or unsupported "
+                        f"object_kind={kind!r} action={top_action or nested_action!r} "
+                        f"noteable_type={noteable!r} keys={sorted(payload.keys())}",
+                    )
                 self._write_json({"ok": False, "action": "skipped"})
                 return
             try:
                 action = processor.process(event)
             except (AttributeError, TypeError, ValueError) as exc:
                 log("bot3", f"action=skipped webhook processing error={exc}")
+                action = "skipped"
+            self._write_json({"ok": action != "skipped", "action": action})
+
+        def _process_github_webhook(self, body: bytes) -> None:
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                payload = None
+            if not isinstance(payload, dict):
+                self._write_json({"ok": False, "action": "skipped"})
+                return
+            event_name = self.headers.get("X-GitHub-Event", "")
+            event = parse_github_webhook(
+                event_name, payload, headers=dict(self.headers.items())
+            )
+            if event is None:
+                self._write_json({"ok": False, "action": "skipped"})
+                return
+            if reverse_processor is None:
+                log("bot3", "action=reverse_disabled GitHub webhook received")
+                self._write_json({"ok": False, "action": "reverse_disabled"})
+                return
+            try:
+                action = reverse_processor.process(event)
+            except (AttributeError, TypeError, ValueError) as exc:
+                log("bot3", f"action=skipped GitHub webhook processing error={exc}")
                 action = "skipped"
             self._write_json({"ok": action != "skipped", "action": action})
 

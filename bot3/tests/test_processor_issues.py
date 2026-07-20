@@ -12,7 +12,12 @@ from bot3_issue_sync.events import (
     IssueReopened,
     IssueUpdated,
 )
-from bot3_issue_sync.metadata import format_github_issue_body
+from bot3_issue_sync.echo import hash_user_body
+from bot3_issue_sync.metadata import (
+    ISSUE_META_START,
+    format_github_issue_body,
+    format_gitcode_issue_body,
+)
 from bot3_issue_sync.processor import IssueSyncProcessor
 from bot3_issue_sync.state import IssueMapping, StateStore
 from shared.config.mirror_map import MirrorMap, MirrorTarget
@@ -256,6 +261,144 @@ def test_opened_with_title_only_creates_issue(
     assert fake_gh.created[0][1] == "GitCode title"
 
 
+def test_github_sourced_issue_open_recovers_mapping_without_github_write(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = opened_event(
+        body=format_gitcode_issue_body(
+            body="GitHub body",
+            github_repo="gh/repo",
+            github_issue_number=21,
+            gitcode_repo="gc/repo",
+            gitcode_issue_id="77",
+            gitcode_issue_number=7,
+            gitcode_issue_url="https://gitcode.example/gc/repo/issues/7",
+        )
+    )
+    state = StateStore(tmp_path / "state.json")
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(event) == "recovered"
+    assert fake_gh.created == []
+    assert fake_gh.updated == []
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert (mapping.github_repo, mapping.github_issue_number) == ("gh/repo", 21)
+
+
+def test_forward_issue_create_seeds_github_write_sync_meta(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    event = opened_event()
+    state = StateStore(tmp_path / "state.json")
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(event) == "created"
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.body_hash == hash_user_body(event.body)
+    assert mapping.last_write_source == "github"
+    assert mapping.last_write_at
+
+
+def test_forward_edit_echo_after_reverse_write_is_skipped(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Regression I1: a GitCode webhook that is the bounce of our own reverse
+    (GitHub->GitCode) write must not be mirrored back to GitHub."""
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body("Reverse-originated body"),
+            last_write_source="gitcode",
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{**opened_event().__dict__, "body": "Reverse-originated body"}
+    )
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.updated == []
+    assert fake_gh.created == []
+
+
+def test_forward_priority_change_after_reverse_write_is_not_edit_echo(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Body-hash echo detection must not drop GitCode field-only edits.
+
+    After a reverse (GitHub→GitCode) write, last_write_source=gitcode and the
+    body hash still matches. A human priority change on GitCode keeps the same
+    body but must still sync to GitHub as ``priority/*`` labels.
+    """
+    body = "Reverse-originated body"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body(body),
+            last_write_source="gitcode",
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "body": body,
+            "priority": "严重",
+            "labels": ("api",),
+        }
+    )
+
+    assert processor.process(event) == "updated"
+    assert fake_gh.updated
+    field_updates = [kwargs for _, _, kwargs in fake_gh.updated if "labels" in kwargs]
+    assert field_updates[-1]["labels"] == ["api", "priority/major"]
+    # Field-only path must not rewrite title/body (avoids nested meta on echoes).
+    assert "title" not in field_updates[-1]
+    assert "body" not in field_updates[-1]
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.body_hash == hash_user_body(body)
+    assert mapping.last_write_source == "gitcode"
+
+
+def test_forward_update_of_github_sourced_body_does_not_nest_meta(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Regression I1: rendering a GitHub body from GitCode content that already
+    carries a ``source: github`` meta block must strip it, not nest a second."""
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    gitcode_body = format_gitcode_issue_body(
+        body="Real user text",
+        github_repo="gh/repo",
+        github_issue_number=21,
+        gitcode_repo="gc/repo",
+        gitcode_issue_id="77",
+        gitcode_issue_number=7,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/7",
+    )
+    event = IssueUpdated(**{**opened_event().__dict__, "body": gitcode_body})
+
+    assert processor.process(event) == "updated"
+    _, _, kwargs = fake_gh.updated[-1]
+    body = kwargs["body"]
+    assert body.count(ISSUE_META_START) == 1
+    assert "source: gitcode" in body
+    assert "source: github" not in body
+    assert "Real user text" in body
+
+
 def test_partial_update_does_not_blank_body(
     tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
 ) -> None:
@@ -440,6 +583,11 @@ def test_updated_event_replaces_labels_and_type(
     # GitCode is authoritative: empty label set clears GitHub labels.
     assert kwargs["labels"] == []
     assert kwargs["type"] == "安全漏洞"
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.body_hash == hash_user_body(event.body)
+    assert mapping.last_write_source == "github"
+    assert mapping.last_write_at
 
 
 def test_unknown_native_type_falls_back_to_update_without_type(

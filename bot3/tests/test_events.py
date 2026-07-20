@@ -3,6 +3,7 @@ import pytest
 from bot3_issue_sync.events import (
     IssueClosed,
     IssueCommentCreated,
+    IssueCommentDeleted,
     IssueCommentUpdated,
     IssueOpened,
     IssueReopened,
@@ -60,6 +61,8 @@ def test_parses_issue_actions(action: str, event_type: type[object]) -> None:
         ("created", IssueCommentCreated),
         ("note_create", IssueCommentCreated),
         ("edited", IssueCommentUpdated),
+        ("deleted", IssueCommentDeleted),
+        ("note_destroy", IssueCommentDeleted),
     ],
 )
 def test_parses_nested_comment_actions(

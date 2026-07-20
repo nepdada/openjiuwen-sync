@@ -1,4 +1,7 @@
-from bot3_issue_sync.field_sync import github_issue_fields
+from bot3_issue_sync.field_sync import (
+    github_issue_fields,
+    gitcode_issue_fields_from_github,
+)
 
 
 def test_no_gitcode_fields_means_no_sync() -> None:
@@ -72,3 +75,30 @@ def test_empty_present_fields_clear_labels() -> None:
     )
     assert labels == []
     assert native_type is None
+
+
+def test_reverse_priority_label_to_chinese_name() -> None:
+    labels, itype, pname = gitcode_issue_fields_from_github(
+        labels=["api", "priority/normal"], issue_type="需求"
+    )
+    assert labels == ["api"]
+    assert pname == "一般"
+    assert itype == "需求"
+
+
+def test_reverse_priority_labels_map_to_chinese_names() -> None:
+    cases = {
+        "priority/unspecified": "未指定",
+        "priority/hint": "提示",
+        "priority/normal": "一般",
+        "priority/major": "严重",
+        "priority/critical": "致命",
+    }
+    for label, expected in cases.items():
+        _, _, pname = gitcode_issue_fields_from_github(labels=[label], issue_type=None)
+        assert pname == expected, label
+
+
+def test_reverse_passes_github_issue_type_through_unchanged() -> None:
+    _, itype, _ = gitcode_issue_fields_from_github(labels=[], issue_type="Bug")
+    assert itype == "Bug"

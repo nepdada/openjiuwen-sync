@@ -103,6 +103,24 @@ class GitHubIssuesClient:
             json={"body": body},
         )
 
+    def delete_comment(self, repo: str, comment_id: int) -> None:
+        """Delete an issue comment; treat missing (404) as success."""
+
+        def send() -> None:
+            response = self._http.delete(
+                f"/repos/{self._repo_path(repo)}/issues/comments/{int(comment_id)}"
+            )
+            if response.status_code == 404:
+                return
+            if response.status_code == 429:
+                self._honor_retry_after(response)
+            response.raise_for_status()
+
+        retry_call(
+            send,
+            max_attempts=self._retry_attempts,
+            should_retry=is_transient_github_error,
+        )
     def list_issues(
         self,
         repo: str,

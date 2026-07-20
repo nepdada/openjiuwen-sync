@@ -1,12 +1,21 @@
 from shared.config.mirror_map import MirrorMap, MirrorTarget
 
-from bot3_issue_sync.mirror import resolve_github_repo
+from bot3_issue_sync.mirror import resolve_gitcode_repo, resolve_github_repo
 
 
 def test_unique_reverse_ok() -> None:
     mm = MirrorMap(entries={"gh/a": MirrorTarget("gc", "r")})
     r = resolve_github_repo(mm, "gc/r")
     assert r.status == "ok" and r.github_repo == "gh/a"
+
+
+def test_forward_lookup_returns_gitcode_target() -> None:
+    mm = MirrorMap(entries={"gh/a": MirrorTarget("gc", "r")})
+
+    target = resolve_gitcode_repo(mm, "gh/a")
+
+    assert target is not None
+    assert target.full_name == "gc/r"
 
 
 def test_ambiguous_reverse() -> None:
