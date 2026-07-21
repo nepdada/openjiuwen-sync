@@ -1,6 +1,7 @@
 # Bot 2 studio: serve mode + dual webhooks (GitCode + GitHub) + reconcile timer.
 # GitHub auth: prefer GitHub App Secret `bot2-studio-github-app` (see DEPLOY § studio App).
 # Falls back to PAT Secret `bot2-github-token` when App env is unset.
+# Webhook secrets: shared Secret `bot2-webhook` (same as production bot2).
 # Scope repos via ConfigMap bot2-studio-env (BOT_MIRROR_MAP) — do NOT overlap with main bot2-env.
 #
 #   export BOT2_IMAGE=bot2-ci-writeback-studio:TAG
@@ -84,13 +85,13 @@ spec:
             - name: GITCODE_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: bot2-studio-webhook
+                  name: bot2-webhook
                   key: gitcode
                   optional: true
             - name: GITHUB_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: bot2-studio-webhook
+                  name: bot2-webhook
                   key: github
                   optional: true
           envFrom:

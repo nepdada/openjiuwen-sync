@@ -20,6 +20,7 @@ from shared.config import (
     resolve_env_file,
     resolve_gitcode_branch_token,
 )
+from shared.github_app import GitHubAppCredentials, load_github_app_credentials_from_env
 
 # Production env file paths (same layout as Bot 3 / pair-sync on the server).
 DEFAULT_BOT1_ENV_FILES = (
@@ -58,6 +59,12 @@ class Bot1Config:
     github_api_retry_attempts: int
     skip_bot0_export_prs: bool = True
     bot0_export_branch_prefix: str = "gitcode-mr-"
+    # Prefer GitHub App (openjiuwen-mirror-bot) over PAT when set — not bot2/bot3's App.
+    github_app: Optional[GitHubAppCredentials] = None
+
+    @property
+    def uses_github_app(self) -> bool:
+        return self.github_app is not None
 
     @property
     def github_remote_url(self) -> str:
@@ -84,7 +91,9 @@ def _parse_poll_tokens(primary: str) -> tuple[str, ...]:
     extra = _parse_csv_users(os.getenv("GITHUB_POLL_TOKENS", ""))
     if extra:
         return extra
-    return (primary,)
+    if primary:
+        return (primary,)
+    return ()
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -99,6 +108,14 @@ def _safe_is_file(path: Path) -> bool:
         return path.is_file()
     except OSError:
         return False
+
+
+def _default_github_app_account(mirror_map: MirrorMap) -> str:
+    """Prefer the first mapped GitHub org as App installation account."""
+    for repo in sorted(mirror_map.mapped_github_repos()):
+        if "/" in repo:
+            return repo.split("/", 1)[0]
+    return ""
 
 
 def _resolve_bot1_env_file(script_dir: Path) -> Optional[Path]:
@@ -133,6 +150,22 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
     if env_file:
         load_env_file_into_os(env_file)
 
+    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
+    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
+
+    github_app = load_github_app_credentials_from_env()
+    if github_app is not None and not github_app.installation_id and not github_app.account_login:
+        account = os.getenv("GITHUB_APP_ACCOUNT", "").strip() or _default_github_app_account(
+            mirror_map
+        )
+        if account:
+            github_app = GitHubAppCredentials(
+                app_id=github_app.app_id,
+                private_key_pem=github_app.private_key_pem,
+                installation_id=github_app.installation_id,
+                account_login=account,
+            )
+
     github_token = os.getenv("GITHUB_TOKEN", "").strip()
     if not github_token:
         github_token = read_token_file(
@@ -147,11 +180,11 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
             or first_existing_file(DEFAULT_GITCODE_TOKEN_FILES)
         )
 
-    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
-    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
-
-    if not github_token:
-        raise ValueError("GITHUB_TOKEN or GITHUB_TOKEN_FILE is required")
+    if github_app is None and not github_token:
+        raise ValueError(
+            "GitHub auth required: set GITHUB_APP_ID + private key "
+            "(openjiuwen-mirror-bot), or GITHUB_TOKEN / GITHUB_TOKEN_FILE"
+        )
     if not gitcode_token:
         raise ValueError("GITCODE_ACCESS_TOKEN or GITCODE_TOKEN_FILE is required")
     if not mirror_map.entries and mirror_map.default is None:
@@ -175,8 +208,10 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
             or first_existing_file(DEFAULT_GITHUB_WEBHOOK_SECRET_FILES)
         )
 
+    poll_tokens = () if github_app is not None else _parse_poll_tokens(github_token)
+
     return Bot1Config(
-        github_token=github_token,
+        github_token=github_token if github_app is None else "",
         gitcode_token=gitcode_token,
         gitcode_branch_token=resolve_gitcode_branch_token(fallback=gitcode_token),
         mirror_map=mirror_map,
@@ -194,11 +229,12 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         pending_poll_interval_seconds=int(os.getenv("BOT1_PENDING_POLL_INTERVAL_SECONDS", "60")),
         pending_retry_interval_seconds=int(os.getenv("BOT1_PENDING_RETRY_INTERVAL_SECONDS", "120")),
         state_prune_retention_days=int(os.getenv("BOT1_STATE_PRUNE_RETENTION_DAYS", "5")),
-        github_poll_tokens=_parse_poll_tokens(github_token),
+        github_poll_tokens=poll_tokens,
         github_api_timeout_seconds=float(os.getenv("BOT1_GITHUB_API_TIMEOUT_SECONDS", "60")),
         github_api_retry_attempts=int(os.getenv("BOT1_GITHUB_API_RETRY_ATTEMPTS", "3")),
         skip_bot0_export_prs=_env_bool("BOT1_SKIP_BOT0_EXPORT_PRS", True),
         bot0_export_branch_prefix=(
             os.getenv("BOT1_BOT0_EXPORT_BRANCH_PREFIX", "gitcode-mr-").strip() or "gitcode-mr-"
         ),
+        github_app=github_app,
     )

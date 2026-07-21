@@ -1,7 +1,7 @@
 # Bot 1 studio instance: separate Deployment/ConfigMap/Service from main bot1-pr-mirror.
-# Shares GitHub/GitCode tokens, webhook secret, and state PVC with main Bot 1
-# (bot1-github-token / bot1-gitcode-token / bot1-gitcode-branch-token / bot1-webhook
-# ← /opt/prowx-secrets/github-webhook-secret; PVC bot1-data → /data/bot1).
+# Shares GitHub App / tokens, webhook secret, and state PVC with main Bot 1
+# (bot1-github-app ← openjiuwen-mirror-bot.pem — NOT bot2/bot3's App;
+#  bot1-github-token optional fallback; PVC bot1-data → /data/bot1).
 # Scope repos via ConfigMap bot1-studio-env (BOT_MIRROR_MAP) — do NOT overlap with main bot1-env
 # (same JSON state file; overlapping maps risk duplicate mirrors and lost concurrent writes).
 #
@@ -41,6 +41,27 @@ spec:
               value: /secrets/gitcode-token/token
             - name: GITCODE_BRANCH_TOKEN_FILE
               value: /secrets/gitcode-branch-token/token
+            # Same bot1-github-app as production (openjiuwen-mirror-bot.pem)
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot1-github-app
+                  key: app-id
+                  optional: true
+            - name: GITHUB_APP_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot1-github-app
+                  key: installation-id
+                  optional: true
+            - name: GITHUB_APP_ACCOUNT
+              valueFrom:
+                secretKeyRef:
+                  name: bot1-github-app
+                  key: account
+                  optional: true
+            - name: GITHUB_APP_PRIVATE_KEY_FILE
+              value: /secrets/github-app/private-key.pem
             - name: PROW_CONFIG
               value: /config/config.yaml
             - name: BOT1_LISTEN_HOST
@@ -62,6 +83,9 @@ spec:
               mountPath: /data/bot1
             - name: github-token
               mountPath: /secrets/github-token
+              readOnly: true
+            - name: github-app
+              mountPath: /secrets/github-app
               readOnly: true
             - name: gitcode-token
               mountPath: /secrets/gitcode-token
@@ -99,6 +123,14 @@ spec:
         - name: github-token
           secret:
             secretName: bot1-github-token
+            optional: true
+        - name: github-app
+          secret:
+            secretName: bot1-github-app
+            optional: true
+            items:
+              - key: private-key.pem
+                path: private-key.pem
         - name: gitcode-token
           secret:
             secretName: bot1-gitcode-token

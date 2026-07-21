@@ -139,6 +139,39 @@ def test_is_cla_passed_ignores_non_cla_status() -> None:
     assert gate.is_cla_passed(_pr()) is False
 
 
+def test_has_unsuccessful_cla_status_when_cla_failure_or_pending() -> None:
+    gate = _gate()
+    gate.get_commit_status = MagicMock(
+        return_value=_commit_status(
+            statuses=[_commit_status_entry("license/cla", state="failure")]
+        )
+    )
+    assert gate.has_unsuccessful_cla_status(_pr()) is True
+
+    gate.get_commit_status.return_value = _commit_status(
+        statuses=[_commit_status_entry("CLA Assistant", state="pending")]
+    )
+    assert gate.has_unsuccessful_cla_status(_pr()) is True
+
+
+def test_has_unsuccessful_cla_status_false_when_success_or_missing() -> None:
+    gate = _gate()
+    gate.get_commit_status = MagicMock(
+        return_value=_commit_status(
+            statuses=[_commit_status_entry("license/cla", state="success")]
+        )
+    )
+    assert gate.has_unsuccessful_cla_status(_pr()) is False
+
+    gate.get_commit_status.return_value = _commit_status(statuses=[])
+    assert gate.has_unsuccessful_cla_status(_pr()) is False
+
+    gate.get_commit_status.return_value = _commit_status(
+        statuses=[_commit_status_entry("build", state="failure")]
+    )
+    assert gate.has_unsuccessful_cla_status(_pr()) is False
+
+
 def test_get_commit_status_calls_github_api() -> None:
     gate = _gate()
     response = MagicMock()

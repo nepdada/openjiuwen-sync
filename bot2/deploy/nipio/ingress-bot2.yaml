@@ -1,0 +1,58 @@
+# Dedicated nip.io host for Bot 2 production webhooks
+# (separate from bot2-studio.${PUBLIC_IP}.nip.io).
+#
+#   export PUBLIC_IP=111.119.247.215
+#   export NIPIO_HOST="bot2.${PUBLIC_IP}.nip.io"
+#   export INGRESS_CLASS=traefik    # or nginx
+#   export CLUSTER_ISSUER=letsencrypt-prod
+#
+#   sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+#       -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+#       -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+#       bot2/deploy/nipio/ingress-bot2.yaml | kubectl apply -f -
+#
+# URLs:
+#   GitCode: https://${NIPIO_HOST}/gitcode/webhook
+#   GitHub:  https://${NIPIO_HOST}/github/webhook
+#   Health:  https://${NIPIO_HOST}/health
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bot2-webhook
+  namespace: prow
+  annotations:
+    cert-manager.io/cluster-issuer: REPLACE_ME_CLUSTER_ISSUER
+    traefik.ingress.kubernetes.io/service.responseforwarding.flushinterval: "1s"
+    traefik.ingress.kubernetes.io/service.passhostheader: "true"
+spec:
+  ingressClassName: REPLACE_ME_INGRESS_CLASS
+  tls:
+    - hosts:
+        - REPLACE_ME_NIPIO_HOST
+      secretName: bot2-webhook-tls
+  rules:
+    - host: REPLACE_ME_NIPIO_HOST
+      http:
+        paths:
+          - path: /gitcode/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot2-ci-writeback
+                port:
+                  number: 80
+          - path: /github/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot2-ci-writeback
+                port:
+                  number: 80
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: bot2-ci-writeback
+                port:
+                  number: 80

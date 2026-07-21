@@ -62,3 +62,34 @@ def test_pending_pr_queue(tmp_path: Path) -> None:
 
     store.remove_pending_pr("acme/demo#123")
     assert store.get_pending_pr("acme/demo#123") is None
+
+
+def test_pending_pr_cla_guidance_posted_roundtrip(tmp_path: Path) -> None:
+    from bot1_pr_mirror.models.state import PendingPR
+
+    store = JsonFileStateStore(tmp_path / "state.json")
+    pending = PendingPR(
+        state_key="acme/demo#123",
+        github_repo="acme/demo",
+        github_pr=123,
+        head_repo="acme/demo",
+        head_ref="feature",
+        head_sha="abc123",
+        base_repo="acme/demo",
+        base_ref="main",
+        base_sha="def456",
+        pr_title="Test PR",
+        pr_url="https://github.com/acme/demo/pull/123",
+        last_action="opened",
+        queued_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+        github_user="octocat",
+        cla_guidance_posted=True,
+    )
+    store.add_pending_pr(pending)
+
+    reloaded = JsonFileStateStore(tmp_path / "state.json")
+    found = reloaded.get_pending_pr("acme/demo#123")
+    assert found is not None
+    assert found.cla_guidance_posted is True
+    assert found.github_user == "octocat"

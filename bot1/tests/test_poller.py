@@ -116,6 +116,7 @@ def _mock_open_gate(mock_gate_cls) -> MagicMock:
     gate = mock_gate_cls.return_value.__enter__.return_value
     gate.get_pr.return_value = _open_pr_payload()
     gate.is_pr_open.return_value = True
+    gate.has_unsuccessful_cla_status.return_value = False
     return gate
 
 
@@ -133,6 +134,7 @@ def test_process_state_key_runs_gate_for_one_pending(tmp_path: Path) -> None:
             "ready": False,
             "reason": "cla_not_signed",
         }
+        gate.has_unsuccessful_cla_status.return_value = False
         outcome = PendingMirrorPoller(
             config,
             store_factory=lambda: store,
@@ -145,6 +147,88 @@ def test_process_state_key_runs_gate_for_one_pending(tmp_path: Path) -> None:
     assert outcome.status == "waiting"
     assert outcome.reason == "cla_not_signed"
     handler.execute_sync.assert_not_called()
+
+
+def test_poller_posts_cla_guidance_once_when_cla_status_unsuccessful(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.GitHubPRClient"
+    ) as mock_client_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ):
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "cla_not_signed",
+        }
+        gate.has_unsuccessful_cla_status.return_value = True
+        client = mock_client_cls.return_value.__enter__.return_value
+        client.create_issue_comment.return_value = {"id": 1}
+
+        poller = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        )
+        first = poller.process_state_key("acme/demo#123")
+        second = poller.process_state_key("acme/demo#123")
+
+    assert first is not None and first.status == "waiting"
+    assert second is not None and second.status == "waiting"
+    assert client.create_issue_comment.call_count == 1
+    body = client.create_issue_comment.call_args.kwargs["body"]
+    assert "<!-- bot1-cla-guidance -->" in body
+    assert "@octocat" in body
+    pending = store.get_pending_pr("acme/demo#123")
+    assert pending is not None
+    assert pending.cla_guidance_posted is True
+
+
+def test_poller_skips_cla_guidance_when_cla_status_missing(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.GitHubPRClient"
+    ) as mock_client_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ):
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "cla_not_signed",
+        }
+        gate.has_unsuccessful_cla_status.return_value = False
+        client = mock_client_cls.return_value.__enter__.return_value
+
+        PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).process_state_key("acme/demo#123")
+
+    client.create_issue_comment.assert_not_called()
+    pending = store.get_pending_pr("acme/demo#123")
+    assert pending is not None
+    assert pending.cla_guidance_posted is False
 
 
 def test_retry_loop_skips_waiting_log_lines(tmp_path: Path, capsys) -> None:

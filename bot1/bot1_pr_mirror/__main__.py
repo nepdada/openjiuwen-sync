@@ -43,6 +43,14 @@ def _start_pending_poller(poller: PendingMirrorPoller, *, interval_seconds: int)
 def cmd_serve(args: argparse.Namespace) -> int:
     config = load_config()
     log_gitcode_branch_token_status(config)
+    if config.uses_github_app and config.github_app is not None:
+        log(
+            "bot1",
+            f"github auth=app app_id={config.github_app.app_id} "
+            f"(openjiuwen-mirror-bot; not bot2/bot3 App)",
+        )
+    else:
+        log("bot1", "github auth=pat")
     poller = PendingMirrorPoller(
         config,
         store_factory=lambda: JsonFileStateStore(config.state_file),

@@ -144,7 +144,8 @@ def test_denylist_blocks_cla_messages() -> None:
 def test_denylist_blocks_reverse_sync_marker() -> None:
     body = (
         "<!-- bot2-github-comment-sync -->\n"
-        "[@alice on GitHub]:\n"
+        "@alice on GitHub:\n"
+        "\n"
         "looks good"
     )
     assert is_denylisted_comment(body) is True
@@ -152,6 +153,27 @@ def test_denylist_blocks_reverse_sync_marker() -> None:
         GitCodeComment(comment_id="1", body=body),
         mode=SYNC_MODE_DENYLIST,
     ) is False
+
+
+def test_denylist_blocks_pipeline_running_notice() -> None:
+    body = (
+        "The pipeline(pipeline number:3931) is running. Please wait a moment..."
+    )
+    assert is_denylisted_comment(body) is True
+    assert should_sync_comment(
+        GitCodeComment(comment_id="1", body=body),
+        mode=SYNC_MODE_DENYLIST,
+    ) is False
+
+
+def test_denylist_blocks_bare_ci_pipeline_command() -> None:
+    """Bare ci-pipeline must not bounce GitCode→GitHub after reverse posts it raw."""
+    for body in ("ci-pipeline", "CI-Pipeline", "ci-pipeline\n"):
+        assert is_denylisted_comment(body) is True
+        assert should_sync_comment(
+            GitCodeComment(comment_id="1", body=body),
+            mode=SYNC_MODE_DENYLIST,
+        ) is False
 
 
 def test_denylist_allows_regular_and_ci_comments() -> None:

@@ -117,6 +117,20 @@ class GitHubPRGate:
                 return True
         return False
 
+    def has_unsuccessful_cla_status(self, pr: Optional[dict[str, Any]] = None) -> bool:
+        """True when a CLA commit status exists and none of them is success."""
+        head_sha = self._head_sha(pr)
+        commit_status = self.get_commit_status(head_sha)
+        found_cla = False
+        for item in commit_status.get("statuses") or []:
+            context = str(item.get("context") or "")
+            if not self._commit_status_is_cla(context):
+                continue
+            found_cla = True
+            if self._commit_status_is_green(item):
+                return False
+        return found_cla
+
     def are_all_checks_green(self, pr: Optional[dict[str, Any]] = None) -> bool:
         """True when combined commit status is success (or no statuses yet)."""
         head_sha = self._head_sha(pr)

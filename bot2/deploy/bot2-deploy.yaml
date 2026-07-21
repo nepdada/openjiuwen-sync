@@ -1,4 +1,7 @@
-# Bot 2: GitCode CI results → GitHub PR writeback (polling + /health)
+# Bot 2: GitCode CI results → GitHub PR writeback (webhook serve + reconcile).
+# GitHub auth: prefer GitHub App Secret `bot2-studio-github-app` (shared with studio).
+# Falls back to PAT Secret `bot2-github-token` when App env is unset.
+# Webhook secrets: shared Secret `bot2-webhook` (same as studio).
 # Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 1 / Bot 3 Tide).
 #
 #   export BOT2_IMAGE=your-registry/bot2-ci-writeback:TAG
@@ -37,6 +40,8 @@ spec:
         - name: bot2
           image: REPLACE_ME_IMAGE
           imagePullPolicy: IfNotPresent
+          # Webhook HTTP + background reconcile (BOT2_RECONCILE_INTERVAL_SECONDS in bot2-env).
+          command: ["python", "-m", "bot2_ci_writeback", "serve"]
           ports:
             - name: http
               containerPort: 8081
@@ -45,16 +50,52 @@ spec:
               value: /data/bot2
             - name: BOT1_STATE_FILE
               value: /data/bot1/bot1-state.json
+            # PAT fallback (ignored when GitHub App is configured)
             - name: GITHUB_TOKEN_FILE
               value: /secrets/github-token/token
             - name: GITCODE_TOKEN_FILE
               value: /secrets/gitcode-token/token
+            # GitHub App (reuse studio Secret; files under /opt/prowx-secrets
+            # bot2-studio-github-app-id / -installation-id feed this Secret)
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-studio-github-app
+                  key: app-id
+                  optional: true
+            - name: GITHUB_APP_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-studio-github-app
+                  key: installation-id
+                  optional: true
+            - name: GITHUB_APP_ACCOUNT
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-studio-github-app
+                  key: account
+                  optional: true
+            - name: GITHUB_APP_PRIVATE_KEY_FILE
+              value: /secrets/github-app/private-key.pem
             - name: PROW_CONFIG
               value: /config/config.yaml
             - name: BOT2_LISTEN_HOST
               value: "0.0.0.0"
             - name: BOT2_LISTEN_PORT
               value: "8081"
+            # Shared with studio (Secret bot2-webhook ← /opt/prowx-secrets/{gitcode,github}-webhook-secret)
+            - name: GITCODE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-webhook
+                  key: gitcode
+                  optional: true
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bot2-webhook
+                  key: github
+                  optional: true
           envFrom:
             - configMapRef:
                 name: bot2-env
@@ -67,6 +108,9 @@ spec:
               readOnly: true
             - name: github-token
               mountPath: /secrets/github-token
+              readOnly: true
+            - name: github-app
+              mountPath: /secrets/github-app
               readOnly: true
             - name: gitcode-token
               mountPath: /secrets/gitcode-token
@@ -102,6 +146,14 @@ spec:
         - name: github-token
           secret:
             secretName: bot2-github-token
+            optional: true
+        - name: github-app
+          secret:
+            secretName: bot2-studio-github-app
+            optional: true
+            items:
+              - key: private-key.pem
+                path: private-key.pem
         - name: gitcode-token
           secret:
             secretName: bot2-gitcode-token

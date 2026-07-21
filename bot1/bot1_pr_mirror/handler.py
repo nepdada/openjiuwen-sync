@@ -15,7 +15,7 @@ from bot1_pr_mirror.git_sync import GitMirrorSync, GitSyncError
 from bot1_pr_mirror.gitcode_mirror import GitCodeMirrorService, is_missing_mirror_branch_error, parse_duplicate_open_mr_number
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
-from bot1_pr_mirror.github_retry import call_github_with_retry, github_token_for_repo
+from bot1_pr_mirror.github_retry import call_github_with_retry, resolve_github_token
 from bot1_pr_mirror.models.events import PullRequestEvent
 from bot1_pr_mirror.models.state import Bot2Fields, MirrorSnapshot, MirrorSyncRecord, PendingPR, ProcessResult
 from bot1_pr_mirror.naming import mirror_branch_name
@@ -152,7 +152,7 @@ class PREventHandler:
             return self._git_sync
         owner, repo = GitHubPRClient.split_repo(event.base_repo)
         github_url = self._config.github_clone_url_template.format(
-            token=github_token_for_repo(self._config, event.github_repo),
+            token=resolve_github_token(self._config, event.github_repo),
             owner=owner,
             repo=repo,
         )

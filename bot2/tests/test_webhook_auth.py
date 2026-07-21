@@ -24,6 +24,9 @@ def test_classify_webhook_path_supports_studio_prefix() -> None:
     assert classify_webhook_path("/bot2-studio/gitcode/webhook") == "gitcode"
     assert classify_webhook_path("/bot2-studio/github/webhook") == "github"
     assert classify_webhook_path("/bot2-studio/health") == "health"
+    assert classify_webhook_path("/bot2/gitcode/webhook") == "gitcode"
+    assert classify_webhook_path("/bot2/github/webhook") == "github"
+    assert classify_webhook_path("/bot2/health") == "health"
     assert classify_webhook_path("/health") == "health"
     assert classify_webhook_path("/other") is None
 
@@ -96,7 +99,7 @@ def test_is_self_sync_webhook_payload() -> None:
     from bot2_ci_writeback.webhook import is_self_sync_webhook_payload
 
     assert is_self_sync_webhook_payload(
-        b'{"comment":{"body":"[@a on GitHub]:\\nhi\\n<!-- bot2-github-comment-sync -->"}}'
+        b'{"comment":{"body":"@a on GitHub:\\n\\nhi\\n<!-- bot2-github-comment-sync -->"}}'
     )
     assert not is_self_sync_webhook_payload(b'{"comment":{"body":"normal human note"}}')
 

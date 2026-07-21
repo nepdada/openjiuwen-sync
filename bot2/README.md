@@ -137,8 +137,9 @@ bot2/
 
 | 场景 | 命令 / 入口 |
 |------|-------------|
-| **生产 K8s** | 镜像 `CMD python -m bot2_ci_writeback poll`，见 [DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md) |
-| **本地开发** | `python -m bot2_ci_writeback poll` |
+| **生产 K8s** | Deployment 固定 `serve` + Ingress，见 [DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md) §8 |
+| **Studio K8s** | 同能力、独立 Ingress，见同文档 §11.1 |
+| **本地开发** | `python -m bot2_ci_writeback poll` 或 `serve` |
 | **单次调试** | `python -m bot2_ci_writeback once` |
 | **指定镜像 MR** | `python -m bot2_ci_writeback once --gitcode-pr 42` |
 | **Webhook（可选）** | `python -m bot2_ci_writeback serve` |

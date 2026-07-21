@@ -163,3 +163,31 @@ def test_call_github_with_retry_does_not_retry_404(tmp_path: Path) -> None:
 
     with pytest.raises(httpx.HTTPStatusError):
         call_github_with_retry(config, fn)
+
+
+def test_call_github_with_retry_uses_app_token_provider(tmp_path: Path) -> None:
+    from shared.github_app import GitHubAppCredentials
+
+    config = _config(
+        tmp_path,
+        github_token="",
+        github_poll_tokens=(),
+        github_app=GitHubAppCredentials(
+            app_id="1",
+            private_key_pem="unused",
+            installation_id="2",
+        ),
+    )
+    seen: list[str] = []
+
+    def fn(token: str) -> str:
+        seen.append(token)
+        return "ok"
+
+    with patch(
+        "bot1_pr_mirror.github_retry.resolve_github_token",
+        return_value="ghs_from_app",
+    ):
+        assert call_github_with_retry(config, fn, github_repo="acme/demo") == "ok"
+
+    assert seen == ["ghs_from_app"]

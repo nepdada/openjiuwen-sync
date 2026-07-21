@@ -76,24 +76,46 @@ DENYLIST_SNIPPETS = (
     "cla 签署成功",
     "cla 签署引导",
     "pr merge failed",
+    "the pipeline(pipeline number:",
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SLASH_COMMAND_RE = re.compile(r"^/[a-z][a-z0-9\-]*(?:\s.*)?$", re.IGNORECASE)
+
+# Bare tokens (no leading '/') that are still treated as command-only comments.
+BARE_COMMAND_TOKENS = frozenset(
+    {
+        "ci-pipeline",
+    }
+)
 
 
 def _strip_html(text: str) -> str:
     return _HTML_TAG_RE.sub(" ", text or "")
 
 
-def _is_command_only_comment(body: str) -> bool:
+def _is_command_line(line: str) -> bool:
+    text = (line or "").strip()
+    if not text:
+        return False
+    if _SLASH_COMMAND_RE.match(text):
+        return True
+    return text.lower() in BARE_COMMAND_TOKENS
+
+
+def is_command_only_comment(body: str) -> bool:
+    """True when every non-empty line is a slash command or known bare command.
+
+    Used by forward denylist (skip GitCode→GitHub) and reverse formatting
+    (post GitHub→GitCode without attribution/marker so GitCode bots can parse).
+    """
     text = _strip_html(body).strip()
     if not text:
         return False
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return False
-    return all(_SLASH_COMMAND_RE.match(line) for line in lines)
+    return all(_is_command_line(line) for line in lines)
 
 
 def is_denylisted_comment(body: str) -> bool:
@@ -109,7 +131,7 @@ def denylist_block_reason(body: str) -> Optional[str]:
     for snippet in DENYLIST_SNIPPETS:
         if snippet in raw_lowered or snippet in stripped_lowered:
             return f"denylist_snippet:{snippet}"
-    if _is_command_only_comment(text):
+    if is_command_only_comment(text):
         return "denylist_command_only"
     return None
 

@@ -96,7 +96,8 @@ def test_sync_reviews_posts_summary_and_records_state(tmp_path) -> None:
     assert written[0].comment_kind == "review_submission"
     assert store.get_synced_github_review_ids(key) == {"4707478858"}
     body = client.pulls.create_comment.call_args.kwargs["body"]
-    assert "[@alice submitted a GitHub review]:" in body
+    assert "@alice submitted a GitHub review:" in body
+    assert "[@alice submitted a GitHub review]:" not in body
     assert "**State:** `COMMENTED`" in body
     assert "Ok" in body
     assert "- `test_bot2_comment.txt:1`" in body

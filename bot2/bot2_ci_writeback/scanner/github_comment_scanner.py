@@ -9,12 +9,14 @@ from bot2_ci_writeback.writeback.github_comment_format import REVERSE_META_START
 
 FORWARD_META = "<!-- bot2-ci-writeback -->"
 BOT1_META = "bot1-mirror-meta"
+BOT1_CLA_GUIDANCE = "bot1-cla-guidance"
 
 LOOP_MARKERS = (
     REVERSE_META_START,
     "bot2-ci-writeback",
     "bot2-github-comment-sync",
     BOT1_META,
+    BOT1_CLA_GUIDANCE,
 )
 
 # Always skipped on GitHub → GitCode (case-insensitive). Env BOT2_GITHUB_BOT_LOGINS adds more.

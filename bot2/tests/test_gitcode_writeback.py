@@ -29,7 +29,8 @@ def test_writeback_posts_pull_conversation_comment() -> None:
     assert kwargs["repo"] == "mirror"
     assert kwargs.get("path") is None
     assert REVERSE_META_START in kwargs["body"]
-    assert "[@alice on GitHub]:" in kwargs["body"]
+    assert "@alice on GitHub:" in kwargs["body"]
+    assert "[@alice on GitHub]:" not in kwargs["body"]
     assert result.gitcode_comment_id == "1495107"
     assert result.comment_kind == "issue"
     assert result.used_reply_fallback is False
@@ -224,7 +225,8 @@ def test_writeback_uses_reply_poster_when_available() -> None:
     poster.assert_called_once()
     reply_body = poster.call_args.args[4]
     assert "_Location:" not in reply_body
-    assert "[@carol on GitHub]:" in reply_body
+    assert "@carol on GitHub:" in reply_body
+    assert "[@carol on GitHub]:" not in reply_body
     client.pulls.create_comment.assert_not_called()
     assert result.gitcode_comment_id == "gc-thread-9"
     assert result.used_reply_fallback is False

@@ -9,6 +9,7 @@ from typing import Callable, Optional
 import httpx
 
 from bot1_pr_mirror.bot0_export_filter import purge_bot0_export_pending
+from bot1_pr_mirror.cla_guidance import build_cla_guidance_comment
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
 from bot1_pr_mirror.github_retry import call_github_with_retry
@@ -263,7 +264,7 @@ class PendingMirrorPoller:
 
         owner, repo = _split_github_repo(pending.github_repo)
         try:
-            def _run(token: str) -> tuple[dict, dict]:
+            def _run(token: str) -> tuple[dict, dict, bool]:
                 with GitHubPRGate(
                     owner,
                     repo,
@@ -273,9 +274,10 @@ class PendingMirrorPoller:
                 ) as gate:
                     pr = gate.get_pr()
                     readiness = gate.is_ready_for_mirror(pr)
-                    return pr, readiness
+                    cla_unsuccessful = gate.has_unsuccessful_cla_status(pr)
+                    return pr, readiness, cla_unsuccessful
 
-            pr, readiness = call_github_with_retry(
+            pr, readiness, cla_unsuccessful = call_github_with_retry(
                 self._config,
                 _run,
                 log_label=f"github gate {pending.state_key}",
@@ -323,6 +325,12 @@ class PendingMirrorPoller:
 
         if not readiness["ready"]:
             reason = str(readiness["reason"])
+            self._maybe_post_cla_guidance(
+                pending,
+                store,
+                pr=pr,
+                cla_unsuccessful=cla_unsuccessful,
+            )
             if log_waiting:
                 log("bot1", f"{log_prefix} {pending.state_key} waiting: {reason}")
             return PendingPollOutcome(
@@ -343,6 +351,50 @@ class PendingMirrorPoller:
             )
 
         return self._outcome_from_result(pending, result)
+
+    def _maybe_post_cla_guidance(
+        self,
+        pending: PendingPR,
+        store: StateStore,
+        *,
+        pr: dict,
+        cla_unsuccessful: bool,
+    ) -> None:
+        if pending.cla_guidance_posted or not cla_unsuccessful:
+            return
+
+        author = (pending.github_user or "").strip()
+        if not author:
+            author = str((pr.get("user") or {}).get("login") or "").strip()
+        body = build_cla_guidance_comment(author)
+
+        try:
+            def _run(token: str) -> dict:
+                with GitHubPRClient(
+                    token,
+                    timeout=self._config.github_api_timeout_seconds,
+                ) as client:
+                    return client.create_issue_comment(
+                        pending.github_repo,
+                        pending.github_pr,
+                        body=body,
+                    )
+
+            call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"cla guidance {pending.state_key}",
+                github_repo=pending.github_repo,
+            )
+        except Exception as exc:
+            log("bot1", f"cla guidance comment warning for {pending.state_key}: {exc}")
+            return
+
+        pending.cla_guidance_posted = True
+        if not pending.github_user and author:
+            pending.github_user = author
+        store.add_pending_pr(pending)
+        log("bot1", f"posted cla guidance on {pending.state_key}")
 
     @staticmethod
     def _outcome_from_result(pending: PendingPR, result: ProcessResult) -> PendingPollOutcome:

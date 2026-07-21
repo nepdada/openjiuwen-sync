@@ -118,6 +118,15 @@ class GitHubPRClient:
             self.remove_label(github_repo, github_pr, label)
         self.add_labels(github_repo, github_pr, [CI_RUNNING_LABEL])
 
+    def create_issue_comment(self, github_repo: str, github_pr: int, *, body: str) -> dict:
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.post(
+            f"/repos/{owner}/{repo}/issues/{github_pr}/comments",
+            json={"body": body},
+        )
+        response.raise_for_status()
+        return response.json()
+
     @staticmethod
     def pr_has_label(pr: dict, label: str) -> bool:
         for item in pr.get("labels") or []:

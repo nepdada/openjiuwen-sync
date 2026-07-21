@@ -12,10 +12,32 @@ def test_truncate_summary() -> None:
 
 def test_format_top_level_comment() -> None:
     body = format_github_to_gitcode_comment(author="alice", body="LGTM\n")
-    assert "[@alice on GitHub]:" in body
+    assert "@alice on GitHub:" in body
+    assert "[@alice on GitHub]:" not in body
     assert "LGTM" in body
-    assert body.index("[@alice on GitHub]:") < body.index(REVERSE_META_START)
+    assert body.index("@alice on GitHub:") < body.index("LGTM")
+    assert body.index("LGTM") < body.index(REVERSE_META_START)
     assert "回复 @" not in body
+    # Blank line after attribution so body text is not glued to the label.
+    assert "@alice on GitHub:\n\nLGTM" in body
+
+
+def test_format_does_not_look_like_markdown_reference_link() -> None:
+    """``[label]: url`` would hide the next line; attribution must not use that form."""
+    body = format_github_to_gitcode_comment(author="ShowHsiang", body="please run checks")
+    assert not body.lstrip().startswith("[")
+    assert "@ShowHsiang on GitHub:\n\nplease run checks" in body
+
+
+def test_format_command_only_is_bare_without_marker() -> None:
+    bare = format_github_to_gitcode_comment(author="openjiuwenai", body="ci-pipeline")
+    assert bare == "ci-pipeline\n"
+    assert "on GitHub:" not in bare
+    assert REVERSE_META_START not in bare
+
+    slash = format_github_to_gitcode_comment(author="openjiuwenai", body="/lgtm")
+    assert slash == "/lgtm\n"
+    assert REVERSE_META_START not in slash
 
 
 def test_format_reply_fallback_and_location() -> None:

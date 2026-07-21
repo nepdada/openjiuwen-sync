@@ -44,6 +44,22 @@ def test_skips_claassistant_by_default() -> None:
     assert reason == "bot_author"
 
 
+def test_skips_bot1_cla_guidance_marker() -> None:
+    comment = GitHubPRComment(
+        comment_id=10,
+        body=(
+            "Hi @octocat, thanks for your contribution!\n\n"
+            "This pull request is currently waiting for the CLA Assistant check...\n\n"
+            "<!-- bot1-cla-guidance -->"
+        ),
+        author="mirror-bot",
+        author_type="User",
+    )
+    ok, reason = should_sync_github_comment(comment, synced_ids=set())
+    assert ok is False
+    assert reason == "loop_marker:bot1-cla-guidance"
+
+
 def test_order_parents_before_children() -> None:
     child = GitHubPRComment(comment_id=2, body="child", author="b", in_reply_to=1)
     parent = GitHubPRComment(comment_id=1, body="parent", author="a")

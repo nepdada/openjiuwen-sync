@@ -1,8 +1,8 @@
 # Ubuntu 远程 K8s 部署 Bot 2（GitCode CI 结果 → GitHub PR 回写）
 
-面向：**已有 Kubernetes**（与 Bot 0 / Bot 1 同一套集群）、**不想在服务器上 git merge**，用 **拷贝目录 + 构建镜像** 上线 Bot 2 轮询服务。
+面向：**已有 Kubernetes**（与 Bot 0 / Bot 1 同一套集群）、**不想在服务器上 git merge**，用 **拷贝目录 + 构建镜像** 上线 Bot 2。
 
-Bot 2 **默认轮询模式**，**不需要** 公网 Ingress（除非改用 webhook 模式，见 §8）。与 Bot 1 共用 `prow` 命名空间、`github-token` / `gitcode-token` Secret 与 `prow-config` ConfigMap。
+Bot 2 生产与 Studio 均跑 **`serve`**（Webhook + 低频 reconcile）。Webhook Secret **共用** `bot2-webhook`（源文件见 §11B）。与 Bot 1 共用 `prow` 命名空间、Token / App Secret 与 `prow-config` ConfigMap。**Ingress URL 路径**生产与 Studio 必须分开。
 
 ---
 
@@ -25,26 +25,26 @@ Bot 2 **默认轮询模式**，**不需要** 公网 Ingress（除非改用 webho
 
 
 
-## 1. 架构：单 Pod 轮询 + 持久卷
+## 1. 架构：单 Pod serve + 持久卷
 
 ```text
-GitCode 镜像仓 (Bot 1 创建的 MR)
-        │  API 轮询 (每 BOT2_POLL_INTERVAL_SECONDS)
+GitCode / GitHub webhooks
+        │  Ingress（生产路径 ≠ studio 路径）
         ▼
 K8s namespace: prow
-  ├── Deployment bot2-ci-writeback   replicas: 1  （不要扩多副本）
-  │     └── Pod :8081  /health  （探针；非 webhook 入口）
-  ├── PVC bot2-data  → /data/bot2  (去重 + pending 重试)
-  ├── Secret github-token, gitcode-token  （与 Bot 1 共用）
-  └── ConfigMap config (prow-config), bot2-env (可选)
+  ├── Deployment bot2-ci-writeback   command=serve  replicas: 1
+  │     └── Pod :8081  /health + /gitcode/webhook + /github/webhook
+  ├── PVC bot2-data  → /data/bot2  (去重 + pending + 评论映射)
+  ├── Secret bot2-webhook（与 studio 共用）、gitcode-token、github-app / PAT
+  └── ConfigMap config (prow-config), bot2-env
         │
         ▼
-GitHub 源仓 PR  ← 评论 / 标签 / Check Run
+GitHub 源仓 PR  ← CI 回写 / 评论同步
 ```
 
 - **replicas 必须 1**：去重与 pending 队列在本地 JSON，多 Pod 会重复回写。
-- **无需 Ingress**：生产默认 `CMD poll`；仅 ClusterIP + 探针即可。
-- 与 Bot 1 **共用** Token Secret 与 `prow-config`，**独立** PVC `bot2-data`。
+- **需要 Ingress**：平台 webhook URL 指向本 Service；Secret 值可与 studio 相同，**路径不能撞车**。
+- 与 Bot 1 **共用** Token / App 与 `prow-config`，**独立** PVC `bot2-data`。
 
 ---
 
@@ -217,35 +217,150 @@ sed "s|REPLACE_ME_IMAGE|${BOT2_IMAGE}|g" bot2/deploy/bot2-deploy.yaml | kubectl 
 
 
 
-## 8. 对外暴露（可选）
+## 8. 生产 Bot 2 上线（对齐 Studio：serve + Ingress + 共用 Secret）
 
+与 Studio 能力一致：`command=serve`、GitHub App、双向评论同步、共用 `bot2-webhook`。  
+**差异只有：** Deployment / PVC / ConfigMap / Ingress **主机或路径** 不同；`BOT_MIRROR_MAP` 不得与 studio 重叠。
 
+### 8A. env（ConfigMap）
 
-### 8a. 默认：无需 Ingress（推荐）
+编辑 `/opt/prowx-deploy/bot2.env`（模板：`bot2/bot2.env.example`）：
 
-轮询模式 **不向公网开放端口**。K8s 仅通过 ClusterIP + `/health` 探针监控 Pod。
+```bash
+# 生产仓示例（不要写 test-sync；那是 studio）
+BOT_MIRROR_MAP=openJiuwen-ai/agent-core:openJiuwen/agent-core
+BOT2_ENABLE_GITHUB_COMMENT_SYNC=true
+BOT2_RECONCILE_INTERVAL_SECONDS=900
+BOT2_COMMENT_SYNC_MODE=blacklist
+BOT2_ENABLE_CLEANUP=true
+BOT2_LISTEN_PORT=8081
+```
 
-验证探针：
+**不要**把 webhook secret 写进 env。
+
+```bash
+kubectl -n prow create configmap bot2-env \
+  --from-env-file=/opt/prowx-deploy/bot2.env \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+### 8B. GitHub App + Token（与 Studio 共用）
+
+若 Studio 已创建 Secret `bot2-studio-github-app` / `bot2-gitcode-token`，生产 **直接复用**，无需再建。  
+若尚未创建，按 §11.1 A.1 建 App Secret，并：
+
+```bash
+kubectl -n prow create secret generic bot2-gitcode-token \
+  --from-file=token=/opt/prowx-secrets/gitcode-token \
+  --dry-run=client -o yaml | kubectl apply -f -
+# PAT 兜底（有 App 时可省略）：
+# kubectl -n prow create secret generic bot2-github-token \
+#   --from-file=token=/opt/prowx-secrets/github-token \
+#   --dry-run=client -o yaml | kubectl apply -f -
+```
+
+### 8C. Webhook Secret（与 Studio **共用**）
+
+```bash
+kubectl -n prow create secret generic bot2-webhook \
+  --from-literal=gitcode="$(tr -d '[:space:]' < /opt/prowx-secrets/gitcode-webhook-secret)" \
+  --from-literal=github="$(tr -d '[:space:]' < /opt/prowx-secrets/github-webhook-secret)" \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+### 8D. 构建镜像并 apply Deployment
+
+```bash
+cd /opt/github-gitcode-pr-src   # 或你的生产源码目录
+export BUILD_ID="v2-$(date +%Y%m%d-%H%M%S)"
+bash bot2/scripts/build-image.sh
+export BOT2_IMAGE="bot2-ci-writeback:${BUILD_ID}"
+docker save "${BOT2_IMAGE}" | sudo k3s ctr images import -
+sed "s|REPLACE_ME_IMAGE|${BOT2_IMAGE}|g" \
+  bot2/deploy/bot2-deploy.yaml | kubectl apply -f -
+kubectl -n prow rollout status deployment/bot2-ci-writeback
+
+kubectl -n prow logs deployment/bot2-ci-writeback --tail=40
+# 期望：webhook server listening … / reconcile loop started
+# 期望：github auth=app app_id=...
+```
+
+探针：
 
 ```bash
 kubectl -n prow exec deploy/bot2-ci-writeback -- \
   python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8081/health').read().decode())"
-# 期望：{"status":"ok","service":"bot2-ci-writeback","build":"..."}
 ```
 
+### 8E. Ingress（与 Studio **分开**；二选一）
 
+**推荐：独立主机名**（与 `bot2-studio.${IP}.nip.io` 对称）
 
-### 8b. Webhook 模式（可选，需改 Deployment）
+```bash
+export PUBLIC_IP=111.119.247.215   # 换成公网 IP
+export NIPIO_HOST="bot2.${PUBLIC_IP}.nip.io"
+export INGRESS_CLASS=traefik
+export CLUSTER_ISSUER=letsencrypt-prod
 
-若希望 GitCode 事件触发即时扫描，将 Deployment 的 `command` 改为 webhook 模式并暴露 Ingress：
+sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+    bot2/deploy/nipio/ingress-bot2.yaml | kubectl apply -f -
 
-```yaml
-# 在 bot2-deploy.yaml 的 container 中替换默认 CMD：
-command: ["python", "-m", "bot2_ci_writeback", "serve"]
+# GitCode: https://bot2.${PUBLIC_IP}.nip.io/gitcode/webhook
+# GitHub:  https://bot2.${PUBLIC_IP}.nip.io/github/webhook
+curl -sS "https://${NIPIO_HOST}/health"
 ```
 
-然后参照 Bot 1 文档 §8a 创建 Ingress，路径指向 `POST /`（收到 webhook 后执行一次全量扫描）。  
-**生产仍建议以轮询为主**，webhook 作为加速手段。
+**备选：与 Bot 1 共用** `${PUBLIC_IP}.nip.io`（path `/bot2/...`；勿占 `/bot2-studio/...`）
+
+```bash
+export NIPIO_HOST="${PUBLIC_IP}.nip.io"
+sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+    bot2/deploy/nipio/ingress-bot2-shared-path.yaml | kubectl apply -f -
+
+# GitCode: https://${NIPIO_HOST}/bot2/gitcode/webhook
+# GitHub:  https://${NIPIO_HOST}/bot2/github/webhook
+```
+
+| | 生产 | Studio |
+| --- | --- | --- |
+| 推荐 Host | `bot2.${IP}.nip.io` | `bot2-studio.${IP}.nip.io` |
+| 共用 Host 时 path | `/bot2/...` | `/bot2-studio/...` |
+| Secret | 同一 `bot2-webhook` | 同一 `bot2-webhook` |
+
+### 8F. 平台侧 webhook（只绑**生产仓**）
+
+Secret 值与 Studio 相同（文件内容），**URL 用上面生产 Ingress**。
+
+**GitCode**（生产镜像仓，如 `openJiuwen/agent-core`）：
+
+| 项 | 值 |
+| --- | --- |
+| URL | `https://bot2.<IP>.nip.io/gitcode/webhook`（或 shared `/bot2/gitcode/webhook`） |
+| Secret | `cat /opt/prowx-secrets/gitcode-webhook-secret` |
+| 事件 | 评论 / Note（与 studio 一致，能触发评论变更即可） |
+
+**GitHub**（生产源仓，如 `openJiuwen-ai/agent-core`）：
+
+| 项 | 值 |
+| --- | --- |
+| URL | `https://bot2.<IP>.nip.io/github/webhook`（或 shared `/bot2/github/webhook`） |
+| Secret | `cat /opt/prowx-secrets/github-webhook-secret` |
+| Content type | `application/json` |
+| 事件 | **Issue comments**、**Pull request review comments**、**Pull request reviews**（submitted） |
+
+测试仓 webhook **继续指向 studio**，不要改成生产 URL。
+
+### 8G. 冒烟
+
+```bash
+kubectl -n prow logs -f deployment/bot2-ci-writeback | grep -E 'webhook|writeback|sync|audit'
+```
+
+在生产 GitHub PR / GitCode MR 互留人类评论，确认双向同步；或等 CodeArts 终态标签后确认 CI 回写。
 
 ---
 
@@ -276,8 +391,8 @@ kubectl -n prow get pods -l app=bot2-ci-writeback -w
 
 kubectl -n prow logs deployment/bot2-ci-writeback --tail=50
 # 期望：
-# [bot2] health server listening on http://0.0.0.0:8081/health
-# [bot2] poller started interval=60.0s
+# [bot2] webhook server listening …
+# [bot2] reconcile loop started …
 ```
 
 触发一次 Bot 1 同步并让 CodeArts 产出 `ci-successful` 或 `ci-failed` 后，观察：
@@ -312,34 +427,25 @@ kubectl -n prow exec deploy/bot2-ci-writeback -- \
 tar czf github-gitcode-pr-bot2.tgz shared GitCode-API bot2
 scp github-gitcode-pr-bot2.tgz root@111.119.247.215:/opt/
 
+# --- 生产 ---
 cd /opt/github-gitcode-pr-src
 sudo tar xzf /opt/github-gitcode-pr-bot2.tgz -C /opt/github-gitcode-pr-src
-
-export TAG="v2-$(date +%Y%m%d)"
-docker build -f bot2/Dockerfile -t bot2-ci-writeback:${TAG} .
-docker save bot2-ci-writeback:${TAG} | k3s ctr images import -
-export BOT2_IMAGE="bot2-ci-writeback:${TAG}"
+export BUILD_ID="v2-$(date +%Y%m%d-%H%M%S)"
+bash bot2/scripts/build-image.sh
+export BOT2_IMAGE="bot2-ci-writeback:${BUILD_ID}"
+docker save "${BOT2_IMAGE}" | sudo k3s ctr images import -
 sed "s|REPLACE_ME_IMAGE|${BOT2_IMAGE}|g" bot2/deploy/bot2-deploy.yaml | kubectl apply -f -
-kubectl -n prow rollout restart deployment/bot2-ci-writeback
 kubectl -n prow rollout status deployment/bot2-ci-writeback
 
-
-# 验证：镜像名必须带新 BUILD_ID
-kubectl -n prow get pod -l app=bot2-ci-writeback \
-  -o jsonpath='{.items[0].spec.containers[0].image}'; echo
-```
-
-```bash
+# --- Studio（若需要一并升级）---
 cd /opt/github-gitcode-pr-src-bot2-studio
 sudo tar xzf /opt/github-gitcode-pr-bot2.tgz -C /opt/github-gitcode-pr-src-bot2-studio
-
 export BUILD_ID="v2-$(date +%Y%m%d-%H%M%S)"
 bash bot2/scripts/build-image-studio.sh
 export BOT2_IMAGE="bot2-ci-writeback-studio:${BUILD_ID}"
 docker save "${BOT2_IMAGE}" | sudo k3s ctr images import -
 sed "s|REPLACE_ME_IMAGE|${BOT2_IMAGE}|g" \
   bot2/deploy/bot2-deploy-studio.yaml | kubectl apply -f -
-kubectl -n prow rollout restart deployment/bot2-ci-writeback-studio
 kubectl -n prow rollout status deployment/bot2-ci-writeback-studio
 ```
 
@@ -357,7 +463,7 @@ kubectl -n prow create configmap bot2-studio-env \
 kubectl -n prow rollout restart deployment/bot2-ci-writeback-studio
 ```
 
-**去重 / pending 状态**在 PVC `/data/bot2` 中，滚动升级不会丢失（只要不删 PVC）。
+**去重 / pending / 评论映射**在 PVC `/data/bot2`（studio：`/data/bot2-studio`）中，滚动升级不丢（勿删 PVC）。
 
 ---
 
@@ -373,12 +479,14 @@ Studio 默认跑 `serve`（Ingress 收双向 webhook + 低频 reconcile），用
 | 资源             | 生产                         | Studio                                           |
 | -------------- | -------------------------- | ------------------------------------------------ |
 | Deployment     | `bot2-ci-writeback`        | `bot2-ci-writeback-studio`                       |
-| CMD            | `poll`（镜像默认）               | `serve`（deploy YAML 覆盖）                          |
+| Ingress Host（推荐） | `bot2.${IP}.nip.io` | `bot2-studio.${IP}.nip.io` |
+| Ingress path（共用 Host） | `/bot2/...` | `/bot2-studio/...` |
+| CMD            | `serve`（deploy YAML）                  | `serve`（deploy YAML）                          |
 | PVC            | `bot2-data` → `/data/bot2` | `bot2-studio-data` → `/data/bot2-studio`         |
 | ConfigMap      | `bot2-env` ← `bot2.env`    | `bot2-studio-env` ← `bot2-studio.env`            |
-| Webhook Secret | （可选）                       | `bot2-studio-webhook`（keys: `gitcode`, `github`） |
+| Webhook Secret | **共用** `bot2-webhook`（keys: `gitcode`, `github`） | 同左 |
 | 健康检查端口         | 8081                       | 8084                                             |
-| Token Secret   | `bot2-*`                   | **复用同一套**                                        |
+| Token / App    | `bot2-gitcode-token` + `bot2-studio-github-app` | **复用同一套**                                        |
 
 
 
@@ -440,17 +548,29 @@ kubectl -n prow create secret generic bot2-studio-github-app \
 `installation-id` 与 `account` 二选一即可。重建 studio 镜像并 apply `bot2-deploy-studio.yaml` 后，日志应出现 `github auth=app app_id=...`。  
 同一 Secret 也会被 **Bot3**（`bot3-issue-sync`）挂载，无需再复制一份 PEM。
 
-### B. Webhook Secret
+### B. Webhook Secret（生产与 Studio **共用**）
+
+源文件（你已放好即可，勿提交 git）：
+
+- `/opt/prowx-secrets/gitcode-webhook-secret`
+- `/opt/prowx-secrets/github-webhook-secret`
 
 ```bash
-openssl rand -hex 24 | sudo tee /opt/prowx-secrets/bot2-studio-gitcode-webhook-secret
-openssl rand -hex 24 | sudo tee /opt/prowx-secrets/bot2-studio-github-webhook-secret
-
-kubectl -n prow create secret generic bot2-studio-webhook \
-  --from-literal=gitcode="$(tr -d '[:space:]' < /opt/prowx-secrets/bot2-studio-gitcode-webhook-secret)" \
-  --from-literal=github="$(tr -d '[:space:]' < /opt/prowx-secrets/bot2-studio-github-webhook-secret)" \
+kubectl -n prow create secret generic bot2-webhook \
+  --from-literal=gitcode="$(tr -d '[:space:]' < /opt/prowx-secrets/gitcode-webhook-secret)" \
+  --from-literal=github="$(tr -d '[:space:]' < /opt/prowx-secrets/github-webhook-secret)" \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
+
+`bot2-deploy.yaml` 与 `bot2-deploy-studio.yaml` 都从 Secret `bot2-webhook` 读 `GITCODE_WEBHOOK_SECRET` / `GITHUB_WEBHOOK_SECRET`。
+
+若以前建过 `bot2-studio-webhook`，可迁移后删掉旧 Secret（可选）：
+
+```bash
+kubectl -n prow delete secret bot2-studio-webhook --ignore-not-found
+```
+
+**注意：** Secret **值**可以共用，但 GitHub/GitCode 上的 webhook **URL 不能指向同一 Ingress 路径**——测试仓 → studio Ingress，生产仓 → 生产 bot2 Ingress，否则两边抢事件。
 
 
 
@@ -528,7 +648,7 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 | replicas              | **必须 1**                | **必须 1**               | **必须 1**        |
 | github/gitcode Secret | 需要                      | **复用**                 | **复用**          |
 | prow-config           | 可选                      | 可选                     | 可选              |
-| 对外 Ingress            | **必须**（GitCode Webhook） | **必须**（GitHub Webhook） | **默认不需要**       |
+| 对外 Ingress            | **必须**（GitCode Webhook） | **必须**（GitHub Webhook） | **必须**（与 studio 分路径） |
 | 持久化                   | PVC `bot0-data`         | PVC `bot1-data`        | PVC `bot2-data` |
 
 
@@ -541,10 +661,13 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 ## 13. 上线检查清单
 
 - [ ] `bot2-ci-writeback` Pod `1/1 Running`，`/health` 探针通过
-- [ ] PVC `bot2-data` 已绑定
-- [ ] 日志可见 `poller started`
+- [ ] PVC `bot2-data` 已绑定；Secret `bot2-webhook` 已创建
+- [ ] Ingress `bot2-webhook`（或 shared）已 apply；`curl https://bot2.<IP>.nip.io/health` 正常
+- [ ] 日志可见 `webhook server listening` / `reconcile loop started` / `github auth=app`
+- [ ] 生产仓 GitHub/GitCode webhook URL 指向**生产** Ingress（非 studio）
+- [ ] `BOT_MIRROR_MAP` 与 studio **无重叠**
 - [ ] Bot 1 已创建镜像 MR 且 CodeArts 产出终态 `ci-successful` / `ci-failed`
-- [ ] GitHub PR 出现 Bot 2 回写评论与标签
+- [ ] GitHub PR 出现 Bot 2 回写评论与标签；评论双向同步可用
 - [ ] 审计日志 `writeback_ok: true`；过期 push 时 `stale: true` 仍写回评论并 `cleaned_up: true`
 - [ ] （可选）`BOT2_ENABLE_CLEANUP=true` 时镜像 MR 已关闭
 

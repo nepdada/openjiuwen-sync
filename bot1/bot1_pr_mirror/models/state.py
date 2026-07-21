@@ -148,6 +148,7 @@ class PendingPR:
     updated_at: str
     github_user: str = ""
     pr_body: str = ""
+    cla_guidance_posted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -167,6 +168,7 @@ class PendingPR:
             "last_action": self.last_action,
             "queued_at": self.queued_at,
             "updated_at": self.updated_at,
+            "cla_guidance_posted": self.cla_guidance_posted,
         }
 
     @classmethod
@@ -188,6 +190,7 @@ class PendingPR:
             last_action=str(data.get("last_action") or ""),
             queued_at=str(data.get("queued_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
+            cla_guidance_posted=bool(data.get("cla_guidance_posted")),
         )
 
     def to_event(self) -> PullRequestEvent:

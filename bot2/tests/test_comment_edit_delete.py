@@ -33,6 +33,11 @@ def test_strip_reverse_github_wrapper() -> None:
     assert strip_reverse_github_wrapper(wrapped) == "plain text"
 
 
+def test_strip_reverse_github_wrapper_legacy_bracket_form() -> None:
+    legacy = "[@alice on GitHub]:\nci-pipeline\n\n<!-- bot2-github-comment-sync -->\n"
+    assert strip_reverse_github_wrapper(legacy) == "ci-pipeline"
+
+
 def test_strip_forward_writeback_wrapper() -> None:
     wrapped = format_writeback_comment(head_sha="abc123", body="#### 变更摘要\n\nhello", stale=False)
     assert strip_forward_writeback_wrapper(wrapped) == "#### 变更摘要\n\nhello"

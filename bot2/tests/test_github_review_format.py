@@ -11,7 +11,8 @@ def test_format_review_with_body_and_locations() -> None:
         body="Ok",
         locations=[("a.py", 3), ("b.md", 0)],
     )
-    assert "[@alice submitted a GitHub review]:" in body
+    assert "@alice submitted a GitHub review:" in body
+    assert "[@alice submitted a GitHub review]:" not in body
     assert "**State:** `COMMENTED`" in body
     assert "\nOk\n" in body
     assert "- `a.py:3`" in body

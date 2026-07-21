@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Sequence
 
+from shared.gitcode_comments.rules import is_command_only_comment
+
 REVERSE_META_START = "<!-- bot2-github-comment-sync -->"
 
 _DEFAULT_SUMMARY_MAX = 80
@@ -31,11 +33,21 @@ def format_github_to_gitcode_comment(
 
     Visible text comes first; the HTML marker is last so UIs that hide HTML
     comments still show the author line and body.
+
+    Command-only bodies (``/lgtm``, ``ci-pipeline``, …) are posted **bare** —
+    no attribution line and no reverse marker — so GitCode-side bots can parse
+    them. Forward denylist blocks those same bodies from syncing back to GitHub.
     """
+    if is_command_only_comment(body):
+        return (body or "").rstrip() + "\n"
+
     login = (author or "").strip() or "unknown"
     text = (body or "").rstrip()
+    # Avoid "[label]: …" — Markdown treats that as a reference-link definition
+    # and can hide the following line as a URL target.
     lines = [
-        f"[@{login} on GitHub]:",
+        f"@{login} on GitHub:",
+        "",
         text,
     ]
     if path:
@@ -67,7 +79,7 @@ def format_github_review_submission(
     login = (author or "").strip() or "unknown"
     state_text = (state or "").strip().upper() or "COMMENTED"
     lines = [
-        f"[@{login} submitted a GitHub review]:",
+        f"@{login} submitted a GitHub review:",
         f"**State:** `{state_text}`",
     ]
     text = (body or "").rstrip()
@@ -90,12 +102,26 @@ def format_github_review_submission(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _is_github_attribution_line(line: str) -> bool:
+    """True for current ``@user on GitHub:`` or legacy ``[@user on GitHub]:``."""
+    s = (line or "").strip()
+    if s.startswith(">"):
+        s = s[1:].strip()
+    if s.startswith("[@") and s.endswith(" on GitHub]:"):
+        return True
+    if s.startswith("@") and s.endswith(" on GitHub:"):
+        return True
+    return False
+
+
 def strip_reverse_github_wrapper(body: str) -> str:
     """Remove Bot2 reverse-sync wrapper from a GitCode note body for GitHub display."""
     text = (body or "").replace(REVERSE_META_START, "").strip()
     lines = text.splitlines()
-    if lines and lines[0].startswith("[@") and lines[0].endswith(" on GitHub]:"):
+    if lines and _is_github_attribution_line(lines[0]):
         lines = lines[1:]
+        while lines and not lines[0].strip():
+            lines.pop(0)
     # Drop trailing location / reply-fallback lines that Bot2 appended.
     while lines and not lines[-1].strip():
         lines.pop()

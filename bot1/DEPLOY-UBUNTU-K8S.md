@@ -84,20 +84,45 @@ cd /opt/github-gitcode-pr-src
 
 ## 4. 准备凭据
 
-若已在 `/opt/prowx-secrets` 建好 GitHub / GitCode Token，**只需补 Webhook Secret**：
-
 ```bash
 sudo mkdir -p /opt/prowx-secrets
 sudo chmod 700 /opt/prowx-secrets
 ```
 
 
-| 文件                          | Bot 1 用途                              |
-| --------------------------- | ------------------------------------- |
-| `github-token`              | GitHub API + `git fetch`              |
-| `gitcode-token`             | GitCode API + `git push`              |
-| （新建）`github-webhook-secret` | 与 GitHub Webhook 配置中的 Secret 一致，一行字符串 |
+| 文件                             | Bot 1 用途                                         |
+| ------------------------------ | ------------------------------------------------ |
+| `openjiuwen-mirror-bot.pem`    | **推荐** GitHub App 私钥（与 bot2/bot3 的 App **不同**）    |
+| `bot1-github-app-id` 等         | App ID / Installation ID（见下方）                      |
+| `github-token`                 | PAT **回退**（未配 App 时）；配了 App 可不需要                  |
+| `gitcode-token`                | GitCode API + `git push`                         |
+| `github-webhook-secret`        | 与 GitHub Webhook 配置中的 Secret 一致                  |
 
+
+### 4.1 GitHub App（推荐，替代 PAT）
+
+Bot 1 使用 **openjiuwen-mirror-bot** App，**不要**挂载 bot2/bot3 的 `bot2-studio-github-app` / `openjiuwen-ai-bot.pem`。
+
+**App 权限建议：** Contents = Read；Pull requests = Read&Write；Commit statuses（或 Checks）= Read；Metadata = Read。安装到映射的 GitHub org（如 `openJiuwen-ai`）。
+
+```bash
+# PEM 已在服务器：/opt/prowx-secrets/openjiuwen-mirror-bot.pem
+echo -n 'YOUR_APP_ID' | sudo tee /opt/prowx-secrets/bot1-github-app-id
+echo -n 'YOUR_INSTALLATION_ID' | sudo tee /opt/prowx-secrets/bot1-github-app-installation-id
+# 或不用 installation-id，改写 org：
+# echo -n 'openJiuwen-ai' | sudo tee /opt/prowx-secrets/bot1-github-app-account
+
+kubectl -n prow create secret generic bot1-github-app \
+  --from-literal=app-id="$(tr -d '[:space:]' < /opt/prowx-secrets/bot1-github-app-id)" \
+  --from-literal=installation-id="$(tr -d '[:space:]' < /opt/prowx-secrets/bot1-github-app-installation-id)" \
+  --from-literal=account=openJiuwen-ai \
+  --from-file=private-key.pem=/opt/prowx-secrets/openjiuwen-mirror-bot.pem \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+`installation-id` 与 `account` 二选一即可。启动日志应出现 `github auth=app app_id=... (openjiuwen-mirror-bot; not bot2/bot3 App)`。
+
+### 4.2 Webhook Secret
 
 ```bash
 sudo nano /opt/prowx-secrets/github-webhook-secret
@@ -176,13 +201,16 @@ cd /opt/github-gitcode-pr-src
 # 7.1 命名空间（与 Bot 0 / Bot 2 共用 prow）
 kubectl create namespace prow --dry-run=client -o yaml | kubectl apply -f -
 
-# 7.2 Token Secret（若已存在可跳过）
-kubectl -n prow create secret generic github-token \
+# 7.2 Token Secret（若已存在可跳过；配了 App 后 github PAT 可选）
+kubectl -n prow create secret generic bot1-github-token \
   --from-file=token=/opt/prowx-secrets/github-token \
   --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n prow create secret generic gitcode-token \
+kubectl -n prow create secret generic bot1-gitcode-token \
   --from-file=token=/opt/prowx-secrets/gitcode-token \
   --dry-run=client -o yaml | kubectl apply -f -
+
+# 7.2b GitHub App Secret（推荐；见 §4.1，PEM=openjiuwen-mirror-bot.pem）
+# kubectl -n prow create secret generic bot1-github-app ...
 
 # 7.3 Webhook Secret
 kubectl -n prow create secret generic bot1-webhook \
@@ -438,7 +466,7 @@ kubectl -n prow rollout restart deployment/bot1-pr-mirror
 
 ## 11.1 Studio / 测试仓第二实例（可选）
 
-与 Bot 0 / Bot 2 studio 同模式：单独 Deployment / ConfigMap / Ingress，**复用** `bot1-github-token` / `bot1-gitcode-token` / `bot1-gitcode-branch-token` / `bot1-webhook`，以及 **同一块 PVC `bot1-data`**（`/data/bot1/bot1-state.json`）。用窄的 `BOT_MIRROR_MAP` 只盯测试仓。生产 bot1 与 studio **不得**映射同一仓，否则会重复建镜像 MR，并可能在整文件 state 上互相覆盖写入。
+与 Bot 0 / Bot 2 studio 同模式：单独 Deployment / ConfigMap / Ingress，**复用** `bot1-github-app`（openjiuwen-mirror-bot）/ 可选 PAT / GitCode tokens / `bot1-webhook`，以及 **同一块 PVC `bot1-data`**（`/data/bot1/bot1-state.json`）。用窄的 `BOT_MIRROR_MAP` 只盯测试仓。生产 bot1 与 studio **不得**映射同一仓，否则会重复建镜像 MR，并可能在整文件 state 上互相覆盖写入。
 
 
 | 资源             | 生产                         | Studio                                         |

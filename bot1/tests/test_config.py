@@ -2,8 +2,23 @@ import os
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from bot1_pr_mirror.config import load_config
 from shared.config.mirror_map import MirrorTarget
+
+
+@pytest.fixture(autouse=True)
+def _clear_github_app_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid host GITHUB_APP_* leaking into PAT-focused config tests."""
+    for name in (
+        "GITHUB_APP_ID",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_FILE",
+        "GITHUB_APP_INSTALLATION_ID",
+        "GITHUB_APP_ACCOUNT",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def test_bot1_data_dir_sets_state_and_git_paths(tmp_path: Path, monkeypatch) -> None:
@@ -113,3 +128,62 @@ def test_github_api_retry_settings_from_env(tmp_path: Path, monkeypatch) -> None
 
     assert config.github_api_timeout_seconds == 45.0
     assert config.github_api_retry_attempts == 5
+
+
+def test_load_config_prefers_github_app_over_pat(tmp_path: Path, monkeypatch) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pem_path = tmp_path / "mirror-bot.pem"
+    pem_path.write_text(pem, encoding="utf-8")
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("GITHUB_APP_ID", "991122")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_FILE", str(pem_path))
+    monkeypatch.setenv("GITHUB_APP_INSTALLATION_ID", "7788")
+    monkeypatch.setenv("GITCODE_ACCESS_TOKEN", "gc")
+    monkeypatch.setenv("GITCODE_OWNER", "org")
+    monkeypatch.setenv("GITCODE_REPO", "repo")
+
+    config = load_config(env_dir=tmp_path)
+
+    assert config.uses_github_app is True
+    assert config.github_app is not None
+    assert config.github_app.app_id == "991122"
+    assert config.github_app.installation_id == "7788"
+    assert config.github_token == ""
+
+
+def test_load_config_falls_back_to_pat_without_app(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("GITHUB_APP_ID", raising=False)
+    monkeypatch.delenv("GITHUB_APP_PRIVATE_KEY", raising=False)
+    monkeypatch.delenv("GITHUB_APP_PRIVATE_KEY_FILE", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-pat")
+    monkeypatch.setenv("GITCODE_ACCESS_TOKEN", "gc")
+    monkeypatch.setenv("GITCODE_OWNER", "org")
+    monkeypatch.setenv("GITCODE_REPO", "repo")
+
+    config = load_config(env_dir=tmp_path)
+
+    assert config.uses_github_app is False
+    assert config.github_app is None
+    assert config.github_token == "gh-pat"
+
+
+def test_load_config_requires_github_auth(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("GITHUB_APP_ID", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("GITCODE_ACCESS_TOKEN", "gc")
+    monkeypatch.setenv("GITCODE_OWNER", "org")
+    monkeypatch.setenv("GITCODE_REPO", "repo")
+
+    with pytest.raises(ValueError, match="GitHub auth required"):
+        load_config(env_dir=tmp_path)

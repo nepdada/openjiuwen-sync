@@ -228,8 +228,8 @@ def normalize_webhook_path(path: str) -> str:
 def classify_webhook_path(path: str) -> Optional[str]:
     """Return ``gitcode``, ``github``, ``health``, or None.
 
-    Accepts both root paths and prefixed studio paths, e.g.
-    ``/bot2-studio/gitcode/webhook`` / ``/bot2-studio/github/webhook``.
+    Accepts root paths and prefixed paths, e.g.
+    ``/bot2/gitcode/webhook``, ``/bot2-studio/github/webhook``.
     """
     normalized = normalize_webhook_path(path)
     if normalized in {"/", "/health", "/healthz"} or normalized.endswith("/health"):
