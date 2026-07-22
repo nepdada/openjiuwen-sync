@@ -14,6 +14,7 @@ from gitcode_api._exceptions import GitCodeHTTPStatusError
 from bot0_gitcode_sync.comment_sync.enqueue import enqueue_comment_sync_job_safe
 from bot0_gitcode_sync.config import Bot0Config
 from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
+from bot0_gitcode_sync.github_auth import resolve_github_token
 from bot0_gitcode_sync.github_client import MERGE_COMMENT_BODY, GitHubSyncClient
 from bot0_gitcode_sync.metadata import GitHubMirrorRef, parse_github_mirror_ref
 from bot0_gitcode_sync.models.events import MergeEvent
@@ -31,7 +32,7 @@ class MergeEventHandler:
         self._config = config
         self._store = store
         self._gitcode = GitCode(api_key=config.gitcode_token)
-        self._github = GitHubSyncClient(config.github_token)
+        self._github = GitHubSyncClient(lambda: resolve_github_token(config))
 
     def close(self) -> None:
         self._gitcode.close()
@@ -195,7 +196,10 @@ class MergeEventHandler:
         workdir = self._repo_workdir(event.gitcode_owner, event.gitcode_repo)
         syncer = GitCodeToGitHubSync(
             workdir=workdir,
-            github_remote_url=self._config.github_remote_url(github_repo),
+            github_remote_url=self._config.github_remote_url(
+                github_repo,
+                token=resolve_github_token(self._config),
+            ),
             gitcode_remote_url=self._config.gitcode_remote_url(target),
         )
 

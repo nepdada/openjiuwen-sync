@@ -15,6 +15,7 @@ from bot0_gitcode_sync.comment_sync.format import (
     format_sync_comment,
 )
 from bot0_gitcode_sync.config import Bot0Config
+from bot0_gitcode_sync.github_auth import resolve_github_token
 from bot0_gitcode_sync.github_client import GitHubSyncClient
 from bot0_gitcode_sync.state.store import (
     COMMENT_SYNC_STATUS_DONE,
@@ -75,7 +76,7 @@ class CommentSyncWorker:
 
         processed = 0
         with GitCode(api_key=self._config.gitcode_token) as gitcode, GitHubSyncClient(
-            self._config.github_token,
+            lambda: resolve_github_token(self._config),
         ) as github:
             for job in jobs:
                 try:

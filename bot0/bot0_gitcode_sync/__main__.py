@@ -24,14 +24,21 @@ def _handler_factory(config: Bot0Config) -> MergeEventHandler:
 
 
 def _log_startup_config(config: Bot0Config) -> None:
-    fork_token_separate = config.github_fork_token != config.github_token
+    if config.uses_github_app and config.github_app is not None:
+        log(
+            "bot0",
+            f"github auth=app app_id={config.github_app.app_id} "
+            f"(openjiuwen-release-bot)",
+        )
+    else:
+        log("bot0", "github auth=pat")
     log(
         "bot0",
         "startup config "
         f"export_gitcode_native_pr={config.export_gitcode_native_pr} "
         f"delete_exported_branch_after_merge={config.delete_exported_branch_after_merge} "
         f"comment_sync_enabled={config.comment_sync_enabled} "
-        f"github_fork_token_separate={fork_token_separate} "
+        f"github_fork_token_separate={config.github_fork_token_configured} "
         f"comment_sync_transport_filters={config.comment_sync_transport_filters}",
     )
 

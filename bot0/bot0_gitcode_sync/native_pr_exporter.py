@@ -15,6 +15,7 @@ from gitcode_api._exceptions import GitCodeHTTPStatusError
 
 from bot0_gitcode_sync.config import Bot0Config
 from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
+from bot0_gitcode_sync.github_auth import resolve_github_token
 from bot0_gitcode_sync.github_client import (
     GITCODE_MIRROR_LABEL,
     GitHubSyncClient,
@@ -261,7 +262,16 @@ class NativePrExporter:
         self._github_fork: GitHubSyncClient | None = None
 
     def _github_fork_client(self) -> GitHubSyncClient:
-        if self._config.github_fork_token == self._config.github_token:
+        if not self._config.github_fork_token:
+            # no fork credentials; callers should already guard, but avoid App token
+            raise ValueError(
+                "GITHUB_FORK_TOKEN is required for fork-repo operations when using GitHub App"
+            )
+        if (
+            not self._config.github_fork_token_configured
+            and self._config.github_fork_token == self._config.github_token
+            and self._config.github_token
+        ):
             return self._github
         if self._github_fork is None:
             self._github_fork = GitHubSyncClient(self._config.github_fork_token)
@@ -640,7 +650,10 @@ class NativePrExporter:
     ) -> None:
         syncer = GitCodeToGitHubSync(
             workdir=workdir,
-            github_remote_url=self._config.github_remote_url(github_repo),
+            github_remote_url=self._config.github_remote_url(
+                github_repo,
+                token=resolve_github_token(self._config),
+            ),
             gitcode_remote_url=self._config.gitcode_remote_url(target),
             github_fork_remote_url=self._config.github_fork_remote_url(github_fork_repo),
         )
