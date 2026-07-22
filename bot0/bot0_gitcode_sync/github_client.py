@@ -13,11 +13,7 @@ TokenProvider = Callable[[], str]
 _MERGE_FALLBACK_STATUS = frozenset({405, 422})
 
 
-MERGE_COMMENT_BODY = """🤖 This repository uses GitCode as the source of truth.
-
-The corresponding GitCode Pull Request has been merged successfully.
-
-The latest code has already been synchronized from GitCode to GitHub."""
+MERGE_COMMENT_BODY = """🤖 This pull request has been merged, and the target branch is up to date."""
 
 GITCODE_MIRROR_LABEL = "check-successful"
 
@@ -244,11 +240,22 @@ class GitHubSyncClient:
         body: str,
         head: str,
         base: str,
+        maintainer_can_modify: bool = False,
     ) -> int:
+        # Cross-fork PRs default to granting upstream maintainers write on the
+        # fork head ("fork_collab"). A GitHub App installed only on the upstream
+        # org cannot grant that on a personal fork → 422 fork_collab. Bot0 export
+        # always creates openJiuwen-ai ← openjiuwenai/... PRs, so leave it off.
         owner, repo = self.split_repo(github_repo)
         response = self._http.post(
             f"/repos/{owner}/{repo}/pulls",
-            json={"title": title, "head": head, "body": body, "base": base},
+            json={
+                "title": title,
+                "head": head,
+                "body": body,
+                "base": base,
+                "maintainer_can_modify": maintainer_can_modify,
+            },
         )
         if response.status_code == 422:
             detail = self._pull_create_error_detail(response)

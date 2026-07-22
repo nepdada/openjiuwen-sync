@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol
 
 from bot2_ci_writeback.models.reverse import GitHubPRComment, ReverseWritebackResult
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
 from bot2_ci_writeback.writeback.gitcode_discussion_reply import (
     extract_created_comment_note_id,
     is_numeric_note_id,
@@ -78,9 +79,15 @@ class GitCodeWritebackService:
         client: GitCodeCommentClient,
         *,
         reply_poster: Optional[ReplyPoster] = None,
+        issue_index: Optional[Bot3IssueIndex] = None,
+        pr_index: Optional[Bot1PrIndex] = None,
+        github_repo: str = "",
     ) -> None:
         self._client = client
         self._reply_poster = reply_poster
+        self._issue_index = issue_index
+        self._pr_index = pr_index
+        self._github_repo = (github_repo or "").strip()
 
     def _build_body(
         self,
@@ -97,6 +104,9 @@ class GitCodeWritebackService:
             reply_to_summary=parent.summary if include_reply_meta else "",
             path=comment.path if include_location and comment.is_review else "",
             line=comment.line if include_location and comment.is_review else 0,
+            github_repo=self._github_repo,
+            issue_index=self._issue_index,
+            pr_index=self._pr_index,
         )
 
     def _normalize_note_id(

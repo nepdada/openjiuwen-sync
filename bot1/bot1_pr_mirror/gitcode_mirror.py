@@ -10,6 +10,12 @@ from typing import Optional
 from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeAPIError
 
+from bot1_pr_mirror.issue_links import (
+    append_gitcode_issue_links,
+    body_has_gitcode_issue_reference,
+    list_managed_gitcode_issue_numbers,
+    remove_gitcode_issue_links,
+)
 from bot1_pr_mirror.metadata import build_mirror_body, build_mirror_meta_sync_comment, parse_mirror_body
 from bot1_pr_mirror.naming import mirror_pr_title
 from shared.logging.console import log
@@ -253,8 +259,10 @@ class GitCodeMirrorService:
         github_pr_title: str,
         github_pr_url: str,
         github_user: str = "",
+        linked_gitcode_issues: Optional[list[int]] = None,
     ) -> tuple[str, str]:
         extra_parts = [part for part in (github_pr_title, github_pr_url) if part and part.strip()]
+        extra = "GitHub PR: " + " — ".join(extra_parts) if extra_parts else ""
         body = build_mirror_body(
             github_pr=github_pr,
             head_repo=head_repo,
@@ -264,8 +272,9 @@ class GitCodeMirrorService:
             base_ref=base_ref,
             base_sha=base_sha,
             github_user=github_user,
-            extra="GitHub PR: " + " — ".join(extra_parts) if extra_parts else "",
+            extra=extra,
         )
+        # Issue links are applied by ensure_issue_links (body markdown sync).
         title = mirror_pr_title(
             github_repo=base_repo,
             github_pr=github_pr,
@@ -378,6 +387,7 @@ class GitCodeMirrorService:
         github_pr_title: str,
         github_pr_url: str,
         github_user: str = "",
+        linked_gitcode_issues: Optional[list[int]] = None,
     ) -> bool:
         _, body = self._mirror_pr_fields(
             mirror_branch=mirror_branch,
@@ -391,6 +401,7 @@ class GitCodeMirrorService:
             github_pr_title=github_pr_title,
             github_pr_url=github_pr_url,
             github_user=github_user,
+            linked_gitcode_issues=linked_gitcode_issues,
         )
         write_client = self._mr_write_client()
         ok = self._refresh_mirror_description(
@@ -417,6 +428,123 @@ class GitCodeMirrorService:
             mirror_body=body,
             head_sha=head_sha,
         )
+
+    def list_linked_issue_numbers(self, pr_number: int) -> list[int]:
+        write_client = self._mr_write_client()
+        try:
+            issues = write_client.pulls.list_issues(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+        except GitCodeAPIError as exc:
+            log("bot1", f"list linked issues for PR #{pr_number} failed: {exc}")
+            return []
+        numbers: list[int] = []
+        seen: set[int] = set()
+        for issue in issues or []:
+            raw = getattr(issue, "number", None)
+            if raw is None and isinstance(issue, Mapping):
+                raw = issue.get("number")
+            try:
+                number = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if number in seen:
+                continue
+            seen.add(number)
+            numbers.append(number)
+        return numbers
+
+    def ensure_issue_links(self, pr_number: int, issue_numbers: list[int]) -> list[int]:
+        """Sync GitCode issue links in the MR body to exactly ``issue_numbers``.
+
+        Adds labeled markdown URLs for missing numbers and removes bot-managed
+        link lines for numbers that are no longer wanted.
+
+        Returns the deduped wanted list (empty when all links should be cleared).
+        """
+        wanted: list[int] = []
+        seen: set[int] = set()
+        for raw in issue_numbers:
+            try:
+                number = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if number <= 0 or number in seen:
+                continue
+            seen.add(number)
+            wanted.append(number)
+
+        write_client = self._mr_write_client()
+        try:
+            current = self._fetch_mirror_description(write_client, pr_number)
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"fetch mirror PR #{pr_number} body for issue links failed: {exc}",
+            )
+            current = ""
+
+        updated = current
+        managed_present = list_managed_gitcode_issue_numbers(
+            updated, owner=self._mr_owner, repo=self._mr_repo
+        )
+        to_remove = [n for n in managed_present if n not in seen]
+        if to_remove:
+            updated = remove_gitcode_issue_links(
+                updated,
+                to_remove,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+
+        to_add = [
+            n
+            for n in wanted
+            if not body_has_gitcode_issue_reference(
+                updated, n, owner=self._mr_owner, repo=self._mr_repo
+            )
+        ]
+        if to_add:
+            updated = append_gitcode_issue_links(
+                updated,
+                to_add,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+
+        if updated != current:
+            try:
+                write_client.pulls.update(
+                    number=pr_number,
+                    owner=self._mr_owner,
+                    repo=self._mr_repo,
+                    body=updated,
+                )
+            except GitCodeAPIError as exc:
+                log(
+                    "bot1",
+                    f"issue-link body update failed on PR #{pr_number}: {exc}",
+                )
+                still = set(
+                    list_managed_gitcode_issue_numbers(
+                        current, owner=self._mr_owner, repo=self._mr_repo
+                    )
+                )
+                return [n for n in wanted if n in still]
+            if to_remove:
+                log(
+                    "bot1",
+                    f"removed GitCode issue links {to_remove} on mirror PR #{pr_number}",
+                )
+            if to_add:
+                log(
+                    "bot1",
+                    f"appended GitCode issue links {to_add} on mirror PR #{pr_number}",
+                )
+
+        return list(wanted)
 
     def _tester_logins(self) -> list[str]:
         if self._tester_logins_cache:
@@ -486,6 +614,7 @@ class GitCodeMirrorService:
         github_pr_title: str,
         github_pr_url: str,
         github_user: str = "",
+        linked_gitcode_issues: Optional[list[int]] = None,
     ) -> int:
         title, body = self._mirror_pr_fields(
             mirror_branch=mirror_branch,
@@ -499,6 +628,7 @@ class GitCodeMirrorService:
             github_pr_title=github_pr_title,
             github_pr_url=github_pr_url,
             github_user=github_user,
+            linked_gitcode_issues=linked_gitcode_issues,
         )
         head = mirror_branch
         fork_path = None

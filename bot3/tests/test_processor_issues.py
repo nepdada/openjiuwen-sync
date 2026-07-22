@@ -439,13 +439,33 @@ def test_ambiguous_map_skips_without_creating(
             ),
         }
     )
-    processor = IssueSyncProcessor(
-        ambiguous, StateStore(tmp_path / "state.json"), fake_gh
-    )
+    state = StateStore(tmp_path / "state.json")
+    processor = IssueSyncProcessor(ambiguous, state, fake_gh)
+    event = opened_event(delivery_id="d-ambiguous-1")
 
-    assert processor.process(opened_event()) == "ambiguous"
+    assert processor.process(event) == "ambiguous"
     assert fake_gh.created == []
     assert "action=ambiguous" in capsys.readouterr().out
+    assert state.seen_delivery("d-ambiguous-1") is False
+
+
+def test_unmapped_gitcode_repo_does_not_consume_delivery(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    unmapped = Bot3Config(
+        **{
+            **cfg.__dict__,
+            "mirror_map": MirrorMap(
+                entries={"gh/other": MirrorTarget("gc", "other")}
+            ),
+        }
+    )
+    state = StateStore(tmp_path / "state.json")
+    event = opened_event(delivery_id="d-gc-unmapped-1")
+
+    assert IssueSyncProcessor(unmapped, state, fake_gh).process(event) == "unmapped"
+    assert fake_gh.created == []
+    assert state.seen_delivery("d-gc-unmapped-1") is False
 
 
 def test_second_open_recovers_metadata_without_creating(

@@ -4,19 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Protocol
+from typing import Optional, Protocol
 
 from bot2_ci_writeback.state.store import StateStore
 from bot2_ci_writeback.sync.comment_hash import hash_comment_body
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex, format_github_forward_comment
 from bot2_ci_writeback.writeback.github_comment_format import (
     format_github_to_gitcode_comment,
     strip_reverse_github_wrapper,
 )
 from bot2_ci_writeback.writeback.gitcode_writeback import GitCodeWritebackService
-from shared.gitcode_comments.format import (
-    format_writeback_comment,
-    strip_forward_writeback_wrapper,
-)
+from shared.gitcode_comments.format import strip_forward_writeback_wrapper
 from shared.logging.console import log
 
 
@@ -50,10 +48,14 @@ class CommentEditDeleteSync:
         *,
         github: _GitHubEditClient,
         gitcode_writeback: GitCodeWritebackService,
+        issue_index: Optional[Bot3IssueIndex] = None,
+        pr_index: Optional[Bot1PrIndex] = None,
     ) -> None:
         self._store = store
         self._github = github
         self._gitcode = gitcode_writeback
+        self._issue_index = issue_index
+        self._pr_index = pr_index
 
     def apply_github_edit_to_gitcode(
         self,
@@ -65,6 +67,7 @@ class CommentEditDeleteSync:
         github_comment_id: int,
         author: str,
         body: str,
+        github_repo: str = "",
     ) -> EditDeleteResult:
         gc_id = self._store.find_gitcode_id_for_github_comment(sync_key, github_comment_id)
         if not gc_id:
@@ -84,7 +87,13 @@ class CommentEditDeleteSync:
             self._store.get_gitcode_comment_id_from_github(sync_key, github_comment_id) is not None
         )
         if originated_from_github:
-            outbound = format_github_to_gitcode_comment(author=author, body=body)
+            outbound = format_github_to_gitcode_comment(
+                author=author,
+                body=body,
+                github_repo=github_repo,
+                issue_index=self._issue_index,
+                pr_index=self._pr_index,
+            )
         else:
             # Forward-mirrored GitCode-native comment: restore plain body, never reverse-wrap.
             outbound = strip_forward_writeback_wrapper(body)
@@ -179,10 +188,12 @@ class CommentEditDeleteSync:
         if originated_from_github:
             outbound = strip_reverse_github_wrapper(body)
         else:
-            outbound = format_writeback_comment(
+            outbound = format_github_forward_comment(
                 head_sha=head_sha or "unknown",
                 body=body,
                 stale=stale,
+                github_repo=github_repo,
+                issue_index=self._issue_index,
             )
         outbound_hash = hash_comment_body(outbound)
         meta = self._store.get_comment_sync_meta(sync_key, "gc", gitcode_comment_id)

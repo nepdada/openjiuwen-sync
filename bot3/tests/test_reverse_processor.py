@@ -296,14 +296,35 @@ def test_identity_metadata_is_rewritten_before_optional_field_enrichment(
 
 def test_unmapped_github_repo_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:
     gitcode = FakeGitCode()
+    state = StateStore(tmp_path / "state.json")
+    event = opened_event(github_repo="gh/unmapped", delivery_id="d-unmapped-1")
+
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(event) == "skipped"
+    assert gitcode.created == []
+    # Shared state with studio/prod: do not consume delivery for unmapped repos.
+    assert state.seen_delivery("d-unmapped-1") is False
+
+
+def test_unmapped_delivery_can_be_handled_by_mapped_instance(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    event = opened_event(github_repo="gh/repo", delivery_id="d-shared-1")
+
+    unmapped_cfg = replace(
+        cfg,
+        mirror_map=MirrorMap(entries={"gh/other": MirrorTarget("gc", "other")}),
+    )
 
     assert (
-        ReverseIssueSyncProcessor(
-            cfg, StateStore(tmp_path / "state.json"), gitcode
-        ).process(opened_event(github_repo="gh/unmapped"))
+        ReverseIssueSyncProcessor(unmapped_cfg, state, gitcode).process(event)
         == "skipped"
     )
-    assert gitcode.created == []
+    assert state.seen_delivery("d-shared-1") is False
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(event) == "created"
+    assert state.seen_delivery("d-shared-1") is True
+    assert len(gitcode.created) == 1
 
 
 def test_human_issue_edit_updates_body_and_fields(

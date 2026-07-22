@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import httpx
 
+from bot1_pr_mirror.issue_links import parse_closing_issue_numbers_from_body
 from shared.utils.sha import normalize_sha
 
 CI_RUNNING_LABEL = "ci-running"
@@ -126,6 +127,76 @@ class GitHubPRClient:
         )
         response.raise_for_status()
         return response.json()
+
+    def list_closing_issue_numbers(
+        self,
+        owner: str,
+        repo: str,
+        number: int,
+        *,
+        pr_body: Optional[str] = None,
+    ) -> list[int]:
+        """Return issue numbers linked for auto-close (GraphQL, body keyword fallback)."""
+        numbers = self._closing_issue_numbers_graphql(owner, repo, number)
+        if numbers:
+            return numbers
+        body = pr_body
+        if body is None:
+            try:
+                pr = self.get_pull_request(owner, repo, number)
+            except httpx.HTTPError:
+                return []
+            body = str(pr.get("body") or "")
+        return parse_closing_issue_numbers_from_body(body)
+
+    def _closing_issue_numbers_graphql(self, owner: str, repo: str, number: int) -> list[int]:
+        query = """
+        query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              closingIssuesReferences(first: 50) {
+                nodes { number }
+              }
+            }
+          }
+        }
+        """
+        try:
+            response = self._http.post(
+                "/graphql",
+                json={
+                    "query": query,
+                    "variables": {"owner": owner, "name": repo, "number": int(number)},
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPError:
+            return []
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return []
+        try:
+            nodes = (
+                payload["data"]["repository"]["pullRequest"]["closingIssuesReferences"]["nodes"]
+            )
+        except (KeyError, TypeError):
+            return []
+        if not isinstance(nodes, list):
+            return []
+        seen: set[int] = set()
+        numbers: list[int] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            try:
+                issue_number = int(node.get("number"))
+            except (TypeError, ValueError):
+                continue
+            if issue_number in seen:
+                continue
+            seen.add(issue_number)
+            numbers.append(issue_number)
+        return numbers
 
     @staticmethod
     def pr_has_label(pr: dict, label: str) -> bool:

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
+from bot2_ci_writeback.sync.issue_links import rewrite_github_issue_refs
 from shared.gitcode_comments.rules import is_command_only_comment
+
+if TYPE_CHECKING:
+    from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
 
 REVERSE_META_START = "<!-- bot2-github-comment-sync -->"
 
@@ -28,6 +32,9 @@ def format_github_to_gitcode_comment(
     reply_to_summary: str = "",
     path: str = "",
     line: int = 0,
+    github_repo: str = "",
+    issue_index: Optional["Bot3IssueIndex"] = None,
+    pr_index: Optional["Bot1PrIndex"] = None,
 ) -> str:
     """Build a GitCode comment body for a mirrored GitHub comment.
 
@@ -37,12 +44,20 @@ def format_github_to_gitcode_comment(
     Command-only bodies (``/lgtm``, ``ci-pipeline``, …) are posted **bare** —
     no attribution line and no reverse marker — so GitCode-side bots can parse
     them. Forward denylist blocks those same bodies from syncing back to GitHub.
+
+    Mapped GitHub ``#N`` refs become GitCode links (Bot3 issue first, then Bot1
+    PR→MR); unmapped refs stay unchanged.
     """
     if is_command_only_comment(body):
         return (body or "").rstrip() + "\n"
 
     login = (author or "").strip() or "unknown"
-    text = (body or "").rstrip()
+    text = rewrite_github_issue_refs(
+        (body or "").rstrip(),
+        github_repo=github_repo,
+        lookup=None if issue_index is None else issue_index.lookup_by_github,
+        pr_lookup=None if pr_index is None else pr_index.lookup,
+    )
     # Avoid "[label]: …" — Markdown treats that as a reference-link definition
     # and can hide the following line as a URL target.
     lines = [
@@ -70,6 +85,9 @@ def format_github_review_submission(
     state: str,
     body: str = "",
     locations: Sequence[tuple[str, int]] = (),
+    github_repo: str = "",
+    issue_index: Optional["Bot3IssueIndex"] = None,
+    pr_index: Optional["Bot1PrIndex"] = None,
 ) -> str:
     """Build a GitCode conversation note for a GitHub review submission.
 
@@ -82,7 +100,12 @@ def format_github_review_submission(
         f"@{login} submitted a GitHub review:",
         f"**State:** `{state_text}`",
     ]
-    text = (body or "").rstrip()
+    text = rewrite_github_issue_refs(
+        (body or "").rstrip(),
+        github_repo=github_repo,
+        lookup=None if issue_index is None else issue_index.lookup_by_github,
+        pr_lookup=None if pr_index is None else pr_index.lookup,
+    )
     if text:
         lines.append("")
         lines.append(text)

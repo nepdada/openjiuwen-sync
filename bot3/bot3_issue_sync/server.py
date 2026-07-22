@@ -113,7 +113,7 @@ def start_server(
                 return
             try:
                 action = processor.process(event)
-            except (AttributeError, TypeError, ValueError) as exc:
+            except Exception as exc:  # noqa: BLE001 - keep webhook thread alive
                 log("bot3", f"action=skipped webhook processing error={exc}")
                 action = "skipped"
             self._write_json({"ok": action != "skipped", "action": action})
@@ -139,7 +139,7 @@ def start_server(
                 return
             try:
                 action = reverse_processor.process(event)
-            except (AttributeError, TypeError, ValueError) as exc:
+            except Exception as exc:  # noqa: BLE001 - keep webhook thread alive
                 log("bot3", f"action=skipped GitHub webhook processing error={exc}")
                 action = "skipped"
             self._write_json({"ok": action != "skipped", "action": action})

@@ -14,6 +14,7 @@ from bot2_ci_writeback.scanner.github_comment_scanner import (
     should_sync_github_comment,
 )
 from bot2_ci_writeback.state.store import StateStore
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
 from bot2_ci_writeback.sync.review_submission import ReviewSubmissionSync
 from bot2_ci_writeback.writeback.gitcode_writeback import (
     GitCodeWritebackService,
@@ -31,11 +32,15 @@ class ReverseCommentSync:
         gitcode_writeback: GitCodeWritebackService,
         *,
         extra_bot_logins: frozenset[str] = frozenset(),
+        issue_index: Optional[Bot3IssueIndex] = None,
+        pr_index: Optional[Bot1PrIndex] = None,
     ) -> None:
         self._store = store
         self._github = github
         self._writeback = gitcode_writeback
         self._extra_bot_logins = extra_bot_logins
+        self._issue_index = issue_index
+        self._pr_index = pr_index
 
     def list_comments(self, github_repo: str, github_pr: int) -> list[GitHubPRComment]:
         comments: list[GitHubPRComment] = []
@@ -146,6 +151,9 @@ class ReverseCommentSync:
                 outbound = format_github_to_gitcode_comment(
                     author=comment.author,
                     body=comment.body,
+                    github_repo=github_repo,
+                    issue_index=self._issue_index,
+                    pr_index=self._pr_index,
                 )
                 self._store.set_comment_sync_meta(
                     sync_key,
@@ -197,6 +205,8 @@ class ReverseCommentSync:
             self._github,
             self._writeback,
             extra_bot_logins=self._extra_bot_logins,
+            issue_index=self._issue_index,
+            pr_index=self._pr_index,
         )
         results.extend(
             review_sync.sync_reviews(

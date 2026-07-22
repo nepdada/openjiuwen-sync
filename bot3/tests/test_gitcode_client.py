@@ -66,6 +66,24 @@ def test_create_issue_posts_owner_path_and_repo_body() -> None:
     }
 
 
+def test_update_issue_maps_state_to_gitcode_state_event() -> None:
+    """GitCode rejects state_event=closed/open; it requires close/reopen."""
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"number": 15, "state": "closed"})
+
+    client = _client(httpx.MockTransport(handler))
+    client.update_issue("openJiuwen/test-sync", 15, state="closed")
+    client.update_issue("openJiuwen/test-sync", 15, state="open")
+
+    assert bodies[0]["state_event"] == "close"
+    assert bodies[0]["state"] == "close"
+    assert bodies[1]["state_event"] == "reopen"
+    assert bodies[1]["state"] == "reopen"
+
+
 def test_list_issue_types_includes_unused_catalog_types() -> None:
     """Types configured on the project but never used on an issue must still resolve."""
 

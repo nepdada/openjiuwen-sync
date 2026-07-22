@@ -9,7 +9,7 @@ import httpx
 
 from bot2_ci_writeback.models.ci_state import CIStatus
 from bot2_ci_writeback.models.writeback import WritebackPayload, WritebackResult
-from bot2_ci_writeback.writeback.comment import format_writeback_comment
+from bot2_ci_writeback.sync.issue_links import Bot3IssueIndex, format_github_forward_comment
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from bot2_ci_writeback.writeback.review_anchor import (
     is_unresolved_line_error,
@@ -39,10 +39,12 @@ class GitHubWritebackService:
         *,
         enable_check_run: bool = False,
         retry_attempts: int = 3,
+        issue_index: Optional[Bot3IssueIndex] = None,
     ) -> None:
         self._client = client
         self._enable_check_run = enable_check_run
         self._retry_attempts = retry_attempts
+        self._issue_index = issue_index
 
     def sync_labels(
         self,
@@ -176,10 +178,12 @@ class GitHubWritebackService:
             if not payload.comment_body.strip():
                 raise ValueError("CI comment body is empty; refusing to write back")
 
-            comment_body = format_writeback_comment(
+            comment_body = format_github_forward_comment(
                 head_sha=payload.head_sha,
                 body=payload.comment_body,
                 stale=payload.stale,
+                github_repo=payload.github_repo,
+                issue_index=self._issue_index,
             )
             comment_id, comment_kind, review_fallback = self._post_comment(payload, comment_body)
             applied = self.sync_labels(payload, stale=payload.stale)

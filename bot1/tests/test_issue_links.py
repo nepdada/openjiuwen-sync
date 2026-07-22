@@ -1,0 +1,118 @@
+"""Helpers for mirroring GitHub PR closing issues onto GitCode MRs."""
+
+from __future__ import annotations
+
+from bot1_pr_mirror.issue_links import (
+    append_gitcode_issue_links,
+    body_has_gitcode_issue_reference,
+    gitcode_issue_markdown_link,
+    parse_closing_issue_numbers_from_body,
+    plan_issue_links,
+)
+
+
+def test_parse_closing_issue_numbers_from_body() -> None:
+    body = "Please review.\n\nFixes #715\nCloses #10 and resolves #20.\nfixed #99"
+    assert parse_closing_issue_numbers_from_body(body) == [715, 10, 20, 99]
+
+
+def test_parse_closing_issue_numbers_ignores_non_keywords() -> None:
+    body = "See issue #715 and PR #512 without a closing keyword."
+    assert parse_closing_issue_numbers_from_body(body) == []
+
+
+def test_append_gitcode_issue_links_uses_labeled_markdown_url() -> None:
+    body = "Hello"
+    updated = append_gitcode_issue_links(body, [20, 20, 21], owner="openJiuwen", repo="test-sync")
+    assert (
+        "Related issue: [#20](https://gitcode.com/openJiuwen/test-sync/issues/20)"
+        in updated
+    )
+    assert (
+        "Related issue: [#21](https://gitcode.com/openJiuwen/test-sync/issues/21)"
+        in updated
+    )
+    assert updated.count("Related issue: [#20]") == 1
+    assert body_has_gitcode_issue_reference(
+        updated, 20, owner="openJiuwen", repo="test-sync"
+    )
+
+
+def test_append_gitcode_issue_links_dedupes_existing_url() -> None:
+    existing = gitcode_issue_markdown_link("openJiuwen", "test-sync", 20)
+    body = f"Hello\n\n{existing}\n"
+    updated = append_gitcode_issue_links(
+        body, [20, 21], owner="openJiuwen", repo="test-sync"
+    )
+    assert updated.count("issues/20") == 1
+    assert (
+        "Related issue: [#21](https://gitcode.com/openJiuwen/test-sync/issues/21)"
+        in updated
+    )
+
+
+def test_gitcode_issue_markdown_link_labels_related_issue() -> None:
+    assert gitcode_issue_markdown_link("openJiuwen", "test-sync", 20) == (
+        "Related issue: [#20](https://gitcode.com/openJiuwen/test-sync/issues/20)"
+    )
+
+
+def test_remove_gitcode_issue_links_strips_related_and_legacy() -> None:
+    from bot1_pr_mirror.issue_links import remove_gitcode_issue_links
+
+    body = (
+        "meta\n\n"
+        "Related issue: [#20](https://gitcode.com/openJiuwen/test-sync/issues/20)\n"
+        "Related issue: [#19](https://gitcode.com/openJiuwen/test-sync/issues/19)\n"
+        "Fixes #18\n"
+        "[#17](https://gitcode.com/openJiuwen/test-sync/issues/17)\n"
+    )
+    updated = remove_gitcode_issue_links(
+        body, [20, 18, 17], owner="openJiuwen", repo="test-sync"
+    )
+    assert "issues/20" not in updated
+    assert "Fixes #18" not in updated
+    assert "issues/17" not in updated
+    assert "Related issue: [#19]" in updated
+    assert "meta" in updated
+
+
+def test_resolve_desired_issue_pairs_drops_unlinked_github() -> None:
+    from bot1_pr_mirror.issue_links import IssueLinkPlan, resolve_desired_issue_pairs
+
+    plan = IssueLinkPlan(mapped=[(10, 20)], pending_github=[])
+    pairs, gitcode = resolve_desired_issue_pairs(
+        plan=plan,
+        previous_pairs=[(10, 20), (11, 21)],
+        github_closing=[10],
+    )
+    assert pairs == [(10, 20)]
+    assert gitcode == [20]
+
+
+def test_resolve_desired_issue_pairs_keeps_pending_previous() -> None:
+    from bot1_pr_mirror.issue_links import IssueLinkPlan, resolve_desired_issue_pairs
+
+    plan = IssueLinkPlan(mapped=[], pending_github=[11])
+    pairs, gitcode = resolve_desired_issue_pairs(
+        plan=plan,
+        previous_pairs=[(11, 21)],
+        github_closing=[11],
+    )
+    assert pairs == [(11, 21)]
+    assert gitcode == [21]
+
+
+def test_plan_issue_links_splits_mapped_and_pending() -> None:
+    lookups = {
+        715: ("openJiuwen/agent-core", 456),
+        800: None,
+    }
+    plan = plan_issue_links(
+        github_issue_numbers=[715, 800, 715],
+        lookup=lambda n: lookups.get(n),
+        preferred_gitcode_repo="openJiuwen/agent-core",
+    )
+    assert plan.mapped == [(715, 456)]
+    assert plan.pending_github == [800]
+    assert plan.gitcode_issue_numbers == [456]

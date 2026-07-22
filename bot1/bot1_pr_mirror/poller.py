@@ -115,6 +115,7 @@ class PendingMirrorPoller:
 
         pending_list = store.list_pending_prs()
         self._sync_conflicted_labels_for_synced_prs(store, pending_list)
+        self._reconcile_issue_links_for_active_syncs(store, pending_list)
 
         if pending_list:
             with self._handler_factory() as handler:
@@ -202,6 +203,36 @@ class PendingMirrorPoller:
 
         for record in active_records:
             self._sync_conflicted_label_for_record(record)
+
+    def _reconcile_issue_links_for_active_syncs(
+        self,
+        store: StateStore,
+        pending_list: list[PendingPR],
+    ) -> None:
+        """Re-pull closingIssuesReferences for every active mirror MR.
+
+        Covers sidebar-only issue links (no webhook) and Bot3 mapping catch-up.
+        Skips PRs still waiting in the pending gate queue.
+        """
+        pending_keys = {item.state_key for item in pending_list}
+        records = [
+            record
+            for record in store.list_active_syncs()
+            if record.state_key not in pending_keys
+            and record.gitcode_pr_number is not None
+            and self._config.resolve_mirror(record.github_repo) is not None
+        ]
+        if not records:
+            return
+        with self._handler_factory() as handler:
+            for record in records:
+                try:
+                    handler.reconcile_issue_links(record)
+                except Exception as exc:
+                    log(
+                        "bot1",
+                        f"issue-link reconcile warning for {record.state_key}: {exc}",
+                    )
 
     def _sync_conflicted_label_for_record(
         self,

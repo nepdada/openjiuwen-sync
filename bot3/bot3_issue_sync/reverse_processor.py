@@ -575,7 +575,9 @@ class ReverseIssueSyncProcessor:
         )
 
     def _finish(self, event: GitHubIssueEvent, action: str, message: str) -> str:
-        if event.delivery_id:
+        # Unmapped repos must not consume the delivery id when prod/studio share
+        # state but only one maps the repository.
+        if event.delivery_id and message != "unmapped GitHub repository":
             self._state.mark_delivery(event.delivery_id)
             self._state.save()
         log(

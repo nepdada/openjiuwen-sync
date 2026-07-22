@@ -11,6 +11,7 @@ from bot2_ci_writeback.models.reverse import (
 )
 from bot2_ci_writeback.scanner.github_comment_scanner import is_github_bot_author
 from bot2_ci_writeback.state.store import StateStore
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
 from bot2_ci_writeback.writeback.gitcode_writeback import GitCodeWritebackService
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from bot2_ci_writeback.writeback.github_comment_format import format_github_review_submission
@@ -100,11 +101,15 @@ class ReviewSubmissionSync:
         gitcode_writeback: GitCodeWritebackService,
         *,
         extra_bot_logins: frozenset[str] = frozenset(),
+        issue_index: Optional[Bot3IssueIndex] = None,
+        pr_index: Optional[Bot1PrIndex] = None,
     ) -> None:
         self._store = store
         self._github = github
         self._writeback = gitcode_writeback
         self._extra_bot_logins = extra_bot_logins
+        self._issue_index = issue_index
+        self._pr_index = pr_index
 
     def list_reviews(self, github_repo: str, github_pr: int) -> list[GitHubPRReview]:
         reviews: list[GitHubPRReview] = []
@@ -169,6 +174,9 @@ class ReviewSubmissionSync:
                 state=review.state,
                 body=review.body,
                 locations=[(loc.path, loc.line) for loc in review.locations],
+                github_repo=github_repo,
+                issue_index=self._issue_index,
+                pr_index=self._pr_index,
             )
             try:
                 gitcode_id = self._writeback.post_conversation_comment(

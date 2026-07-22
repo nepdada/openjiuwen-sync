@@ -1007,7 +1007,9 @@ class IssueSyncProcessor:
         self._state.save()
 
     def _finish(self, event: IssueEvent, action: str, message: str) -> str:
-        if event.delivery_id:
+        # Unmapped/ambiguous must not consume the delivery id: production and
+        # studio may share state while only one maps the repository.
+        if event.delivery_id and action not in {"unmapped", "ambiguous"}:
             self._state.mark_delivery(event.delivery_id)
             self._state.save()
         log(

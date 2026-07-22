@@ -1,24 +1,16 @@
-# Bot 3 studio: separate Deployment/ConfigMap/PVC for test-repo issue sync.
+# Bot 3 studio: separate Deployment/ConfigMap for test-repo issue sync.
 # GitHub App: same Secret as Bot2 / Bot3 production — `bot2-studio-github-app`
 # (PEM: openjiuwen-ai-bot.pem).
 # GitCode webhook secret: same as Bot0 — `bot0-webhook` (gitcode-webhook-secret).
 # GitHub webhook secret: same as Bot1 — `bot1-webhook` (github-webhook-secret).
 # Scope repos via bot3-studio-env; do NOT overlap main bot3-env.
 #
+# State: shares production PVC `bot3-data` → `/data/bot3` (same as bot1 studio
+# shares bot1-data). Writes use flock; maps must not overlap.
+# Before first apply: merge old /data/bot3-studio state into /data/bot3 if needed.
+#
 #   export BOT3_IMAGE=bot3-issue-sync-studio:TAG
 #   sed "s|REPLACE_ME_IMAGE|${BOT3_IMAGE}|g" bot3/deploy/bot3-deploy-studio.yaml | kubectl apply -f -
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: bot3-studio-data
-  namespace: prow
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 2Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -47,7 +39,7 @@ spec:
               containerPort: 8086
           env:
             - name: BOT3_DATA_DIR
-              value: /data/bot3-studio
+              value: /data/bot3
             - name: BOT3_HOST
               value: "0.0.0.0"
             - name: BOT3_PORT
@@ -100,7 +92,7 @@ spec:
                 optional: true
           volumeMounts:
             - name: data
-              mountPath: /data/bot3-studio
+              mountPath: /data/bot3
             - name: github-app
               mountPath: /secrets/github-app
               readOnly: true
@@ -134,7 +126,10 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: bot3-studio-data
+            # Shared with production bot3 (and bot1 read-only) so studio/prod
+            # can switch repos without losing issue mappings. Do not overlap
+            # BOT_MIRROR_MAP with production.
+            claimName: bot3-data
         - name: github-app
           secret:
             # Shared with Bot2 studio / production Bot3

@@ -168,8 +168,11 @@ class GitCodeIssuesClient:
             payload["body"] = body
             payload["description"] = body
         if state is not None:
-            payload["state"] = state
-            payload["state_event"] = state
+            # GitCode PATCH expects state / state_event in {close, reopen}, not
+            # GitHub-style closed/open (400: "input must in [reopen, close]").
+            state_event = _gitcode_state_event(state)
+            payload["state"] = state_event
+            payload["state_event"] = state_event
         result: dict[str, Any] = {}
         if len(payload) > 1:
             patched = self._request(
@@ -704,6 +707,24 @@ def _positive_int(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+def _gitcode_state_event(state: str) -> str:
+    """Map GitHub-style open/closed to GitCode state_event close/reopen."""
+    normalized = str(state).strip().lower()
+    mapping = {
+        "closed": "close",
+        "close": "close",
+        "open": "reopen",
+        "reopen": "reopen",
+        "reopened": "reopen",
+    }
+    event = mapping.get(normalized)
+    if event is None:
+        raise ValueError(
+            f"unsupported GitCode issue state {state!r}; expected open/closed"
+        )
+    return event
 
 
 def _priority_title_from_detail(detail: Mapping[str, Any] | dict[str, Any]) -> str:

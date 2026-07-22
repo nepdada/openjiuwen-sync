@@ -499,14 +499,14 @@ kubectl -n prow rollout restart deployment/bot3-issue-sync-studio
 
 ## 11.1 Studio / 测试仓第二实例（可选）
 
-与 Bot 0 / Bot 2 studio 同模式：单独 Deployment / PVC / ConfigMap，用窄的 `BOT_MIRROR_MAP` 只盯测试仓。生产 bot3 与 studio **不得**映射同一仓，否则会重复镜像。
+与 Bot 0 / Bot 2 studio 同模式：单独 Deployment / ConfigMap，用窄的 `BOT_MIRROR_MAP` 只盯测试仓。生产 bot3 与 studio **不得**映射同一仓，否则会重复镜像。State **共用** PVC `bot3-data`（`/data/bot3`），写入带 flock；首次改为共用前请把旧 `bot3-studio-data` 里的 mapping merge 进 `/data/bot3`。
 
 
 | 资源                | 生产                                                           | Studio                                   |
 | ----------------- | ------------------------------------------------------------ | ---------------------------------------- |
 | Deployment        | `bot3-issue-sync`                                            | `bot3-issue-sync-studio`                 |
 | CMD               | `serve`                                                      | `serve`                                  |
-| PVC               | `bot3-data` → `/data/bot3`                                   | `bot3-studio-data` → `/data/bot3-studio` |
+| PVC               | `bot3-data` → `/data/bot3`                                   | **共用** `bot3-data` → `/data/bot3`（写入 flock；map 勿重叠） |
 | ConfigMap         | `bot3-env` ← `bot3.env`                                      | `bot3-studio-env` ← `bot3-studio.env`    |
 | Webhook Secret    | **共用** `bot0-webhook`（`gitcode-webhook-secret`）              | **同一 Secret**                            |
 | 健康检查端口            | 8085                                                         | 8086                                     |
@@ -678,7 +678,7 @@ kubectl -n prow create secret generic bot3-gitcode-web-token \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-刷新后的 token 会写到 PVC：`/data/bot3-studio/gitcode-web-auth.json`（studio）或 `/data/bot3/gitcode-web-auth.json`。
+刷新后的 token 会写到 PVC：`/data/bot3/gitcode-web-auth.json`（生产与 studio 共用 `bot3-data`）。
 
 
 

@@ -132,6 +132,7 @@ def _config(tmp_path: Path, *, entries: dict[str, MirrorTarget]) -> Bot2Config:
         enable_check_run=False,
         enable_cleanup=False,
         bot1_state_file=None,
+        bot3_state_file=None,
         listen_host="127.0.0.1",
         listen_port=8081,
         webhook_secret="",

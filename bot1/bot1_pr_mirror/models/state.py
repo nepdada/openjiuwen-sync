@@ -68,6 +68,12 @@ class MirrorSyncRecord:
     status: str = "active"
     snapshots: list[MirrorSnapshot] = field(default_factory=list)
     bot2: Bot2Fields = field(default_factory=Bot2Fields)
+    # GitHub issue numbers awaiting Bot3 mapping for MR↔issue link sync.
+    pending_github_issue_links: list[int] = field(default_factory=list)
+    # GitCode issue numbers currently mirrored onto the MR body.
+    linked_gitcode_issues: list[int] = field(default_factory=list)
+    # (github_issue, gitcode_issue) pairs for unlink sync / pending preserve.
+    linked_issue_pairs: list[tuple[int, int]] = field(default_factory=list)
 
     def find_snapshot(self, head_sha: str) -> Optional[MirrorSnapshot]:
         target = (head_sha or "").strip().lower()
@@ -97,11 +103,38 @@ class MirrorSyncRecord:
                 "writeback_status": self.bot2.writeback_status,
                 "extra": dict(self.bot2.extra),
             },
+            "pending_github_issue_links": list(self.pending_github_issue_links),
+            "linked_gitcode_issues": list(self.linked_gitcode_issues),
+            "linked_issue_pairs": [
+                [int(github_n), int(gitcode_n)]
+                for github_n, gitcode_n in self.linked_issue_pairs
+            ],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "MirrorSyncRecord":
         bot2_raw = data.get("bot2") or {}
+        pending_links = []
+        for item in data.get("pending_github_issue_links") or []:
+            try:
+                pending_links.append(int(item))
+            except (TypeError, ValueError):
+                continue
+        linked_issues = []
+        for item in data.get("linked_gitcode_issues") or []:
+            try:
+                linked_issues.append(int(item))
+            except (TypeError, ValueError):
+                continue
+        linked_pairs: list[tuple[int, int]] = []
+        for item in data.get("linked_issue_pairs") or []:
+            try:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    linked_pairs.append((int(item[0]), int(item[1])))
+            except (TypeError, ValueError):
+                continue
+        if not linked_pairs and linked_issues:
+            linked_pairs = [(0, number) for number in linked_issues]
         return cls(
             state_key=str(data["state_key"]),
             github_pr=int(data["github_pr"]),
@@ -125,6 +158,9 @@ class MirrorSyncRecord:
                 writeback_status=str(bot2_raw.get("writeback_status") or "pending"),
                 extra=dict(bot2_raw.get("extra") or {}),
             ),
+            pending_github_issue_links=pending_links,
+            linked_gitcode_issues=linked_issues,
+            linked_issue_pairs=linked_pairs,
         )
 
 

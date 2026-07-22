@@ -25,6 +25,7 @@ from bot2_ci_writeback.writeback.gitcode_discussion_reply import (
 )
 from bot2_ci_writeback.writeback.gitcode_writeback import GitCodeWritebackService
 from bot2_ci_writeback.writeback.github_comment_format import truncate_summary
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
 from bot2_ci_writeback.sync.reverse import ReverseCommentSync
 from shared.config.mirror_map import MirrorTarget
 from shared.github_app import GitHubAppAuth
@@ -53,6 +54,8 @@ class CIResultProcessor:
         self._gitcode_branch_clients: dict[tuple[str, str], GitCode] = {}
         self._owns_gitcode = gitcode_client is None
         self._owns_github = github_client is None
+        self._issue_index = Bot3IssueIndex(config.bot3_state_file)
+        self._pr_index = Bot1PrIndex(config.bot1_state_file)
 
     def close(self) -> None:
         if self._owns_github and self._github is not None:
@@ -429,8 +432,14 @@ class CIResultProcessor:
             self._store,
             github=self._get_github(),
             gitcode_writeback=GitCodeWritebackService(
-                gitcode, reply_poster=make_discussion_reply_poster(gitcode)
+                gitcode,
+                reply_poster=make_discussion_reply_poster(gitcode),
+                issue_index=self._issue_index,
+                pr_index=self._pr_index,
+                github_repo=github_repo,
             ),
+            issue_index=self._issue_index,
+            pr_index=self._pr_index,
         )
         if action == "deleted":
             result = sync.apply_github_delete_to_gitcode(
@@ -449,6 +458,7 @@ class CIResultProcessor:
                 github_comment_id=github_comment_id,
                 author=author,
                 body=body,
+                github_repo=github_repo,
             )
         self._store.save()
         return [
@@ -499,6 +509,7 @@ class CIResultProcessor:
             self._store,
             github=self._get_github(),
             gitcode_writeback=GitCodeWritebackService(gitcode),
+            issue_index=self._issue_index,
         )
         if action == "deleted":
             result = sync.apply_gitcode_delete_to_github(
@@ -571,12 +582,17 @@ class CIResultProcessor:
         writeback = GitCodeWritebackService(
             gitcode,
             reply_poster=make_discussion_reply_poster(gitcode),
+            issue_index=self._issue_index,
+            pr_index=self._pr_index,
+            github_repo=snapshot.metadata.github_repo,
         )
         sync = ReverseCommentSync(
             self._store,
             self._get_github(),
             writeback,
             extra_bot_logins=self._config.github_bot_logins,
+            issue_index=self._issue_index,
+            pr_index=self._pr_index,
         )
         return sync.sync_snapshot(snapshot)
 
@@ -645,6 +661,7 @@ class CIResultProcessor:
             self._get_github(),
             enable_check_run=False,
             retry_attempts=self._config.writeback_retry_attempts,
+            issue_index=self._issue_index,
         )
         try:
             svc.sync_labels(payload, stale=False)
@@ -801,6 +818,7 @@ class CIResultProcessor:
             self._get_github(),
             enable_check_run=self._config.enable_check_run,
             retry_attempts=self._config.writeback_retry_attempts,
+            issue_index=self._issue_index,
         )
         validator = HeadShaValidator(self._get_github())
 
@@ -923,6 +941,7 @@ class CIResultProcessor:
             self._get_github(),
             enable_check_run=self._config.enable_check_run,
             retry_attempts=self._config.writeback_retry_attempts,
+            issue_index=self._issue_index,
         )
         try:
             result = svc.writeback(payload)
@@ -967,12 +986,16 @@ class CIResultProcessor:
                 )
                 if self._config.enable_github_comment_sync:
                     from bot2_ci_writeback.sync.comment_hash import hash_comment_body
-                    from bot2_ci_writeback.writeback.comment import format_writeback_comment
+                    from bot2_ci_writeback.sync.issue_links import (
+                        format_github_forward_comment,
+                    )
 
-                    outbound = format_writeback_comment(
+                    outbound = format_github_forward_comment(
                         head_sha=payload.head_sha,
                         body=payload.comment_body,
                         stale=payload.stale,
+                        github_repo=payload.github_repo,
+                        issue_index=self._issue_index,
                     )
                     self._store.set_comment_sync_meta(
                         sync_key,

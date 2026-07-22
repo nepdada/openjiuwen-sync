@@ -34,6 +34,9 @@ DEFAULT_BOT1_STATE_FILES = (
     "/data/bot1/bot1-state.json",
     "/data/bot1/state.json",
 )
+DEFAULT_BOT3_STATE_FILES = (
+    "/data/bot3/bot3-issue-state.json",
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,7 @@ class Bot2Config:
     enable_check_run: bool
     enable_cleanup: bool
     bot1_state_file: Optional[Path]
+    bot3_state_file: Optional[Path]
     listen_host: str
     listen_port: int
     webhook_secret: str
@@ -128,6 +132,17 @@ def _resolve_bot1_state_file() -> Optional[Path]:
     return None
 
 
+def _resolve_bot3_state_file() -> Optional[Path]:
+    explicit = os.getenv("BOT3_STATE_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    for candidate in DEFAULT_BOT3_STATE_FILES:
+        path = Path(candidate)
+        if _safe_is_file(path):
+            return path
+    return None
+
+
 def _default_github_app_account(mirror_map: MirrorMap) -> str:
     """Prefer the first mapped GitHub org as App installation account."""
     repos = mirror_map.mapped_github_repos()
@@ -199,6 +214,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
         enable_check_run=_env_bool("BOT2_ENABLE_CHECK_RUN", False),
         enable_cleanup=_env_bool("BOT2_ENABLE_CLEANUP", True),
         bot1_state_file=_resolve_bot1_state_file(),
+        bot3_state_file=_resolve_bot3_state_file(),
         listen_host=os.getenv("BOT2_LISTEN_HOST", "0.0.0.0").strip() or "0.0.0.0",
         listen_port=int(os.getenv("BOT2_LISTEN_PORT", "8081")),
         webhook_secret=os.getenv("GITCODE_WEBHOOK_SECRET", "").strip(),

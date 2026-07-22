@@ -49,12 +49,14 @@ def _config(tmp_path: Path) -> Bot1Config:
         github_poll_tokens=("gh-test",),
         github_api_timeout_seconds=60.0,
         github_api_retry_attempts=3,
+        bot3_state_file=None,
     )
 
 
 def _mock_gitcode_client() -> MagicMock:
     client = MagicMock()
     client.pulls.list.return_value = []
+    client.pulls.list_issues.return_value = []
     created = SimpleNamespace(number=42, iid=42)
     client.pulls.create.return_value = created
     client.pulls.update.return_value = created
@@ -188,6 +190,38 @@ def test_unmapped_github_repo_is_skipped(tmp_path: Path, opened_event) -> None:
     assert result.skipped is True
     assert result.reason == "unmapped_github_repo"
     assert store.list_pending_prs() == []
+    # Do not consume the delivery: another bot1 instance that maps this repo
+    # (e.g. studio) may still need to process the same webhook id.
+    assert not store.is_delivery_processed(opened_event.delivery_id)
+
+
+def test_unmapped_delivery_can_be_handled_by_mapped_instance(
+    tmp_path: Path, opened_event
+) -> None:
+    other = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="other")
+    mapped = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror")
+    store = JsonFileStateStore(tmp_path / "state.json")
+    gitcode = _mock_gitcode_client()
+
+    unmapped_config = replace(
+        _config(tmp_path),
+        mirror_map=MirrorMap(entries={"other/repo": other}, default=None),
+    )
+    mapped_config = replace(
+        _config(tmp_path),
+        mirror_map=MirrorMap(entries={opened_event.github_repo: mapped}, default=None),
+    )
+
+    with PREventHandler(unmapped_config, store, gitcode_client=gitcode) as handler:
+        first = handler.handle(opened_event)
+    assert first.reason == "unmapped_github_repo"
+    assert not store.is_delivery_processed(opened_event.delivery_id)
+
+    with PREventHandler(mapped_config, store, gitcode_client=gitcode) as handler:
+        second = handler.handle(opened_event)
+    assert second.reason == "queued"
+    assert store.is_delivery_processed(opened_event.delivery_id)
+    assert store.get_pending_pr(opened_event.state_key) is not None
 
 
 def test_closed_removes_pending_pr(tmp_path: Path, opened_event, closed_event) -> None:

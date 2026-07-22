@@ -50,6 +50,8 @@ spec:
               value: /data/bot2
             - name: BOT1_STATE_FILE
               value: /data/bot1/bot1-state.json
+            - name: BOT3_STATE_FILE
+              value: /data/bot3/bot3-issue-state.json
             # PAT fallback (ignored when GitHub App is configured)
             - name: GITHUB_TOKEN_FILE
               value: /secrets/github-token/token
@@ -106,6 +108,9 @@ spec:
             - name: bot1-state
               mountPath: /data/bot1
               readOnly: true
+            - name: bot3-state
+              mountPath: /data/bot3
+              readOnly: true
             - name: github-token
               mountPath: /secrets/github-token
               readOnly: true
@@ -143,6 +148,9 @@ spec:
         - name: bot1-state
           persistentVolumeClaim:
             claimName: bot1-data
+        - name: bot3-state
+          persistentVolumeClaim:
+            claimName: bot3-data
         - name: github-token
           secret:
             secretName: bot2-github-token

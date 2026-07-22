@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from bot1_pr_mirror.models.state import MirrorSyncRecord, PendingPR
 
@@ -62,52 +66,84 @@ class JsonFileStateStore:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self._lock_path = path.with_suffix(path.suffix + ".lock")
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        if not self._path.exists():
-            self._write({"version": 1, "deliveries": {}, "syncs": {}, "pending_prs": {}})
+        with self._exclusive():
+            if not self._path.exists():
+                self._write_unlocked(
+                    {"version": 1, "deliveries": {}, "syncs": {}, "pending_prs": {}}
+                )
 
-    def _read(self) -> dict[str, Any]:
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        """Process-wide exclusive lock for read-modify-write of the state file."""
+        with self._lock:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._lock_path, "a+", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _read_unlocked(self) -> dict[str, Any]:
+        if not self._path.exists():
+            return {"version": 1, "deliveries": {}, "syncs": {}, "pending_prs": {}}
         return json.loads(self._path.read_text(encoding="utf-8"))
 
-    def _write(self, data: dict[str, Any]) -> None:
-        tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        tmp.replace(self._path)
+    def _write_unlocked(self, data: dict[str, Any]) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self._path.name}.",
+            suffix=".tmp",
+            dir=self._path.parent,
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                json.dump(data, tmp_file, indent=2, ensure_ascii=False)
+                tmp_file.write("\n")
+            os.replace(tmp_name, self._path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+            raise
 
     def is_delivery_processed(self, delivery_id: str) -> bool:
         if not delivery_id:
             return False
-        with self._lock:
-            return delivery_id in self._read().get("deliveries", {})
+        with self._exclusive():
+            return delivery_id in self._read_unlocked().get("deliveries", {})
 
     def mark_delivery_processed(self, delivery_id: str, *, action: str, state_key: str) -> None:
         if not delivery_id:
             return
-        with self._lock:
-            data = self._read()
+        with self._exclusive():
+            data = self._read_unlocked()
             deliveries = data.setdefault("deliveries", {})
             deliveries[delivery_id] = {
                 "processed_at": _utc_now(),
                 "action": action,
                 "state_key": state_key,
             }
-            self._write(data)
+            self._write_unlocked(data)
 
     def get_sync(self, state_key: str) -> Optional[MirrorSyncRecord]:
-        with self._lock:
-            raw = self._read().get("syncs", {}).get(state_key)
+        with self._exclusive():
+            raw = self._read_unlocked().get("syncs", {}).get(state_key)
             return MirrorSyncRecord.from_dict(raw) if raw else None
 
     def upsert_sync(self, record: MirrorSyncRecord) -> None:
-        with self._lock:
-            data = self._read()
+        with self._exclusive():
+            data = self._read_unlocked()
             syncs = data.setdefault("syncs", {})
             syncs[record.state_key] = record.to_dict()
-            self._write(data)
+            self._write_unlocked(data)
 
     def list_active_syncs(self) -> list[MirrorSyncRecord]:
-        with self._lock:
-            syncs = self._read().get("syncs", {})
+        with self._exclusive():
+            syncs = self._read_unlocked().get("syncs", {})
             records = [MirrorSyncRecord.from_dict(raw) for raw in syncs.values()]
         return [r for r in records if r.status == "active"]
 
@@ -116,30 +152,30 @@ class JsonFileStateStore:
         return self.get_sync(key)
 
     def add_pending_pr(self, pending: PendingPR) -> None:
-        with self._lock:
-            data = self._read()
+        with self._exclusive():
+            data = self._read_unlocked()
             pending_prs = data.setdefault("pending_prs", {})
             pending_prs[pending.state_key] = pending.to_dict()
-            self._write(data)
+            self._write_unlocked(data)
 
     def remove_pending_pr(self, state_key: str) -> None:
         if not state_key:
             return
-        with self._lock:
-            data = self._read()
+        with self._exclusive():
+            data = self._read_unlocked()
             pending_prs = data.setdefault("pending_prs", {})
             if state_key in pending_prs:
                 del pending_prs[state_key]
-                self._write(data)
+                self._write_unlocked(data)
 
     def get_pending_pr(self, state_key: str) -> Optional[PendingPR]:
-        with self._lock:
-            raw = self._read().get("pending_prs", {}).get(state_key)
+        with self._exclusive():
+            raw = self._read_unlocked().get("pending_prs", {}).get(state_key)
             return PendingPR.from_dict(raw) if raw else None
 
     def list_pending_prs(self) -> list[PendingPR]:
-        with self._lock:
-            pending_prs = self._read().get("pending_prs", {})
+        with self._exclusive():
+            pending_prs = self._read_unlocked().get("pending_prs", {})
             return [PendingPR.from_dict(raw) for raw in pending_prs.values()]
 
     def prune_entries(
@@ -151,8 +187,8 @@ class JsonFileStateStore:
     ) -> None:
         if not sync_keys and not pending_keys and not delivery_ids:
             return
-        with self._lock:
-            data = self._read()
+        with self._exclusive():
+            data = self._read_unlocked()
             changed = False
             syncs = data.setdefault("syncs", {})
             for key in sync_keys:
@@ -167,7 +203,7 @@ class JsonFileStateStore:
                 if deliveries.pop(delivery_id, None) is not None:
                     changed = True
             if changed:
-                self._write(data)
+                self._write_unlocked(data)
 
     def retention_prune(
         self,
@@ -176,8 +212,8 @@ class JsonFileStateStore:
         pending_keys: set[str],
     ) -> tuple[int, int, int]:
         """Remove cleaned syncs and deliveries older than cutoff, plus pending keys."""
-        with self._lock:
-            data = self._read()
+        with self._exclusive():
+            data = self._read_unlocked()
             sync_keys = _select_stale_cleaned_syncs(data.get("syncs", {}), cutoff)
             delivery_ids = _select_stale_deliveries(data.get("deliveries", {}), cutoff)
             changed = False
@@ -194,7 +230,7 @@ class JsonFileStateStore:
                 if deliveries.pop(delivery_id, None) is not None:
                     changed = True
             if changed:
-                self._write(data)
+                self._write_unlocked(data)
         return len(sync_keys), len(delivery_ids), len(pending_keys)
 
     def preview_retention_prune(
@@ -203,8 +239,8 @@ class JsonFileStateStore:
         cutoff: datetime,
         pending_keys: set[str],
     ) -> tuple[int, int, int]:
-        with self._lock:
-            data = self._read()
+        with self._exclusive():
+            data = self._read_unlocked()
             sync_keys = _select_stale_cleaned_syncs(data.get("syncs", {}), cutoff)
             delivery_ids = _select_stale_deliveries(data.get("deliveries", {}), cutoff)
         return len(sync_keys), len(delivery_ids), len(pending_keys)

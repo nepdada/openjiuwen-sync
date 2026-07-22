@@ -28,6 +28,10 @@ DEFAULT_BOT1_ENV_FILES = (
     "/root/bot1.env",
 )
 DEFAULT_BOT1_DATA_DIR = "/data/bot1"
+DEFAULT_BOT3_STATE_FILES = (
+    "/data/bot3/bot3-issue-state.json",
+    "/data/bot3/state.json",
+)
 DEFAULT_GITHUB_WEBHOOK_SECRET_FILES = (
     "/secrets/github-webhook/secret",
     "/opt/prowx-secrets/github-webhook-secret",
@@ -61,6 +65,8 @@ class Bot1Config:
     bot0_export_branch_prefix: str = "gitcode-mr-"
     # Prefer GitHub App (openjiuwen-mirror-bot) over PAT when set — not bot2/bot3's App.
     github_app: Optional[GitHubAppCredentials] = None
+    # Read-only Bot3 issue mapping state (optional; enables MR↔issue link sync).
+    bot3_state_file: Optional[Path] = None
 
     @property
     def uses_github_app(self) -> bool:
@@ -142,6 +148,14 @@ def _resolve_data_paths() -> tuple[Path, Path]:
         Path(os.getenv("BOT1_STATE_FILE", "data/bot1-state.json")),
         Path(os.getenv("BOT1_GIT_WORKDIR", "data/git-mirror")),
     )
+
+
+def _resolve_bot3_state_file() -> Optional[Path]:
+    explicit = os.getenv("BOT3_STATE_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    found = first_existing_file(DEFAULT_BOT3_STATE_FILES)
+    return Path(found) if found else None
 
 
 def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
@@ -237,4 +251,5 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
             os.getenv("BOT1_BOT0_EXPORT_BRANCH_PREFIX", "gitcode-mr-").strip() or "gitcode-mr-"
         ),
         github_app=github_app,
+        bot3_state_file=_resolve_bot3_state_file(),
     )

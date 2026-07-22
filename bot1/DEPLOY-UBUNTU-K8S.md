@@ -21,6 +21,8 @@ Bot 2 将来可复用本文的命名空间、Secret、镜像构建流程；Bot 2
 
 ---
 
+
+
 ## 1. 架构：单 Pod Webhook + 持久卷
 
 ```text
@@ -33,14 +35,18 @@ K8s namespace: prow
   ├── Deployment bot1-pr-mirror   replicas: 1  （不要扩多副本）
   │     └── Pod :8080  /webhook
   ├── PVC bot1-data  → /data/bot1  (state + git 缓存)
+  ├── PVC bot3-data  → /data/bot3  (只读；Bot3 Issue 映射，镜像 MR 关联 Issue)
   ├── Secret github-token, gitcode-token, bot1-webhook
   └── ConfigMap config (prow-config), bot1-env (可选)
 ```
 
 - **replicas 必须 1**：当前状态为本地 JSON 文件，多 Pod 会重复处理或写坏状态。
 - 与 Bot 0 / Bot 2 **共用** `prow` 命名空间与 `github-token` / `gitcode-token` Secret 即可（路径见下文）。
+- 镜像 MR 关联 GitCode Issue 时，Deployment 会只读挂载 `bot3-data`（`BOT3_STATE_FILE=/data/bot3/bot3-issue-state.json`），与 Bot2 读 `bot1-data` 同模式。
 
 ---
+
+
 
 ## 2. 服务器与工具准备（Ubuntu）
 
@@ -56,6 +62,8 @@ kubectl get nodes
 ```
 
 ---
+
+
 
 ## 3. 把代码弄到服务器（不用 git merge）
 
@@ -82,6 +90,8 @@ cd /opt/github-gitcode-pr-src
 
 ---
 
+
+
 ## 4. 准备凭据
 
 ```bash
@@ -90,13 +100,15 @@ sudo chmod 700 /opt/prowx-secrets
 ```
 
 
-| 文件                             | Bot 1 用途                                         |
-| ------------------------------ | ------------------------------------------------ |
-| `openjiuwen-mirror-bot.pem`    | **推荐** GitHub App 私钥（与 bot2/bot3 的 App **不同**）    |
-| `bot1-github-app-id` 等         | App ID / Installation ID（见下方）                      |
-| `github-token`                 | PAT **回退**（未配 App 时）；配了 App 可不需要                  |
-| `gitcode-token`                | GitCode API + `git push`                         |
-| `github-webhook-secret`        | 与 GitHub Webhook 配置中的 Secret 一致                  |
+| 文件                          | Bot 1 用途                                       |
+| --------------------------- | ---------------------------------------------- |
+| `openjiuwen-mirror-bot.pem` | **推荐** GitHub App 私钥（与 bot2/bot3 的 App **不同**） |
+| `bot1-github-app-id` 等      | App ID / Installation ID（见下方）                  |
+| `github-token`              | PAT **回退**（未配 App 时）；配了 App 可不需要               |
+| `gitcode-token`             | GitCode API + `git push`                       |
+| `github-webhook-secret`     | 与 GitHub Webhook 配置中的 Secret 一致                |
+
+
 
 
 ### 4.1 GitHub App（推荐，替代 PAT）
@@ -131,6 +143,8 @@ sudo chmod 600 /opt/prowx-secrets/*
 
 ---
 
+
+
 ## 5. 生产配置 bot1.env
 
 ```bash
@@ -157,6 +171,8 @@ PROW_CONFIG=/config/config.yaml
 
 ---
 
+
+
 ## 6. 构建镜像并导入集群
 
 构建上下文为 **仓库根目录**（不是 `bot1/` 子目录）：
@@ -173,12 +189,16 @@ export BOT1_IMAGE="bot1-pr-mirror:${BUILD_ID}"
 # 或：bash bot1/scripts/build-image.sh
 ```
 
+
+
 ### 6a. 单节点 / k3s（镜像只在本地）
 
 ```bash
 docker save bot1-pr-mirror:${TAG} | sudo k3s ctr images import -
 export BOT1_IMAGE="bot1-pr-mirror:${TAG}"
 ```
+
+
 
 ### 6b. 多节点集群（推送到仓库）
 
@@ -190,6 +210,8 @@ export BOT1_IMAGE="${REGISTRY}/bot1-pr-mirror:${TAG}"
 ```
 
 ---
+
+
 
 ## 7. 安装 K8s 对象
 
@@ -233,6 +255,8 @@ sed "s|REPLACE_ME_IMAGE|${BOT1_IMAGE}|g" bot1/deploy/bot1-deploy.yaml | kubectl 
 
 ---
 
+
+
 ## 8. 暴露 Webhook（GitHub 必须能访问）
 
 集群内 Service 仅为 `ClusterIP`，必须再暴露到公网。  
@@ -245,6 +269,8 @@ sed "s|REPLACE_ME_IMAGE|${BOT1_IMAGE}|g" bot1/deploy/bot1-deploy.yaml | kubectl 
 - GitHub 能访问 `http(s)://PUBLIC_IP`（非公网 IP 不适用）
 
 ---
+
+
 
 ### 8a. nip.io + HTTPS（无自有域名，推荐）
 
@@ -291,6 +317,8 @@ kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/
 kubectl -n cert-manager wait --for=condition=ready pod -l app.kubernetes.io/instance=cert-manager --timeout=300s
 ```
 
+
+
 #### 8a.4 创建 Let's Encrypt 签发者
 
 先填 **能收信的邮箱**（证书到期提醒用）：
@@ -311,6 +339,8 @@ sed -e "s|REPLACE_ME_ACME_EMAIL|${ACME_EMAIL}|g" \
 #     -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
 #     bot1/deploy/nipio/clusterissuer-letsencrypt.yaml | kubectl apply -f -
 ```
+
+
 
 #### 8a.5 创建 Ingress（自动申请 TLS 证书）
 
@@ -363,6 +393,8 @@ https://${NIPIO_HOST}/webhook
 
 ---
 
+
+
 ### 8b. 自有域名 + Ingress（有域名时）
 
 若你已有域名，把 A 记录指到 `PUBLIC_IP`，将 §8a.5 中的 `NIPIO_HOST` 换成 `bot1-webhook.yourdomain.com`，其余步骤相同。
@@ -372,6 +404,8 @@ https://${NIPIO_HOST}/webhook
 GitHub Webhook URL：`https://bot1-webhook.yourdomain.com/webhook`
 
 ---
+
+
 
 ### 8c. NodePort + HTTP（仅临时调试）
 
@@ -384,6 +418,8 @@ kubectl -n prow get svc bot1-pr-mirror
 ```
 
 ---
+
+
 
 ## 9. 配置 GitHub Webhook
 
@@ -398,10 +434,12 @@ kubectl -n prow get svc bot1-pr-mirror
 | Events       | **Pull requests**                                    |
 
 
-**投递成功判定**：Bot 1 收到 `pull_request` 后会**立即返回 `202 Accepted`**（几毫秒内），实际 `git push` / 建 MR / 触发 CI 在后台执行（可能 1–5 分钟）。  
+**投递成功判定**：Bot 1 收到 `pull_request` 后会**立即返回** `202 Accepted`（几毫秒内），实际 `git push` / 建 MR / 触发 CI 在后台执行（可能 1–5 分钟）。  
 GitHub **ping** 成功只说明 HTTPS 通了；**PR 投递**应看到 **202**（不是 502）。同步结果请看 `kubectl logs` 和 GitCode 镜像仓。
 
 ---
+
+
 
 ## 10. 验证 Bot 1 已运行
 
@@ -425,6 +463,8 @@ kubectl -n prow logs -f deployment/bot1-pr-mirror | grep -E 'bot1|synced|created
 检查 GitCode 镜像仓是否出现 `github-pr-<n>-<sha7>` 分支与新 MR。
 
 ---
+
+
 
 ## 11. 更新版本
 
@@ -464,20 +504,24 @@ kubectl -n prow rollout restart deployment/bot1-pr-mirror
 
 ---
 
+
+
 ## 11.1 Studio / 测试仓第二实例（可选）
 
-与 Bot 0 / Bot 2 studio 同模式：单独 Deployment / ConfigMap / Ingress，**复用** `bot1-github-app`（openjiuwen-mirror-bot）/ 可选 PAT / GitCode tokens / `bot1-webhook`，以及 **同一块 PVC `bot1-data`**（`/data/bot1/bot1-state.json`）。用窄的 `BOT_MIRROR_MAP` 只盯测试仓。生产 bot1 与 studio **不得**映射同一仓，否则会重复建镜像 MR，并可能在整文件 state 上互相覆盖写入。
+与 Bot 0 / Bot 2 studio 同模式：单独 Deployment / ConfigMap / Ingress，**复用** `bot1-github-app`（openjiuwen-mirror-bot）/ 可选 PAT / GitCode tokens / `bot1-webhook`，以及 **同一块 PVC** `bot1-data`（`/data/bot1/bot1-state.json`）。用窄的 `BOT_MIRROR_MAP` 只盯测试仓。生产 bot1 与 studio **不得**映射同一仓，否则会重复建镜像 MR。共用 state 时，写入使用 **flock** 保护整文件 RMW，避免两边并发写丢更新。
 
 
-| 资源             | 生产                         | Studio                                         |
-| -------------- | -------------------------- | ---------------------------------------------- |
-| Deployment     | `bot1-pr-mirror`           | `bot1-pr-mirror-studio`                        |
-| PVC            | `bot1-data` → `/data/bot1` | **共用** `bot1-data` → `/data/bot1`               |
-| ConfigMap      | `bot1-env` ← `bot1.env`    | `bot1-studio-env` ← `bot1-studio.env`          |
-| Webhook Secret | `bot1-webhook` ← `github-webhook-secret` | **复用同一套** `bot1-webhook` |
-| Ingress host   | `${PUBLIC_IP}.nip.io`      | `bot1-studio.${PUBLIC_IP}.nip.io`              |
-| 健康检查端口         | 8080                       | 8087                                           |
-| Token Secret   | `bot1-*`                   | **复用同一套**                                      |
+| 资源             | 生产                                       | Studio                                |
+| -------------- | ---------------------------------------- | ------------------------------------- |
+| Deployment     | `bot1-pr-mirror`                         | `bot1-pr-mirror-studio`               |
+| PVC            | `bot1-data` → `/data/bot1`               | **共用** `bot1-data` → `/data/bot1`     |
+| ConfigMap      | `bot1-env` ← `bot1.env`                  | `bot1-studio-env` ← `bot1-studio.env` |
+| Webhook Secret | `bot1-webhook` ← `github-webhook-secret` | **复用同一套** `bot1-webhook`              |
+| Ingress host   | `${PUBLIC_IP}.nip.io`                    | `bot1-studio.${PUBLIC_IP}.nip.io`     |
+| 健康检查端口         | 8080                                     | 8087                                  |
+| Token Secret   | `bot1-*`                                 | **复用同一套**                             |
+
+
 
 
 ### A. env（ConfigMap）
@@ -505,9 +549,17 @@ kubectl -n prow create configmap bot1-studio-env \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
+
+
 ### B. 构建并 apply Deployment
 
 ```bash
+# 更新前把代码打包上传到服务器：
+# harmonyos@HarmonyOSs-Mac-mini github-gitcode-pr
+tar czf github-gitcode-pr.tgz shared GitCode-API bot1
+scp github-gitcode-pr.tgz root@111.119.247.215:/opt/
+
+# 在服务器上：
 cd /opt/github-gitcode-pr-src-bot1-studio
 sudo tar xzf /opt/github-gitcode-pr.tgz -C /opt/github-gitcode-pr-src-bot1-studio
 
@@ -523,6 +575,8 @@ kubectl -n prow rollout status deployment/bot1-pr-mirror-studio
 kubectl -n prow get pod -l app=bot1-pr-mirror-studio \
   -o jsonpath='{.items[0].spec.containers[0].image}'; echo
 ```
+
+
 
 ### C. Ingress（独立主机名）
 
@@ -541,6 +595,8 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 # Health:         https://${NIPIO_HOST}/health
 curl -sS "https://${NIPIO_HOST}/health"
 ```
+
+
 
 ### D. GitHub Webhook（只绑测试仓）
 
@@ -572,6 +628,8 @@ kubectl -n prow rollout restart deployment/bot1-pr-mirror-studio
 
 ---
 
+
+
 ## 12. 与 Bot 0 / Bot 2 的关系
 
 
@@ -589,6 +647,8 @@ kubectl -n prow rollout restart deployment/bot1-pr-mirror-studio
 
 ---
 
+
+
 ## 13. 上线检查清单
 
 - [ ] `bot1-pr-mirror` Pod `1/1 Running`，`/health` 探针通过
@@ -600,26 +660,30 @@ kubectl -n prow rollout restart deployment/bot1-pr-mirror-studio
 
 ---
 
+
+
 ## 14. 常见问题
 
 
-| 现象                                                      | 处理                                                                                   |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| GitHub Webhook SSL 错误                                   | 证书未 READY；或仍在用 staging 证书；检查 §8a.5                                                   |
-| GitHub Webhook 401                                      | `GITHUB_WEBHOOK_SECRET` 与 GitHub 后台不一致                                               |
-| GitHub Webhook **502 Bad Gateway**                      | 旧版同步阻塞 HTTP 未在 10s 内响应；**重建镜像**（含异步 202 修复）后重试；并查 `kubectl logs` 是否有 git/API 报错      |
-| GitHub Webhook 超时 / 202 后无镜像                            | 后台任务失败：看 `kubectl -n prow logs deployment/bot1-pr-mirror` 中 `webhook handler failed` |
-| CrashLoop `Permission denied: /root/check-main-sha.env` | 容器非 root 无法读宿主机路径；更新代码后**重建镜像**并 rollout（见 §11）                                      |
-| CrashLoop `ValueError: token`                           | Secret 未挂载或 `GITHUB_TOKEN_FILE` 路径错误                                                 |
-| CrashLoop `GITCODE_OWNER and GITCODE_REPO`              | 在 `bot1-env` ConfigMap 中写明镜像仓，或挂载可用的 `prow-config`                                   |
-| 重复创建 MR                                                 | 是否误设 `replicas > 1`；或 PVC 未挂载导致状态丢失                                                  |
+| 现象                                                      | 处理                                                                                                 |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| GitHub Webhook SSL 错误                                   | 证书未 READY；或仍在用 staging 证书；检查 §8a.5                                                                 |
+| GitHub Webhook 401                                      | `GITHUB_WEBHOOK_SECRET` 与 GitHub 后台不一致                                                             |
+| GitHub Webhook **502 Bad Gateway**                      | 旧版同步阻塞 HTTP 未在 10s 内响应；**重建镜像**（含异步 202 修复）后重试；并查 `kubectl logs` 是否有 git/API 报错                    |
+| GitHub Webhook 超时 / 202 后无镜像                            | 后台任务失败：看 `kubectl -n prow logs deployment/bot1-pr-mirror` 中 `webhook handler failed`               |
+| CrashLoop `Permission denied: /root/check-main-sha.env` | 容器非 root 无法读宿主机路径；更新代码后**重建镜像**并 rollout（见 §11）                                                    |
+| CrashLoop `ValueError: token`                           | Secret 未挂载或 `GITHUB_TOKEN_FILE` 路径错误                                                               |
+| CrashLoop `GITCODE_OWNER and GITCODE_REPO`              | 在 `bot1-env` ConfigMap 中写明镜像仓，或挂载可用的 `prow-config`                                                 |
+| 重复创建 MR                                                 | 是否误设 `replicas > 1`；或 PVC 未挂载导致状态丢失                                                                |
 | `Must be a tester of this merge request`                | 默认已跳过 `request_test`（`BOT1_TRIGGER_CODEARTS_CI=0`）；若必须 API 触发则设 `GITCODE_TESTERS` 为 token 账号 login |
-| GitHub 无 `ci-running` 但有 CI 结果                          | 旧版把 label 与 `request_test` 绑定；更新镜像后 MR 创建即打 `ci-running`，与 CI 触发方式无关 |
-| git push 403                                            | GitHub/GitCode token 权限不足                                                            |
-| ImagePullBackOff                                        | 多节点未 push 镜像到仓库                                                                      |
+| GitHub 无 `ci-running` 但有 CI 结果                          | 旧版把 label 与 `request_test` 绑定；更新镜像后 MR 创建即打 `ci-running`，与 CI 触发方式无关                               |
+| git push 403                                            | GitHub/GitCode token 权限不足                                                                          |
+| ImagePullBackOff                                        | 多节点未 push 镜像到仓库                                                                                    |
 
 
 ---
+
+
 
 ## 15. 不用 K8s 时（单机 systemd，可选）
 

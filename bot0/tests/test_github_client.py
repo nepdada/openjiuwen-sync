@@ -89,7 +89,13 @@ def test_create_pull_request_returns_number() -> None:
     ) == 99
     client._http.post.assert_called_once_with(
         "/repos/org/repo/pulls",
-        json={"title": "title", "head": "feature", "body": "body", "base": "main"},
+        json={
+            "title": "title",
+            "head": "feature",
+            "body": "body",
+            "base": "main",
+            "maintainer_can_modify": False,
+        },
     )
     client.close()
 
