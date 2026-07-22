@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, Union
 
 import httpx
 
 from shared.utils.sha import normalize_sha
+
+TokenProvider = Callable[[], str]
 
 _MERGE_FALLBACK_STATUS = frozenset({405, 422})
 
@@ -21,16 +23,24 @@ GITCODE_MIRROR_LABEL = "check-successful"
 
 
 class GitHubSyncClient:
-    def __init__(self, token: str, *, timeout: float = 60.0) -> None:
+    def __init__(self, token: Union[str, TokenProvider], *, timeout: float = 60.0) -> None:
+        if callable(token):
+            self._token_provider: TokenProvider = token
+        else:
+            static = str(token)
+            self._token_provider = lambda: static
         self._http = httpx.Client(
             base_url="https://api.github.com",
             timeout=timeout,
             headers={
-                "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
+            event_hooks={"request": [self._inject_auth]},
         )
+
+    def _inject_auth(self, request: httpx.Request) -> None:
+        request.headers["Authorization"] = f"Bearer {self._token_provider()}"
 
     def close(self) -> None:
         self._http.close()

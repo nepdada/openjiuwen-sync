@@ -147,3 +147,20 @@ def test_delete_branch_raises_on_other_422() -> None:
     with pytest.raises(httpx.HTTPStatusError):
         client.delete_branch("org/repo", "feature")
     client.close()
+
+
+def test_github_sync_client_accepts_token_provider() -> None:
+    calls: list[str] = []
+
+    def provider() -> str:
+        calls.append("called")
+        return "provider-token"
+
+    client = GitHubSyncClient(provider)
+    request = httpx.Request("GET", "https://api.github.com/rate_limit")
+    # Exercise the same hook httpx will call
+    for hook in client._http.event_hooks["request"]:
+        hook(request)
+    assert request.headers["Authorization"] == "Bearer provider-token"
+    assert calls == ["called"]
+    client.close()
