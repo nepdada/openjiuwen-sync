@@ -9,6 +9,7 @@ from typing import Optional
 
 from shared.config import (
     DEFAULT_CONFIG_FILE,
+    DEFAULT_GITHUB_FORK_TOKEN_FILES,
     DEFAULT_GITHUB_TOKEN_FILES,
     DEFAULT_GITCODE_TOKEN_FILES,
     MirrorMap,
@@ -19,8 +20,8 @@ from shared.config import (
     parse_env_bool,
     read_token_file,
     resolve_env_file,
-    resolve_github_fork_token,
 )
+from shared.github_app import GitHubAppCredentials, load_github_app_credentials_from_env
 from shared.gitcode_comments.rules import SYNC_MODE_DENYLIST, normalize_sync_mode
 
 DEFAULT_BOT0_ENV_FILES = (
@@ -73,6 +74,12 @@ class Bot0Config:
     comment_sync_transport_filters: bool
     comment_sync_marker: str
     comment_sync_mode: str
+    github_app: Optional[GitHubAppCredentials] = None
+    github_fork_token_configured: bool = False
+
+    @property
+    def uses_github_app(self) -> bool:
+        return self.github_app is not None
 
     def gitcode_remote_url(self, target: MirrorTarget) -> str:
         return self.gitcode_clone_url_template.format(
@@ -81,10 +88,10 @@ class Bot0Config:
             repo=target.gitcode_repo,
         )
 
-    def github_remote_url(self, github_repo: str) -> str:
+    def github_remote_url(self, github_repo: str, *, token: str | None = None) -> str:
         owner, repo = github_repo.split("/", 1)
         return self.github_clone_url_template.format(
-            token=self.github_token,
+            token=self.github_token if token is None else token,
             owner=owner,
             repo=repo,
         )
@@ -132,6 +139,23 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return parse_env_bool(os.getenv(name, ""), default=default)
 
 
+def _default_github_app_account(mirror_map: MirrorMap) -> str:
+    for repo in sorted(mirror_map.mapped_github_repos()):
+        if "/" in repo:
+            return repo.split("/", 1)[0]
+    return ""
+
+
+def _explicit_github_fork_token() -> str:
+    token = os.getenv("GITHUB_FORK_TOKEN", "").strip()
+    if not token:
+        token = read_token_file(
+            os.getenv("GITHUB_FORK_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITHUB_FORK_TOKEN_FILES)
+        )
+    return token
+
+
 def _safe_is_file(path: Path) -> bool:
     try:
         return path.is_file()
@@ -169,13 +193,6 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
     if env_file:
         load_env_file_into_os(env_file)
 
-    github_token = os.getenv("GITHUB_TOKEN", "").strip()
-    if not github_token:
-        github_token = read_token_file(
-            os.getenv("GITHUB_TOKEN_FILE", "").strip()
-            or first_existing_file(DEFAULT_GITHUB_TOKEN_FILES)
-        )
-
     gitcode_token = os.getenv("GITCODE_ACCESS_TOKEN", "").strip()
     if not gitcode_token:
         gitcode_token = read_token_file(
@@ -186,12 +203,49 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
     prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
     mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
 
+    github_app = load_github_app_credentials_from_env()
+    if github_app is not None and not github_app.installation_id and not github_app.account_login:
+        account = os.getenv("GITHUB_APP_ACCOUNT", "").strip() or _default_github_app_account(
+            mirror_map
+        )
+        if account:
+            github_app = GitHubAppCredentials(
+                app_id=github_app.app_id,
+                private_key_pem=github_app.private_key_pem,
+                installation_id=github_app.installation_id,
+                account_login=account,
+            )
+
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
     if not github_token:
-        raise ValueError("GITHUB_TOKEN or GITHUB_TOKEN_FILE is required")
+        github_token = read_token_file(
+            os.getenv("GITHUB_TOKEN_FILE", "").strip()
+            or first_existing_file(DEFAULT_GITHUB_TOKEN_FILES)
+        )
+
+    if github_app is None and not github_token:
+        raise ValueError(
+            "GitHub auth required: set GITHUB_APP_ID + private key "
+            "(openjiuwen-release-bot), or GITHUB_TOKEN / GITHUB_TOKEN_FILE"
+        )
     if not gitcode_token:
         raise ValueError("GITCODE_ACCESS_TOKEN or GITCODE_TOKEN_FILE is required")
     if not mirror_map.entries and mirror_map.default is None:
         raise ValueError("BOT_MIRROR_MAP or GITCODE_OWNER/GITCODE_REPO is required")
+
+    explicit_fork = _explicit_github_fork_token()
+    if explicit_fork:
+        github_fork_token = explicit_fork
+        fork_configured = True
+    elif github_app is None:
+        github_fork_token = github_token
+        fork_configured = False
+    else:
+        github_fork_token = ""
+        fork_configured = False
+
+    # when App configured, clear stored PAT so callers cannot accidentally use it
+    stored_github_token = "" if github_app is not None else github_token
 
     state_file, git_workdir = _resolve_data_paths()
 
@@ -203,8 +257,8 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
         )
 
     return Bot0Config(
-        github_token=github_token,
-        github_fork_token=resolve_github_fork_token(fallback=github_token),
+        github_token=stored_github_token,
+        github_fork_token=github_fork_token,
         gitcode_token=gitcode_token,
         mirror_map=mirror_map,
         github_clone_url_template=os.getenv(
@@ -270,4 +324,6 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
             os.getenv("BOT0_COMMENT_SYNC_MODE", "").strip()
             or os.getenv("BOT2_COMMENT_SYNC_MODE", SYNC_MODE_DENYLIST),
         ),
+        github_app=github_app,
+        github_fork_token_configured=fork_configured,
     )
