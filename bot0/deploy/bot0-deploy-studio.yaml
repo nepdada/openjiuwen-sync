@@ -1,5 +1,6 @@
 # Bot 0 studio instance: separate Deployment/ConfigMap/PVC from main bot0-gitcode-sync.
-# Shares GitHub/GitCode tokens with main Bot 0 (bot0-github-token / bot0-gitcode-token).
+# Shares GitHub App with main Bot 0 (bot0-github-app ← openjiuwen-release-bot.pem;
+# bot0-github-token optional PAT fallback; bot0-gitcode-token / bot0-github-fork-token).
 #
 #   export BOT0_IMAGE=bot0-gitcode-sync-studio:TAG
 #   sed "s|REPLACE_ME_IMAGE|${BOT0_IMAGE}|g" bot0/deploy/bot0-deploy-studio.yaml | kubectl apply -f -
@@ -45,6 +46,26 @@ spec:
               value: /data/bot0-studio
             - name: GITHUB_TOKEN_FILE
               value: /secrets/github-token/token
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot0-github-app
+                  key: app-id
+                  optional: true
+            - name: GITHUB_APP_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot0-github-app
+                  key: installation-id
+                  optional: true
+            - name: GITHUB_APP_ACCOUNT
+              valueFrom:
+                secretKeyRef:
+                  name: bot0-github-app
+                  key: account
+                  optional: true
+            - name: GITHUB_APP_PRIVATE_KEY_FILE
+              value: /secrets/github-app/private-key.pem
             - name: GITHUB_FORK_TOKEN_FILE
               value: /secrets/github-fork-token/token
             - name: GITCODE_TOKEN_FILE
@@ -70,6 +91,9 @@ spec:
               mountPath: /data/bot0-studio
             - name: github-token
               mountPath: /secrets/github-token
+              readOnly: true
+            - name: github-app
+              mountPath: /secrets/github-app
               readOnly: true
             - name: github-fork-token
               mountPath: /secrets/github-fork-token
@@ -105,6 +129,14 @@ spec:
         - name: github-token
           secret:
             secretName: bot0-github-token
+            optional: true
+        - name: github-app
+          secret:
+            secretName: bot0-github-app
+            optional: true
+            items:
+              - key: private-key.pem
+                path: private-key.pem
         - name: github-fork-token
           secret:
             secretName: bot0-github-fork-token

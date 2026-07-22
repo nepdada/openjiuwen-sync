@@ -1,4 +1,5 @@
 # Bot 0: GitCode MR merged webhook → GitHub branch sync
+# GitHub App openjiuwen-release-bot preferred over PAT (bot0-github-app Secret).
 # Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 1 / Bot 2).
 #
 #   export BOT0_IMAGE=your-registry/bot0-gitcode-sync:TAG
@@ -45,6 +46,26 @@ spec:
               value: /data/bot0
             - name: GITHUB_TOKEN_FILE
               value: /secrets/github-token/token
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot0-github-app
+                  key: app-id
+                  optional: true
+            - name: GITHUB_APP_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot0-github-app
+                  key: installation-id
+                  optional: true
+            - name: GITHUB_APP_ACCOUNT
+              valueFrom:
+                secretKeyRef:
+                  name: bot0-github-app
+                  key: account
+                  optional: true
+            - name: GITHUB_APP_PRIVATE_KEY_FILE
+              value: /secrets/github-app/private-key.pem
             - name: GITHUB_FORK_TOKEN_FILE
               value: /secrets/github-fork-token/token
             - name: GITCODE_TOKEN_FILE
@@ -69,6 +90,9 @@ spec:
               mountPath: /data/bot0
             - name: github-token
               mountPath: /secrets/github-token
+              readOnly: true
+            - name: github-app
+              mountPath: /secrets/github-app
               readOnly: true
             - name: github-fork-token
               mountPath: /secrets/github-fork-token
@@ -104,6 +128,14 @@ spec:
         - name: github-token
           secret:
             secretName: bot0-github-token
+            optional: true
+        - name: github-app
+          secret:
+            secretName: bot0-github-app
+            optional: true
+            items:
+              - key: private-key.pem
+                path: private-key.pem
         - name: github-fork-token
           secret:
             secretName: bot0-github-fork-token

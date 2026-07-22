@@ -115,11 +115,36 @@ cd /opt/github-gitcode-pr-src
 
 | 文件                           | Bot 0 用途                               |
 | ---------------------------- | -------------------------------------- |
-| `github-token`               | GitHub API + upstream `git push`       |
+| `openjiuwen-release-bot.pem` | **推荐** GitHub App 私钥（prod+studio 共用） |
+| `bot0-github-app-id` 等       | App ID / Installation ID               |
+| `github-token`               | 可选 PAT 回退                             |
 | `gitcode-token`              | GitCode API + `git fetch`              |
-| （可选）`bot0-github-fork`       | 个人 fork 仓 push/删 export 分支（原生 MR 导出）   |
+| `bot0-github-fork`           | 个人 fork 仓 PAT（原生 MR 导出）               |
 | （新建）`gitcode-webhook-secret` | 与 GitCode Webhook 配置中的 Secret 一致，一行字符串 |
 
+
+### 4.1 GitHub App（推荐）
+
+Bot 0 使用 **openjiuwen-release-bot** App；生产与 studio **共用** Secret `bot0-github-app`。
+
+**App 权限建议：** Contents = Read&Write；Pull requests = Read&Write；Metadata = Read。安装到映射的 GitHub org（如 `openJiuwen-ai`）。
+
+```bash
+# PEM on host: /opt/prowx-secrets/openjiuwen-release-bot.pem
+echo -n 'YOUR_APP_ID' | sudo tee /opt/prowx-secrets/bot0-github-app-id
+echo -n 'YOUR_INSTALLATION_ID' | sudo tee /opt/prowx-secrets/bot0-github-app-installation-id
+# optional instead of installation-id:
+# echo -n 'openJiuwen-ai' | sudo tee /opt/prowx-secrets/bot0-github-app-account
+
+kubectl -n prow create secret generic bot0-github-app \
+  --from-literal=app-id="$(tr -d '[:space:]' < /opt/prowx-secrets/bot0-github-app-id)" \
+  --from-literal=installation-id="$(tr -d '[:space:]' < /opt/prowx-secrets/bot0-github-app-installation-id)" \
+  --from-literal=account=openJiuwen-ai \
+  --from-file=private-key.pem=/opt/prowx-secrets/openjiuwen-release-bot.pem \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+`installation-id` 与 `account` 二选一即可。启动日志应出现 `github auth=app app_id=... (openjiuwen-release-bot)`。
 
 ```bash
 sudo mkdir -p /opt/prowx-secrets
@@ -224,6 +249,9 @@ cd /opt/github-gitcode-pr-src
 kubectl create namespace prow --dry-run=client -o yaml | kubectl apply -f -
 
 # 7.2 Token Secret（若已存在可跳过）
+# 推荐先创建 bot0-github-app（§4.1）；github-token 仅作 PAT 回退
+kubectl -n prow create secret generic bot0-github-app \
+  ... # 见 §4.1
 kubectl -n prow create secret generic github-token \
   --from-file=token=/opt/prowx-secrets/github-token \
   --dry-run=client -o yaml | kubectl apply -f -
@@ -432,6 +460,18 @@ kubectl -n prow exec deploy/bot0-gitcode-sync -- \
 
 ## 11. 更新版本
 
+### 11a. Bot 0 Studio（可选）
+
+与 Bot 1 studio 同模式：单独 Deployment / ConfigMap / PVC / Ingress，**复用** 下列 Secret：
+
+| 资源 | 生产 | Studio |
+| --- | --- | --- |
+| Deployment | `bot0-gitcode-sync` | `bot0-gitcode-sync-studio` |
+| PVC | `bot0-data` → `/data/bot0` | `bot0-studio-data` → `/data/bot0-studio` |
+| ConfigMap | `bot0-env` ← `bot0.env` | `bot0-studio-env` ← `bot0-studio.env` |
+| Webhook Secret | `bot0-webhook` | `bot0-studio-webhook`（独立） |
+| 共用 Secret | `bot0-github-app`, 可选 `bot0-github-token`, `bot0-gitcode-token`, `bot0-github-fork-token` | **复用** `bot0-github-app` 等同上 |
+
 ```bash
 # 开发机
 tar czf github-gitcode-pr-bot0.tgz shared GitCode-API bot0
@@ -509,7 +549,7 @@ kubectl -n prow rollout restart deployment/bot0-gitcode-sync-studio
 | 方向         | GitCode → GitHub 分支         | GitHub → GitCode MR    | GitCode CI → GitHub 评论 |
 | 对外 Ingress | **必须**（GitCode Webhook）     | **必须**（GitHub Webhook） | 默认不需要                  |
 | 持久化        | PVC `bot0-data`             | PVC `bot1-data`        | PVC `bot2-data`        |
-| 共用 Secret  | github-token, gitcode-token | 同左                     | 同左                     |
+| 共用 Secret  | bot0-github-app, 可选 github-token, gitcode-token | 同左                     | 同左                     |
 
 
 **典型合入链路**：
@@ -551,7 +591,7 @@ GitHub PR → Bot 1 镜像 → GitCode MR + CI → 人工/门禁合入 GitCode
 | GitHub 分支领先 GitCode                             | 确认 `BOT0_FORCE_PUSH=true`                                                      |
 | 重复 push / 重复关 PR                                | 是否 `replicas > 1`；或 PVC 未挂载                                                    |
 | 与 Bot 1 `/webhook` 冲突                           | 改用 `/gitcode/webhook` 路径（§8b）                                                  |
-| CrashLoop `ValueError: token`                   | Secret 未挂载或 `GITHUB_TOKEN_FILE` 路径错误                                           |
+| CrashLoop `ValueError: token` / auth 失败        | 检查 `bot0-github-app` 是否挂载；日志应出现 `github auth=app ... (openjiuwen-release-bot)`；无 App 时确认 `bot0-github-token` 与 `GITHUB_TOKEN_FILE` |
 | ImagePullBackOff                                | 多节点未 push 镜像到仓库                                                                |
 | 关 PR 失败但分支已同步                                   | 正常：同步成功优先；查日志 `WARN: Bot0 failed to close GitHub PR`                           |
 | Merge API 405 / `Merge commits are not allowed` | 查 `allow_*_merge`；设 `BOT0_GITHUB_PR_MERGE_METHOD=rebase`（或 squash/merge 与仓库一致） |
