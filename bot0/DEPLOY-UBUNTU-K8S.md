@@ -249,9 +249,7 @@ cd /opt/github-gitcode-pr-src
 kubectl create namespace prow --dry-run=client -o yaml | kubectl apply -f -
 
 # 7.2 Token Secret（若已存在可跳过）
-# 推荐先创建 bot0-github-app（§4.1）；github-token 仅作 PAT 回退
-kubectl -n prow create secret generic bot0-github-app \
-  ... # 见 §4.1
+# 推荐先创建 bot0-github-app（完整命令见 §4.1）；github-token 仅作 PAT 回退
 kubectl -n prow create secret generic github-token \
   --from-file=token=/opt/prowx-secrets/github-token \
   --dry-run=client -o yaml | kubectl apply -f -
