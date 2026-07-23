@@ -52,7 +52,16 @@ def test_update_mirror_pr_refreshes_description_only(monkeypatch) -> None:
     client = MagicMock()
     client.pulls.update.return_value = MagicMock(number=9, iid=9)
     client.pulls.get.return_value = {
-        "description": "<!-- bot1-mirror-meta -->\nhead_sha: abc1234567890abcdef1234567890abcdef1234"
+        "description": (
+            "<!-- bot1-mirror-meta -->\n"
+            "head_sha: abc1234567890abcdef1234567890abcdef1234\n"
+            "<!-- /bot1-mirror-meta -->\n\n"
+            "GitHub author: [@alice](https://gitcode.com/alice)\n\n"
+            "<!-- bot1-related-issues -->\n"
+            "Linked Closing Issues:\n"
+            "- [#24](https://gitcode.com/o/r/issues/24)\n"
+            "<!-- /bot1-related-issues -->\n"
+        )
     }
 
     mirror = _service(client)
@@ -69,6 +78,7 @@ def test_update_mirror_pr_refreshes_description_only(monkeypatch) -> None:
         base_sha="def",
         github_pr_title="t",
         github_pr_url="https://github.com/a/b/pull/1",
+        github_user="alice",
     )
 
     assert ok is True
@@ -76,6 +86,9 @@ def test_update_mirror_pr_refreshes_description_only(monkeypatch) -> None:
     kwargs = client.pulls.update.call_args.kwargs
     assert kwargs["number"] == 9
     assert "head_sha: abc1234567890abcdef1234567890abcdef1234" in kwargs["body"]
+    assert "[@alice](https://gitcode.com/alice)" in kwargs["body"]
+    assert "<!-- bot1-related-issues -->" in kwargs["body"]
+    assert "#24" in kwargs["body"]
     client.issues.update.assert_not_called()
 
 
@@ -86,7 +99,9 @@ def test_update_mirror_pr_tries_issues_fallback(monkeypatch) -> None:
     fresh = {
         "description": "<!-- bot1-mirror-meta -->\nhead_sha: abc1234567890abcdef1234567890abcdef1234"
     }
-    client.pulls.get.side_effect = [stale, stale, fresh]
+    # Extra initial get for merge_mirror_body_metadata, then two pulls.update
+    # verifies, then issues.update verify.
+    client.pulls.get.side_effect = [stale, stale, stale, fresh]
     client.pulls.update.return_value = MagicMock(number=9, iid=9)
 
     mirror = _service(client)

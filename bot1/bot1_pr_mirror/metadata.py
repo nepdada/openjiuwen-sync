@@ -11,6 +11,10 @@ META_END = "<!-- /bot1-mirror-meta -->"
 META_SYNC_COMMENT = "<!-- bot1-mirror-meta-comment -->"
 
 _FIELD_RE = re.compile(r"^([a-z_]+):\s*(.+?)\s*$", re.MULTILINE)
+_META_BLOCK_RE = re.compile(
+    re.escape(META_START) + r"[\s\S]*?" + re.escape(META_END),
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,41 @@ def build_mirror_meta_sync_comment(*, mirror_body: str, head_sha: str) -> str:
         f"(GitCode MR description could not be updated).\n\n"
         f"{mirror_body}"
     )
+
+
+def extract_mirror_meta_block(body: Optional[str]) -> Optional[str]:
+    """Return the fenced bot1-mirror-meta block from ``body``, if present."""
+    if not body:
+        return None
+    match = _META_BLOCK_RE.search(body)
+    if not match:
+        return None
+    return match.group(0)
+
+
+def merge_mirror_body_metadata(current: str, template: str) -> str:
+    """Update mirror metadata without wiping human/Bot1 content.
+
+    Replaces (or prepends) only the ``bot1-mirror-meta`` fence from ``template``.
+    Preserves the rest of ``current`` — including GitHub author markdown links,
+    free-form description text, and the ``bot1-related-issues`` fence.
+    When ``current`` is empty, returns ``template`` unchanged.
+    """
+    new_meta = extract_mirror_meta_block(template)
+    if not (current or "").strip():
+        return template
+    if not new_meta:
+        return current
+
+    match = _META_BLOCK_RE.search(current)
+    if match:
+        return current[: match.start()] + new_meta + current[match.end() :]
+
+    # Existing body without meta: prepend metadata, keep the rest intact.
+    rest = current.lstrip("\n")
+    if rest:
+        return new_meta + "\n\n" + rest
+    return new_meta
 
 
 def parse_mirror_body(body: Optional[str]) -> Optional[MirrorMetadata]:

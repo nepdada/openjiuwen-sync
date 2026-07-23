@@ -209,11 +209,7 @@ class PendingMirrorPoller:
         store: StateStore,
         pending_list: list[PendingPR],
     ) -> None:
-        """Re-pull closingIssuesReferences for every active mirror MR.
-
-        Covers sidebar-only issue links (no webhook) and Bot3 mapping catch-up.
-        Skips PRs still waiting in the pending gate queue.
-        """
+        """Run the single symmetric issue-link reconcile for active mirror MRs."""
         pending_keys = {item.state_key for item in pending_list}
         records = [
             record
