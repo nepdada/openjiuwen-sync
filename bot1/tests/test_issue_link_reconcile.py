@@ -180,6 +180,123 @@ def test_handler_reconcile_issue_links_runs_without_pending_list(
     assert saved.linked_gitcode_issues == [456]
 
 
+def test_apply_issue_links_ignores_reverse_echo_and_keeps_reverse_pairs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    handler = PREventHandler(config, store)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        linked_gitcode_issues=[20],
+        linked_github_issues=[715],  # reverse-written echo
+        linked_issue_pairs=[(10, 20), (715, 21)],
+    )
+    from bot1_pr_mirror.models.events import PullRequestEvent
+    from shared.config.mirror_map import MirrorTarget
+
+    event = PullRequestEvent(
+        action="edited",
+        delivery_id="",
+        github_pr=123,
+        head_repo="acme/demo",
+        head_ref="feat",
+        head_sha="a" * 40,
+        base_repo="acme/demo",
+        base_ref="main",
+        base_sha="b" * 40,
+        merged=False,
+        pr_title="t",
+        pr_url="u",
+        github_user="alice",
+    )
+    target = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror")
+    mirror = MagicMock()
+    mirror.ensure_issue_links.return_value = [20]
+
+    monkeypatch.setattr(handler, "_list_github_closing_issues", lambda _event: [10, 715])
+    captured: dict = {}
+
+    def _fake_plan(*args, **kwargs):
+        captured["ignore"] = list(kwargs.get("ignore_github_numbers") or [])
+        from bot1_pr_mirror.issue_links import IssueLinkPlan
+
+        return IssueLinkPlan(
+            mapped=[(10, 20)],
+            pending_github=[],
+            ignored_github=list(kwargs.get("ignore_github_numbers") or []),
+        )
+
+    monkeypatch.setattr(handler, "_plan_mirror_issue_links", _fake_plan)
+
+    updated = handler._apply_issue_links(
+        event=event, target=target, mirror=mirror, record=record
+    )
+
+    mirror.ensure_issue_links.assert_called_once_with(42, [20])
+    assert captured["ignore"] == [715]
+    assert updated.linked_gitcode_issues == [20]
+    assert updated.linked_github_issues == [715]
+    assert (10, 20) in updated.linked_issue_pairs
+    assert (715, 21) in updated.linked_issue_pairs
+
+
+def test_apply_issue_links_swallows_errors(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    handler = PREventHandler(config, store)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        linked_github_issues=[715],
+    )
+    from bot1_pr_mirror.models.events import PullRequestEvent
+    from shared.config.mirror_map import MirrorTarget
+
+    event = PullRequestEvent(
+        action="edited",
+        delivery_id="",
+        github_pr=123,
+        head_repo="acme/demo",
+        head_ref="feat",
+        head_sha="a" * 40,
+        base_repo="acme/demo",
+        base_ref="main",
+        base_sha="b" * 40,
+        merged=False,
+        pr_title="t",
+        pr_url="u",
+        github_user="alice",
+    )
+    monkeypatch.setattr(
+        handler,
+        "_list_github_closing_issues",
+        lambda _event: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    updated = handler._apply_issue_links(
+        event=event,
+        target=MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror"),
+        mirror=MagicMock(),
+        record=record,
+    )
+    assert updated.linked_github_issues == [715]
+
+
 def test_apply_issue_links_removes_when_github_unlinks(tmp_path: Path, monkeypatch) -> None:
     config = _config(tmp_path)
     store = JsonFileStateStore(config.state_file)

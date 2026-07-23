@@ -127,6 +127,22 @@ def test_plan_issue_links_splits_mapped_and_pending() -> None:
     assert plan.gitcode_issue_numbers == [456]
 
 
+def test_plan_issue_links_ignores_reverse_echo_github_numbers() -> None:
+    lookups = {
+        715: ("openJiuwen/agent-core", 456),
+        716: ("openJiuwen/agent-core", 457),
+    }
+    plan = plan_issue_links(
+        github_issue_numbers=[715, 716],
+        lookup=lambda n: lookups.get(n),
+        preferred_gitcode_repo="openJiuwen/agent-core",
+        ignore_github_numbers=[715],
+    )
+    assert plan.mapped == [(716, 457)]
+    assert plan.ignored_github == [715]
+    assert plan.pending_github == []
+
+
 def test_build_gitcode_issue_link_set_unions_and_keeps_sources() -> None:
     link_set = build_gitcode_issue_link_set(
         api_numbers=[20, 20, 0, "21", None],

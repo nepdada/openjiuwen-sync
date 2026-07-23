@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 # GitHub closing keywords (case-insensitive) followed by #N.
@@ -26,6 +26,8 @@ class IssueLinkPlan:
 
     mapped: list[tuple[int, int]]  # (github_issue, gitcode_issue)
     pending_github: list[int]
+    # Reverse-sync echoes (Bot1-written GitHub closing lines) skipped for loop prevention.
+    ignored_github: list[int] = field(default_factory=list)
 
     @property
     def gitcode_issue_numbers(self) -> list[int]:
@@ -424,10 +426,17 @@ def plan_issue_links(
     github_issue_numbers: list[int],
     lookup: Callable[[int], Optional[tuple[str, int]]],
     preferred_gitcode_repo: str = "",
+    ignore_github_numbers: Iterable[object] = (),
 ) -> IssueLinkPlan:
-    """Map GitHub issue numbers via ``lookup``; prefer preferred_gitcode_repo when set."""
+    """Map GitHub issue numbers via ``lookup``; prefer preferred_gitcode_repo when set.
+
+    ``ignore_github_numbers`` skips Bot1 reverse-sync echoes so they are not
+    treated as human GitHub associations and rewritten onto GitCode.
+    """
+    ignore = set(_dedupe_positive_ints(ignore_github_numbers))
     mapped: list[tuple[int, int]] = []
     pending: list[int] = []
+    ignored: list[int] = []
     seen_github: set[int] = set()
     seen_gitcode: set[int] = set()
     preferred = (preferred_gitcode_repo or "").strip()
@@ -440,6 +449,9 @@ def plan_issue_links(
         if number in seen_github:
             continue
         seen_github.add(number)
+        if number in ignore:
+            ignored.append(number)
+            continue
         result = lookup(number)
         if result is None:
             pending.append(number)
@@ -453,7 +465,11 @@ def plan_issue_links(
         seen_gitcode.add(gitcode_n)
         mapped.append((number, gitcode_n))
 
-    return IssueLinkPlan(mapped=mapped, pending_github=pending)
+    return IssueLinkPlan(
+        mapped=mapped,
+        pending_github=pending,
+        ignored_github=ignored,
+    )
 
 
 def plan_reverse_issue_links(
