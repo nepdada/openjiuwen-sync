@@ -1,9 +1,9 @@
-"""Plan and format GitHub → GitCode issue links for mirror MRs."""
+"""Plan and format PR↔issue links for mirror MRs (GitHub ↔ GitCode)."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Optional
 
@@ -30,6 +30,65 @@ class IssueLinkPlan:
     @property
     def gitcode_issue_numbers(self) -> list[int]:
         return [gitcode_n for _, gitcode_n in self.mapped]
+
+
+@dataclass(frozen=True)
+class GitCodeIssueLinkSet:
+    """Current GitCode MR↔issue associations from API and bot-managed body lines.
+
+    Forward sync writes ``Related issue: [#N](...)`` into the MR body (GitCode
+    associates via issue URLs). Humans / the GitCode UI may also link issues
+    through the native ``pulls/.../issues`` API. Reverse sync needs both, but
+    must keep sources distinct so Bot1-written body links can be ignored later
+    when preventing echo loops.
+    """
+
+    api_numbers: list[int]
+    body_managed_numbers: list[int]
+
+    @property
+    def all_numbers(self) -> list[int]:
+        """Union used as the effective GitCode-side association set."""
+        return _dedupe_positive_ints(
+            list(self.api_numbers) + list(self.body_managed_numbers)
+        )
+
+    @property
+    def api_only_numbers(self) -> list[int]:
+        body = set(self.body_managed_numbers)
+        return [n for n in self.api_numbers if n not in body]
+
+    @property
+    def body_only_numbers(self) -> list[int]:
+        api = set(self.api_numbers)
+        return [n for n in self.body_managed_numbers if n not in api]
+
+
+def _dedupe_positive_ints(values: Iterable[object]) -> list[int]:
+    numbers: list[int] = []
+    seen: set[int] = set()
+    for raw in values:
+        try:
+            number = int(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if number <= 0 or number in seen:
+            continue
+        seen.add(number)
+        numbers.append(number)
+    return numbers
+
+
+def build_gitcode_issue_link_set(
+    *,
+    api_numbers: Iterable[object] = (),
+    body_managed_numbers: Iterable[object] = (),
+) -> GitCodeIssueLinkSet:
+    """Normalize API + body sources into a :class:`GitCodeIssueLinkSet`."""
+    return GitCodeIssueLinkSet(
+        api_numbers=_dedupe_positive_ints(api_numbers),
+        body_managed_numbers=_dedupe_positive_ints(body_managed_numbers),
+    )
 
 
 def parse_closing_issue_numbers_from_body(body: Optional[str]) -> list[int]:

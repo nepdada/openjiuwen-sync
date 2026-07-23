@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+from gitcode_api._exceptions import GitCodeAPIError
+
 from bot1_pr_mirror.gitcode_mirror import GitCodeMirrorService
 
 
@@ -16,6 +18,61 @@ def _service(client: MagicMock) -> GitCodeMirrorService:
         branch_repo="test-sync",
         codearts_test_env="ci",
     )
+
+
+def test_list_linked_issue_numbers_reads_api() -> None:
+    client = MagicMock()
+    client.pulls.list_issues.return_value = [
+        MagicMock(number=20),
+        {"number": 20},
+        MagicMock(number=19),
+        MagicMock(number=0),
+    ]
+
+    assert _service(client).list_linked_issue_numbers(9) == [20, 19]
+    client.pulls.list_issues.assert_called_once_with(
+        number=9, owner="openJiuwen", repo="test-sync"
+    )
+
+
+def test_list_linked_issue_numbers_returns_empty_on_api_error() -> None:
+    client = MagicMock()
+    client.pulls.list_issues.side_effect = GitCodeAPIError("boom", status_code=500)
+
+    assert _service(client).list_linked_issue_numbers(9) == []
+
+
+def test_read_linked_issue_set_unions_api_and_body_managed() -> None:
+    client = MagicMock()
+    client.pulls.list_issues.return_value = [MagicMock(number=20), MagicMock(number=21)]
+    client.pulls.get.return_value = MagicMock(
+        body=(
+            "meta\n\n"
+            "Related issue: [#20](https://gitcode.com/openJiuwen/test-sync/issues/20)\n"
+            "Related issue: [#19](https://gitcode.com/openJiuwen/test-sync/issues/19)\n"
+        ),
+        description="",
+    )
+
+    link_set = _service(client).read_linked_issue_set(9)
+
+    assert link_set.api_numbers == [20, 21]
+    assert link_set.body_managed_numbers == [20, 19]
+    assert link_set.all_numbers == [20, 21, 19]
+    assert link_set.api_only_numbers == [21]
+    assert link_set.body_only_numbers == [19]
+
+
+def test_read_linked_issue_set_keeps_api_when_body_fetch_fails() -> None:
+    client = MagicMock()
+    client.pulls.list_issues.return_value = [MagicMock(number=20)]
+    client.pulls.get.side_effect = GitCodeAPIError("missing", status_code=404)
+
+    link_set = _service(client).read_linked_issue_set(9)
+
+    assert link_set.api_numbers == [20]
+    assert link_set.body_managed_numbers == []
+    assert link_set.all_numbers == [20]
 
 
 def test_ensure_issue_links_writes_labeled_markdown_without_api() -> None:

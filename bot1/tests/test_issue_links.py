@@ -5,6 +5,7 @@ from __future__ import annotations
 from bot1_pr_mirror.issue_links import (
     append_gitcode_issue_links,
     body_has_gitcode_issue_reference,
+    build_gitcode_issue_link_set,
     gitcode_issue_markdown_link,
     parse_closing_issue_numbers_from_body,
     plan_issue_links,
@@ -116,3 +117,22 @@ def test_plan_issue_links_splits_mapped_and_pending() -> None:
     assert plan.mapped == [(715, 456)]
     assert plan.pending_github == [800]
     assert plan.gitcode_issue_numbers == [456]
+
+
+def test_build_gitcode_issue_link_set_unions_and_keeps_sources() -> None:
+    link_set = build_gitcode_issue_link_set(
+        api_numbers=[20, 20, 0, "21", None],
+        body_managed_numbers=[21, 19, -1, "19"],
+    )
+    assert link_set.api_numbers == [20, 21]
+    assert link_set.body_managed_numbers == [21, 19]
+    assert link_set.all_numbers == [20, 21, 19]
+    assert link_set.api_only_numbers == [20]
+    assert link_set.body_only_numbers == [19]
+
+
+def test_build_gitcode_issue_link_set_empty() -> None:
+    link_set = build_gitcode_issue_link_set()
+    assert link_set.api_numbers == []
+    assert link_set.body_managed_numbers == []
+    assert link_set.all_numbers == []

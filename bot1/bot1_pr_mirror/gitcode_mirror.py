@@ -11,8 +11,10 @@ from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeAPIError
 
 from bot1_pr_mirror.issue_links import (
+    GitCodeIssueLinkSet,
     append_gitcode_issue_links,
     body_has_gitcode_issue_reference,
+    build_gitcode_issue_link_set,
     list_managed_gitcode_issue_numbers,
     remove_gitcode_issue_links,
 )
@@ -430,6 +432,7 @@ class GitCodeMirrorService:
         )
 
     def list_linked_issue_numbers(self, pr_number: int) -> list[int]:
+        """Return issue numbers from GitCode's native MR↔issue API."""
         write_client = self._mr_write_client()
         try:
             issues = write_client.pulls.list_issues(
@@ -450,11 +453,41 @@ class GitCodeMirrorService:
                 number = int(raw)
             except (TypeError, ValueError):
                 continue
-            if number in seen:
+            if number <= 0 or number in seen:
                 continue
             seen.add(number)
             numbers.append(number)
         return numbers
+
+    def read_linked_issue_set(self, pr_number: int) -> GitCodeIssueLinkSet:
+        """Read the current GitCode association set for a mirror MR.
+
+        Combines:
+        - native ``pulls.list_issues`` links (UI / platform associations)
+        - bot-managed ``Related issue`` / legacy ``Fixes #N`` lines in the body
+
+        ``all_numbers`` is the union (effective set). Source lists stay separate
+        for reverse-sync loop suppression later.
+        """
+        api_numbers = self.list_linked_issue_numbers(pr_number)
+        write_client = self._mr_write_client()
+        try:
+            body = self._fetch_mirror_description(write_client, pr_number)
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"fetch mirror PR #{pr_number} body for linked-issue set failed: {exc}",
+            )
+            body = ""
+        body_managed = list_managed_gitcode_issue_numbers(
+            body,
+            owner=self._mr_owner,
+            repo=self._mr_repo,
+        )
+        return build_gitcode_issue_link_set(
+            api_numbers=api_numbers,
+            body_managed_numbers=body_managed,
+        )
 
     def ensure_issue_links(self, pr_number: int, issue_numbers: list[int]) -> list[int]:
         """Sync GitCode issue links in the MR body to exactly ``issue_numbers``.
