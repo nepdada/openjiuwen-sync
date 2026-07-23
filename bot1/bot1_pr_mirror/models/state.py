@@ -50,6 +50,86 @@ class Bot2Fields:
 
 
 @dataclass
+class IssueLinkPair:
+    github_issue: int
+    gitcode_issue: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "github_issue": self.github_issue,
+            "gitcode_issue": self.gitcode_issue,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "IssueLinkPair":
+        return cls(
+            github_issue=int(data["github_issue"]),
+            gitcode_issue=int(data["gitcode_issue"]),
+        )
+
+
+@dataclass
+class IssueLinkTombstone:
+    github_issue: int
+    gitcode_issue: int
+    removed_by: str
+    removed_at: str
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = {
+            "github_issue": self.github_issue,
+            "gitcode_issue": self.gitcode_issue,
+            "removed_by": self.removed_by,
+            "removed_at": self.removed_at,
+        }
+        if self.reason:
+            payload["reason"] = self.reason
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "IssueLinkTombstone":
+        return cls(
+            github_issue=int(data["github_issue"]),
+            gitcode_issue=int(data["gitcode_issue"]),
+            removed_by=str(data["removed_by"]),
+            removed_at=str(data["removed_at"]),
+            reason=str(data.get("reason") or ""),
+        )
+
+
+@dataclass
+class PendingIssueLink:
+    side: str
+    issue: int
+    reason: str
+    first_seen_at: str
+    last_attempt_at: str
+    attempts: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "side": self.side,
+            "issue": self.issue,
+            "reason": self.reason,
+            "first_seen_at": self.first_seen_at,
+            "last_attempt_at": self.last_attempt_at,
+            "attempts": self.attempts,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PendingIssueLink":
+        return cls(
+            side=str(data["side"]),
+            issue=int(data["issue"]),
+            reason=str(data.get("reason") or ""),
+            first_seen_at=str(data.get("first_seen_at") or ""),
+            last_attempt_at=str(data.get("last_attempt_at") or ""),
+            attempts=int(data.get("attempts") or 1),
+        )
+
+
+@dataclass
 class MirrorSyncRecord:
     """One GitHub PR ↔ GitCode mirror mapping."""
 
@@ -78,6 +158,13 @@ class MirrorSyncRecord:
     linked_github_issues: list[int] = field(default_factory=list)
     # (github_issue, gitcode_issue) pairs for unlink sync / pending preserve.
     linked_issue_pairs: list[tuple[int, int]] = field(default_factory=list)
+    known_pairs: list[IssueLinkPair] = field(default_factory=list)
+    tombstones: list[IssueLinkTombstone] = field(default_factory=list)
+    github_managed_block_hash: Optional[str] = None
+    gitcode_managed_block_hash: Optional[str] = None
+    # Last successful GraphQL closingIssuesReferences snapshot (GitHub UI unlink).
+    last_github_native_issues: list[int] = field(default_factory=list)
+    pending_issue_links: list[PendingIssueLink] = field(default_factory=list)
 
     def find_snapshot(self, head_sha: str) -> Optional[MirrorSnapshot]:
         target = (head_sha or "").strip().lower()
@@ -115,6 +202,14 @@ class MirrorSyncRecord:
                 [int(github_n), int(gitcode_n)]
                 for github_n, gitcode_n in self.linked_issue_pairs
             ],
+            "known_pairs": [pair.to_dict() for pair in self.known_pairs],
+            "tombstones": [tombstone.to_dict() for tombstone in self.tombstones],
+            "github_managed_block_hash": self.github_managed_block_hash,
+            "gitcode_managed_block_hash": self.gitcode_managed_block_hash,
+            "last_github_native_issues": list(self.last_github_native_issues),
+            "pending_issue_links": [
+                pending.to_dict() for pending in self.pending_issue_links
+            ],
         }
 
     @classmethod
@@ -141,8 +236,82 @@ class MirrorSyncRecord:
                     linked_pairs.append((int(item[0]), int(item[1])))
             except (TypeError, ValueError):
                 continue
-        if not linked_pairs and linked_issues:
-            linked_pairs = [(0, number) for number in linked_issues]
+
+        has_known_pairs = "known_pairs" in data
+        known_pairs = [
+            IssueLinkPair.from_dict(item)
+            for item in (data.get("known_pairs") or [])
+        ]
+        legacy_unpaired_from_pairs: list[tuple[str, int]] = []
+        if not has_known_pairs and linked_pairs:
+            known_pairs = []
+            for github_n, gitcode_n in linked_pairs:
+                if github_n > 0 and gitcode_n > 0:
+                    known_pairs.append(
+                        IssueLinkPair(
+                            github_issue=github_n,
+                            gitcode_issue=gitcode_n,
+                        )
+                    )
+                elif github_n > 0 and gitcode_n <= 0:
+                    legacy_unpaired_from_pairs.append(("github", github_n))
+                elif gitcode_n > 0:
+                    legacy_unpaired_from_pairs.append(("gitcode", gitcode_n))
+
+        tombstones = [
+            IssueLinkTombstone.from_dict(item)
+            for item in (data.get("tombstones") or [])
+        ]
+
+        has_pending_issue_links = "pending_issue_links" in data
+        pending_issue_links = [
+            PendingIssueLink.from_dict(item)
+            for item in (data.get("pending_issue_links") or [])
+        ]
+        if not has_pending_issue_links:
+            pending_seen: set[tuple[str, int]] = set()
+            pending_issue_links = []
+
+            def _append_pending(side: str, issue: int, *, reason: str) -> None:
+                key = (side, issue)
+                if key in pending_seen:
+                    return
+                pending_seen.add(key)
+                pending_issue_links.append(
+                    PendingIssueLink(
+                        side=side,
+                        issue=issue,
+                        reason=reason,
+                        first_seen_at="",
+                        last_attempt_at="",
+                    )
+                )
+
+            for issue in pending_links:
+                _append_pending("github", issue, reason="")
+            for issue in pending_gitcode_links:
+                _append_pending("gitcode", issue, reason="")
+
+            for side, issue in legacy_unpaired_from_pairs:
+                _append_pending(side, issue, reason="legacy_unpaired")
+
+            paired_github = {
+                github_n
+                for github_n, gitcode_n in linked_pairs
+                if github_n > 0 and gitcode_n > 0
+            }
+            paired_gitcode = {
+                gitcode_n
+                for github_n, gitcode_n in linked_pairs
+                if github_n > 0 and gitcode_n > 0
+            }
+            for issue in linked_github:
+                if issue not in paired_github:
+                    _append_pending("github", issue, reason="legacy_unpaired")
+            for issue in linked_issues:
+                if issue not in paired_gitcode:
+                    _append_pending("gitcode", issue, reason="legacy_unpaired")
+
         return cls(
             state_key=str(data["state_key"]),
             github_pr=int(data["github_pr"]),
@@ -171,6 +340,12 @@ class MirrorSyncRecord:
             linked_gitcode_issues=linked_issues,
             linked_github_issues=linked_github,
             linked_issue_pairs=linked_pairs,
+            known_pairs=known_pairs,
+            tombstones=tombstones,
+            github_managed_block_hash=data.get("github_managed_block_hash"),
+            gitcode_managed_block_hash=data.get("gitcode_managed_block_hash"),
+            last_github_native_issues=_int_list("last_github_native_issues"),
+            pending_issue_links=pending_issue_links,
         )
 
 

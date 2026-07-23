@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
 from bot1_pr_mirror.config import Bot1Config
 from bot1_pr_mirror.handler import PREventHandler
-from bot1_pr_mirror.models.state import MirrorSyncRecord
+from bot1_pr_mirror.issue_links import (
+    GitCodeIssueLinkSet,
+    render_related_issues_block,
+)
+from bot1_pr_mirror.models.state import IssueLinkPair, MirrorSyncRecord
 from bot1_pr_mirror.poller import PendingMirrorPoller
 from bot1_pr_mirror.state import JsonFileStateStore
 from shared.config.mirror_map import MirrorMap, MirrorTarget
@@ -65,21 +70,7 @@ def test_poller_reconciles_issue_links_for_active_sync_without_pending(
     handler = MagicMock(spec=PREventHandler)
     handler.__enter__.return_value = handler
     handler.__exit__.return_value = None
-    forward_updated = MirrorSyncRecord(
-        state_key=record.state_key,
-        github_pr=record.github_pr,
-        github_repo=record.github_repo,
-        mirror_branch=record.mirror_branch,
-        base_branch=record.base_branch,
-        gitcode_owner=record.gitcode_owner,
-        gitcode_repo=record.gitcode_repo,
-        gitcode_pr_number=record.gitcode_pr_number,
-        last_head_sha=record.last_head_sha,
-        status="active",
-        linked_gitcode_issues=[20],
-    )
-    handler.reconcile_issue_links.return_value = forward_updated
-    handler.apply_reverse_issue_links.return_value = forward_updated
+    handler.reconcile_issue_links.return_value = record
 
     poller = PendingMirrorPoller(
         config,
@@ -94,13 +85,10 @@ def test_poller_reconciles_issue_links_for_active_sync_without_pending(
     assert called.state_key == "acme/demo#123"
     assert called.pending_github_issue_links == []
 
-    handler.apply_reverse_issue_links.assert_called_once()
-    reverse_arg = handler.apply_reverse_issue_links.call_args.args[0]
-    assert reverse_arg.state_key == "acme/demo#123"
-    assert reverse_arg.linked_gitcode_issues == [20]
+    handler.apply_reverse_issue_links.assert_not_called()
 
 
-def test_poller_runs_reverse_even_when_forward_reconcile_fails(
+def test_poller_never_runs_reverse_when_reconcile_fails(
     tmp_path: Path,
 ) -> None:
     config = _config(tmp_path)
@@ -123,8 +111,6 @@ def test_poller_runs_reverse_even_when_forward_reconcile_fails(
     handler.__enter__.return_value = handler
     handler.__exit__.return_value = None
     handler.reconcile_issue_links.side_effect = RuntimeError("forward boom")
-    handler.apply_reverse_issue_links.return_value = record
-
     poller = PendingMirrorPoller(
         config,
         store_factory=lambda: store,
@@ -133,11 +119,419 @@ def test_poller_runs_reverse_even_when_forward_reconcile_fails(
     )
     poller.run_once(log_waiting=False)
 
-    handler.apply_reverse_issue_links.assert_called_once()
-    assert handler.apply_reverse_issue_links.call_args.args[0].state_key == "acme/demo#123"
+    handler.reconcile_issue_links.assert_called_once_with(record)
+    handler.apply_reverse_issue_links.assert_not_called()
 
 
-def test_handler_reconcile_issue_links_runs_without_pending_list(
+def test_reconcile_uses_graphql_only_for_github_native_and_tracks_snapshot(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Reconcile must not union body Fixes into native (masks UI unlink)."""
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+        known_pairs=[IssueLinkPair(9, 90)],
+        last_github_native_issues=[9],
+    )
+    store.upsert_sync(record)
+    handler = PREventHandler(config, store)
+    github = MagicMock()
+    github.get_pull_request.return_value = {"body": "Fixes #9"}
+    github.fetch_closing_issue_numbers_graphql.return_value = []
+    github.ensure_related_issues_block.return_value = ([], None)
+    github.__enter__.return_value = github
+    github.__exit__.return_value = None
+    mirror = MagicMock()
+    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
+    mirror.read_mirror_description.return_value = ""
+    mirror.ensure_related_issues_block.return_value = ([], None)
+    captured: dict = {}
+
+    def _capture_plan(**kwargs):
+        captured.update(kwargs)
+        from bot1_pr_mirror.issue_links import IssueLinkReconcilePlan
+
+        return IssueLinkReconcilePlan(
+            desired_pairs=[],
+            known_pairs=[],
+            tombstones=[],
+            pending=[],
+        )
+
+    monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.call_github_with_retry",
+        lambda _config, fn, **kwargs: fn("token"),
+    )
+    monkeypatch.setattr(handler, "_mirror_service", lambda _target: mirror)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.plan_issue_link_reconcile",
+        _capture_plan,
+    )
+
+    updated = handler.reconcile_issue_links(record)
+
+    github.fetch_closing_issue_numbers_graphql.assert_called_once_with(
+        "acme",
+        "demo",
+        123,
+    )
+    github.list_closing_issue_numbers.assert_not_called()
+    assert captured["github"].native_github_issues == []
+    assert captured["prev_github_native_issues"] == [9]
+    assert captured["github_native_observation_ok"] is True
+    assert updated.last_github_native_issues == []
+
+
+def test_reconcile_skips_native_snapshot_update_when_graphql_fails(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+        known_pairs=[IssueLinkPair(9, 90)],
+        last_github_native_issues=[9],
+    )
+    store.upsert_sync(record)
+    handler = PREventHandler(config, store)
+    github = MagicMock()
+    github.get_pull_request.return_value = {"body": "Fixes #9"}
+    github.fetch_closing_issue_numbers_graphql.return_value = None
+    github.ensure_related_issues_block.return_value = ([(9, 90)], "gh-hash")
+    github.__enter__.return_value = github
+    github.__exit__.return_value = None
+    mirror = MagicMock()
+    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
+    mirror.read_mirror_description.return_value = ""
+    mirror.ensure_related_issues_block.return_value = ([(9, 90)], "gc-hash")
+    captured: dict = {}
+
+    def _capture_plan(**kwargs):
+        captured.update(kwargs)
+        from bot1_pr_mirror.issue_links import IssueLinkReconcilePlan
+
+        return IssueLinkReconcilePlan(
+            desired_pairs=[(9, 90)],
+            known_pairs=[(9, 90)],
+            tombstones=[],
+            pending=[],
+        )
+
+    monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.call_github_with_retry",
+        lambda _config, fn, **kwargs: fn("token"),
+    )
+    monkeypatch.setattr(handler, "_mirror_service", lambda _target: mirror)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.plan_issue_link_reconcile",
+        _capture_plan,
+    )
+
+    updated = handler.reconcile_issue_links(record)
+
+    assert captured["github_native_observation_ok"] is False
+    assert updated.last_github_native_issues == [9]
+
+
+def test_reconcile_preserves_gitcode_managed_pair_without_bot3_mapping(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+        known_pairs=[IssueLinkPair(github_issue=10, gitcode_issue=20)],
+    )
+    store.upsert_sync(record)
+    gitcode_body = render_related_issues_block(
+        side="gitcode",
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        pairs=[(10, 20)],
+    )
+    from bot1_pr_mirror.issue_links import related_issues_block_hash
+
+    gc_hash = related_issues_block_hash(gitcode_body)
+    record.gitcode_managed_block_hash = gc_hash
+    store.upsert_sync(record)
+    github = MagicMock()
+    github.get_pull_request.return_value = {"body": ""}
+    github.fetch_closing_issue_numbers_graphql.return_value = []
+    github.ensure_related_issues_block.return_value = ([(10, 20)], "new-gh")
+    github.__enter__.return_value = github
+    github.__exit__.return_value = None
+    mirror = MagicMock()
+    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
+    mirror.read_mirror_description.return_value = gitcode_body
+    mirror.ensure_related_issues_block.return_value = ([(10, 20)], "new-gc")
+    handler = PREventHandler(config, store)
+    captured: dict = {}
+    from bot1_pr_mirror.issue_links import (
+        plan_issue_link_reconcile as real_plan_issue_link_reconcile,
+    )
+
+    def _capture_plan(**kwargs):
+        captured["gitcode"] = kwargs["gitcode"]
+        return real_plan_issue_link_reconcile(**kwargs)
+
+    monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.call_github_with_retry",
+        lambda _config, fn, **kwargs: fn("token"),
+    )
+    monkeypatch.setattr(handler, "_mirror_service", lambda _target: mirror)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.plan_issue_link_reconcile",
+        _capture_plan,
+    )
+
+    updated = handler.reconcile_issue_links(record)
+
+    mirror.read_mirror_description.assert_called_once_with(42)
+    assert captured["gitcode"].native_gitcode_issues == []
+    assert captured["gitcode"].managed_issues == [20]
+    assert captured["gitcode"].managed_block_hash == related_issues_block_hash(
+        gitcode_body
+    )
+    assert captured["gitcode"].legacy_gitcode_issues == []
+    github.ensure_related_issues_block.assert_called_once_with(
+        "acme",
+        "demo",
+        123,
+        [(10, 20)],
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+    )
+    assert [(p.github_issue, p.gitcode_issue) for p in updated.known_pairs] == [(10, 20)]
+    assert updated.pending_issue_links == []
+
+
+def test_reconcile_gitcode_unlink_does_not_restore_from_github(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = replace(_config(tmp_path), bot3_state_file=tmp_path / "bot3.json")
+    store = JsonFileStateStore(config.state_file)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+        known_pairs=[IssueLinkPair(10, 20), IssueLinkPair(11, 21)],
+        github_managed_block_hash="old-gh",
+        gitcode_managed_block_hash="old-gc",
+    )
+    store.upsert_sync(record)
+    github_body = render_related_issues_block(
+        side="github",
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        pairs=[(10, 20), (11, 21)],
+    )
+    github = MagicMock()
+    github.get_pull_request.return_value = {"body": github_body}
+    github.fetch_closing_issue_numbers_graphql.return_value = [10, 11]
+    github.ensure_related_issues_block.return_value = ([(10, 20)], "new-gh")
+    github.__enter__.return_value = github
+    github.__exit__.return_value = None
+    mirror = MagicMock()
+    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet(
+        api_numbers=[20],
+        body_managed_numbers=[20],
+    )
+    mirror.read_mirror_description.return_value = ""
+    mirror.ensure_related_issues_block.return_value = ([(10, 20)], "new-gc")
+    handler = PREventHandler(config, store)
+
+    monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.call_github_with_retry",
+        lambda _config, fn, **kwargs: fn("token"),
+    )
+    monkeypatch.setattr(handler, "_mirror_service", lambda _target: mirror)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.lookup_gitcode_issue_by_github",
+        lambda *a, github_issue_number, **k: MagicMock(
+            gitcode_repo="gc-org/demo-mirror",
+            gitcode_issue_number={10: 20, 11: 21}[github_issue_number],
+        ),
+    )
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.lookup_github_issue_by_gitcode",
+        lambda *a, gitcode_issue_number, **k: MagicMock(
+            github_repo="acme/demo",
+            github_issue_number={20: 10, 21: 11}[gitcode_issue_number],
+        ),
+    )
+
+    updated = handler.reconcile_issue_links(record)
+
+    github.ensure_related_issues_block.assert_called_once_with(
+        "acme",
+        "demo",
+        123,
+        [(10, 20)],
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+    )
+    mirror.ensure_related_issues_block.assert_called_once_with(
+        42,
+        [(10, 20)],
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+    )
+    assert [(p.github_issue, p.gitcode_issue) for p in updated.known_pairs] == [(10, 20)]
+    assert [(t.github_issue, t.gitcode_issue, t.removed_by) for t in updated.tombstones] == [
+        (11, 21, "gitcode")
+    ]
+
+
+def test_reconcile_gitcode_unlink_with_echoed_managed_block_still_present(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Steady-state acceptance (does not cheat with an empty GitCode body):
+    Bot1's fenced block on GitCode still lists both known pairs and its hash
+    matches the last hash Bot1 wrote (an untouched echo), but the GitCode
+    native issues API only reports 20 — 21 was unlinked via the GitCode UI.
+    GitHub still natively lists both 10 and 11. The native-side absence must
+    still tombstone (11, 21) as removed_by=gitcode."""
+    config = replace(_config(tmp_path), bot3_state_file=tmp_path / "bot3.json")
+    store = JsonFileStateStore(config.state_file)
+    gitcode_body = render_related_issues_block(
+        side="gitcode",
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        pairs=[(10, 20), (11, 21)],
+    )
+    from bot1_pr_mirror.issue_links import related_issues_block_hash
+
+    gitcode_hash = related_issues_block_hash(gitcode_body)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+        known_pairs=[IssueLinkPair(10, 20), IssueLinkPair(11, 21)],
+        github_managed_block_hash="old-gh",
+        gitcode_managed_block_hash=gitcode_hash,
+    )
+    store.upsert_sync(record)
+    github_body = render_related_issues_block(
+        side="github",
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        pairs=[(10, 20), (11, 21)],
+    )
+    github = MagicMock()
+    github.get_pull_request.return_value = {"body": github_body}
+    github.fetch_closing_issue_numbers_graphql.return_value = [10, 11]
+    github.ensure_related_issues_block.return_value = ([(10, 20)], "new-gh")
+    github.__enter__.return_value = github
+    github.__exit__.return_value = None
+    mirror = MagicMock()
+    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet(
+        api_numbers=[20],
+        body_managed_numbers=[20, 21],
+    )
+    # Realistic steady state: Bot1's fence is still on the body (not empty).
+    mirror.read_mirror_description.return_value = gitcode_body
+    mirror.ensure_related_issues_block.return_value = ([(10, 20)], "new-gc")
+    handler = PREventHandler(config, store)
+
+    monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.call_github_with_retry",
+        lambda _config, fn, **kwargs: fn("token"),
+    )
+    monkeypatch.setattr(handler, "_mirror_service", lambda _target: mirror)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.lookup_gitcode_issue_by_github",
+        lambda *a, github_issue_number, **k: MagicMock(
+            gitcode_repo="gc-org/demo-mirror",
+            gitcode_issue_number={10: 20, 11: 21}[github_issue_number],
+        ),
+    )
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.lookup_github_issue_by_gitcode",
+        lambda *a, gitcode_issue_number, **k: MagicMock(
+            github_repo="acme/demo",
+            github_issue_number={20: 10, 21: 11}[gitcode_issue_number],
+        ),
+    )
+
+    updated = handler.reconcile_issue_links(record)
+
+    github.ensure_related_issues_block.assert_called_once_with(
+        "acme",
+        "demo",
+        123,
+        [(10, 20)],
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+    )
+    mirror.ensure_related_issues_block.assert_called_once_with(
+        42,
+        [(10, 20)],
+        github_repo="acme/demo",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+    )
+    assert [(p.github_issue, p.gitcode_issue) for p in updated.known_pairs] == [(10, 20)]
+    assert [(t.github_issue, t.gitcode_issue, t.removed_by) for t in updated.tombstones] == [
+        (11, 21, "gitcode")
+    ]
+
+
+def test_reconcile_updates_only_successful_side_hash_and_keeps_known_pairs(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -154,200 +548,37 @@ def test_handler_reconcile_issue_links_runs_without_pending_list(
         gitcode_pr_number=42,
         last_head_sha="abc123def4567890abcdef1234567890abcdef12",
         status="active",
-        pending_github_issue_links=[],
+        known_pairs=[IssueLinkPair(10, 20)],
+        github_managed_block_hash="old-gh",
+        gitcode_managed_block_hash="old-gc",
     )
     store.upsert_sync(record)
-
     handler = PREventHandler(config, store)
-    applied: list[MirrorSyncRecord] = []
-
-    def _fake_apply(**kwargs):
-        rec = kwargs["record"]
-        rec.linked_gitcode_issues = [456]
-        rec.pending_github_issue_links = []
-        applied.append(rec)
-        return rec
-
-    monkeypatch.setattr(handler, "_apply_issue_links", _fake_apply)
-    monkeypatch.setattr(handler, "_mirror_service", MagicMock())
+    github = MagicMock()
+    github.get_pull_request.return_value = {"body": ""}
+    github.fetch_closing_issue_numbers_graphql.return_value = []
+    github.ensure_related_issues_block.return_value = None
+    github.__enter__.return_value = github
+    github.__exit__.return_value = None
+    mirror = MagicMock()
+    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
+    mirror.read_mirror_description.return_value = ""
+    mirror.ensure_related_issues_block.return_value = ([], None)
+    monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.call_github_with_retry",
+        lambda _config, fn, **kwargs: fn("token"),
+    )
+    monkeypatch.setattr(handler, "_mirror_service", lambda _target: mirror)
 
     updated = handler.reconcile_issue_links(record)
 
-    assert applied
-    assert updated.linked_gitcode_issues == [456]
+    assert updated.github_managed_block_hash == "old-gh"
+    assert updated.gitcode_managed_block_hash is None
+    assert [(p.github_issue, p.gitcode_issue) for p in updated.known_pairs] == [(10, 20)]
+    assert updated.tombstones == []
+    assert updated.pending_issue_links == []
     saved = store.get_sync("acme/demo#123")
     assert saved is not None
-    assert saved.linked_gitcode_issues == [456]
-
-
-def test_apply_issue_links_ignores_reverse_echo_and_keeps_reverse_pairs(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    config = _config(tmp_path)
-    store = JsonFileStateStore(config.state_file)
-    handler = PREventHandler(config, store)
-    record = MirrorSyncRecord(
-        state_key="acme/demo#123",
-        github_pr=123,
-        github_repo="acme/demo",
-        mirror_branch="github-pr-123",
-        base_branch="main",
-        gitcode_owner="gc-org",
-        gitcode_repo="demo-mirror",
-        gitcode_pr_number=42,
-        linked_gitcode_issues=[20],
-        linked_github_issues=[715],  # reverse-written echo
-        linked_issue_pairs=[(10, 20), (715, 21)],
-    )
-    from bot1_pr_mirror.models.events import PullRequestEvent
-    from shared.config.mirror_map import MirrorTarget
-
-    event = PullRequestEvent(
-        action="edited",
-        delivery_id="",
-        github_pr=123,
-        head_repo="acme/demo",
-        head_ref="feat",
-        head_sha="a" * 40,
-        base_repo="acme/demo",
-        base_ref="main",
-        base_sha="b" * 40,
-        merged=False,
-        pr_title="t",
-        pr_url="u",
-        github_user="alice",
-    )
-    target = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror")
-    mirror = MagicMock()
-    mirror.ensure_issue_links.return_value = [20]
-
-    monkeypatch.setattr(handler, "_list_github_closing_issues", lambda _event: [10, 715])
-    captured: dict = {}
-
-    def _fake_plan(*args, **kwargs):
-        captured["ignore"] = list(kwargs.get("ignore_github_numbers") or [])
-        from bot1_pr_mirror.issue_links import IssueLinkPlan
-
-        return IssueLinkPlan(
-            mapped=[(10, 20)],
-            pending_github=[],
-            ignored_github=list(kwargs.get("ignore_github_numbers") or []),
-        )
-
-    monkeypatch.setattr(handler, "_plan_mirror_issue_links", _fake_plan)
-
-    updated = handler._apply_issue_links(
-        event=event, target=target, mirror=mirror, record=record
-    )
-
-    mirror.ensure_issue_links.assert_called_once_with(42, [20])
-    assert captured["ignore"] == [715]
-    assert updated.linked_gitcode_issues == [20]
-    assert updated.linked_github_issues == [715]
-    assert (10, 20) in updated.linked_issue_pairs
-    assert (715, 21) in updated.linked_issue_pairs
-
-
-def test_apply_issue_links_swallows_errors(tmp_path: Path, monkeypatch) -> None:
-    config = _config(tmp_path)
-    store = JsonFileStateStore(config.state_file)
-    handler = PREventHandler(config, store)
-    record = MirrorSyncRecord(
-        state_key="acme/demo#123",
-        github_pr=123,
-        github_repo="acme/demo",
-        mirror_branch="github-pr-123",
-        base_branch="main",
-        gitcode_owner="gc-org",
-        gitcode_repo="demo-mirror",
-        gitcode_pr_number=42,
-        linked_github_issues=[715],
-    )
-    from bot1_pr_mirror.models.events import PullRequestEvent
-    from shared.config.mirror_map import MirrorTarget
-
-    event = PullRequestEvent(
-        action="edited",
-        delivery_id="",
-        github_pr=123,
-        head_repo="acme/demo",
-        head_ref="feat",
-        head_sha="a" * 40,
-        base_repo="acme/demo",
-        base_ref="main",
-        base_sha="b" * 40,
-        merged=False,
-        pr_title="t",
-        pr_url="u",
-        github_user="alice",
-    )
-    monkeypatch.setattr(
-        handler,
-        "_list_github_closing_issues",
-        lambda _event: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
-
-    updated = handler._apply_issue_links(
-        event=event,
-        target=MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror"),
-        mirror=MagicMock(),
-        record=record,
-    )
-    assert updated.linked_github_issues == [715]
-
-
-def test_apply_issue_links_removes_when_github_unlinks(tmp_path: Path, monkeypatch) -> None:
-    config = _config(tmp_path)
-    store = JsonFileStateStore(config.state_file)
-    handler = PREventHandler(config, store)
-    record = MirrorSyncRecord(
-        state_key="acme/demo#123",
-        github_pr=123,
-        github_repo="acme/demo",
-        mirror_branch="github-pr-123",
-        base_branch="main",
-        gitcode_owner="gc-org",
-        gitcode_repo="demo-mirror",
-        gitcode_pr_number=42,
-        linked_gitcode_issues=[20, 19],
-        linked_issue_pairs=[(10, 20), (11, 19)],
-    )
-    from bot1_pr_mirror.models.events import PullRequestEvent
-    from shared.config.mirror_map import MirrorTarget
-
-    event = PullRequestEvent(
-        action="edited",
-        delivery_id="",
-        github_pr=123,
-        head_repo="acme/demo",
-        head_ref="feat",
-        head_sha="a" * 40,
-        base_repo="acme/demo",
-        base_ref="main",
-        base_sha="b" * 40,
-        merged=False,
-        pr_title="t",
-        pr_url="u",
-        github_user="alice",
-    )
-    target = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror")
-    mirror = MagicMock()
-    mirror.ensure_issue_links.return_value = [19]
-
-    monkeypatch.setattr(handler, "_list_github_closing_issues", lambda _event: [11])
-    monkeypatch.setattr(
-        handler,
-        "_plan_mirror_issue_links",
-        lambda *args, **kwargs: __import__(
-            "bot1_pr_mirror.issue_links", fromlist=["IssueLinkPlan"]
-        ).IssueLinkPlan(mapped=[(11, 19)], pending_github=[]),
-    )
-
-    updated = handler._apply_issue_links(
-        event=event, target=target, mirror=mirror, record=record
-    )
-
-    mirror.ensure_issue_links.assert_called_once_with(42, [19])
-    assert updated.linked_gitcode_issues == [19]
-    assert updated.linked_issue_pairs == [(11, 19)]
+    assert saved.github_managed_block_hash == "old-gh"
+    assert saved.gitcode_managed_block_hash is None

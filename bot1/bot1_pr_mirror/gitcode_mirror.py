@@ -12,13 +12,24 @@ from gitcode_api._exceptions import GitCodeAPIError
 
 from bot1_pr_mirror.issue_links import (
     GitCodeIssueLinkSet,
+    MANAGED_BLOCK_END,
+    MANAGED_BLOCK_START,
     append_gitcode_issue_links,
     body_has_gitcode_issue_reference,
     build_gitcode_issue_link_set,
     list_managed_gitcode_issue_numbers,
+    related_issues_block_hash,
+    remove_legacy_bot1_issue_link_lines,
     remove_gitcode_issue_links,
+    render_related_issues_block,
+    upsert_related_issues_block,
 )
-from bot1_pr_mirror.metadata import build_mirror_body, build_mirror_meta_sync_comment, parse_mirror_body
+from bot1_pr_mirror.metadata import (
+    build_mirror_body,
+    build_mirror_meta_sync_comment,
+    merge_mirror_body_metadata,
+    parse_mirror_body,
+)
 from bot1_pr_mirror.naming import mirror_pr_title
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
@@ -391,7 +402,7 @@ class GitCodeMirrorService:
         github_user: str = "",
         linked_gitcode_issues: Optional[list[int]] = None,
     ) -> bool:
-        _, body = self._mirror_pr_fields(
+        _, template = self._mirror_pr_fields(
             mirror_branch=mirror_branch,
             github_pr=github_pr,
             head_repo=head_repo,
@@ -406,6 +417,17 @@ class GitCodeMirrorService:
             linked_gitcode_issues=linked_gitcode_issues,
         )
         write_client = self._mr_write_client()
+        try:
+            current = self._fetch_mirror_description(write_client, pr_number)
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"fetch mirror PR #{pr_number} body before metadata update failed: {exc}",
+            )
+            current = ""
+        # Never replace the whole description — that wipes related-issues fences
+        # and human edits (e.g. markdown GitHub author links).
+        body = merge_mirror_body_metadata(current, template)
         ok = self._refresh_mirror_description(
             write_client,
             pr_number,
@@ -488,6 +510,67 @@ class GitCodeMirrorService:
             api_numbers=api_numbers,
             body_managed_numbers=body_managed,
         )
+
+    def read_mirror_description(self, pr_number: int) -> str:
+        """Fetch the current mirror MR body for reconciliation observations."""
+        return self._fetch_mirror_description(self._mr_write_client(), pr_number)
+
+    def ensure_related_issues_block(
+        self,
+        pr_number: int,
+        pairs: list[tuple[int, int]],
+        *,
+        github_repo: str,
+        gitcode_owner: str,
+        gitcode_repo: str,
+    ) -> Optional[tuple[list[tuple[int, int]], Optional[str]]]:
+        """Materialize mapped issue pairs in the fenced mirror-MR body block."""
+        write_client = self._mr_write_client()
+        try:
+            current = self._fetch_mirror_description(write_client, pr_number)
+        except GitCodeAPIError as exc:
+            log("bot1", f"fetch mirror PR #{pr_number} related-issues block failed: {exc}")
+            return None
+
+        updated = remove_legacy_bot1_issue_link_lines(
+            current,
+            gitcode_owner=gitcode_owner,
+            gitcode_repo=gitcode_repo,
+        )
+        from bot1_pr_mirror.issue_links import _sort_issue_pairs
+
+        wanted_pairs = _sort_issue_pairs(list(pairs))
+        block = render_related_issues_block(
+            side="gitcode",
+            pairs=wanted_pairs,
+            github_repo=github_repo,
+            gitcode_owner=gitcode_owner,
+            gitcode_repo=gitcode_repo,
+        )
+        block_hash: Optional[str]
+        if wanted_pairs:
+            updated = upsert_related_issues_block(updated, block)
+            block_hash = related_issues_block_hash(block)
+        else:
+            if MANAGED_BLOCK_START in updated and MANAGED_BLOCK_END in updated:
+                updated = upsert_related_issues_block(updated, "")
+            block_hash = None
+
+        if updated != current:
+            try:
+                write_client.pulls.update(
+                    number=pr_number,
+                    owner=self._mr_owner,
+                    repo=self._mr_repo,
+                    body=updated,
+                )
+            except GitCodeAPIError as exc:
+                log(
+                    "bot1",
+                    f"related-issues body update failed on mirror PR #{pr_number}: {exc}",
+                )
+                return None
+        return wanted_pairs, block_hash
 
     def ensure_issue_links(self, pr_number: int, issue_numbers: list[int]) -> list[int]:
         """Sync GitCode issue links in the MR body to exactly ``issue_numbers``.

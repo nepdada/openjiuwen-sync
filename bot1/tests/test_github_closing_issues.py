@@ -1,4 +1,4 @@
-"""Tests for GitHub closing-issue discovery and body write path."""
+"""Tests for GitHub closing-issue discovery and neutral managed blocks."""
 
 from __future__ import annotations
 
@@ -7,6 +7,11 @@ import json
 import httpx
 
 from bot1_pr_mirror.github_client import GitHubPRClient
+from bot1_pr_mirror.issue_links import (
+    MANAGED_BLOCK_END,
+    related_issues_block_hash,
+    render_related_issues_block,
+)
 
 
 def test_list_closing_issue_numbers_prefers_graphql() -> None:
@@ -31,7 +36,11 @@ def test_list_closing_issue_numbers_prefers_graphql() -> None:
     client = GitHubPRClient.__new__(GitHubPRClient)
     client._http = httpx.Client(base_url="https://api.github.com", transport=transport)
 
-    assert client.list_closing_issue_numbers("o", "r", 512, pr_body="Fixes #999") == [715, 10]
+    assert client.list_closing_issue_numbers("o", "r", 512, pr_body="Fixes #999") == [
+        715,
+        10,
+        999,
+    ]
 
 
 def test_list_closing_issue_numbers_falls_back_to_body() -> None:
@@ -45,41 +54,38 @@ def test_list_closing_issue_numbers_falls_back_to_body() -> None:
     assert client.list_closing_issue_numbers(
         "o", "r", 512, pr_body="Closes #42\nResolves #7"
     ) == [42, 7]
+    assert client.fetch_closing_issue_numbers_graphql("o", "r", 512) is None
 
 
-def test_ensure_closing_issue_links_patches_labeled_fixes_lines() -> None:
-    bodies = {
-        "get": "meta only\n",
-        "patched": None,
-    }
-
+def test_list_closing_issue_numbers_include_body_false_is_graphql_only() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/repos/o/r/pulls/12":
-            return httpx.Response(200, json={"body": bodies["get"]})
-        if request.method == "PATCH" and request.url.path == "/repos/o/r/pulls/12":
-            data = json.loads(request.content.decode())
-            bodies["patched"] = data["body"]
-            return httpx.Response(200, json={"body": data["body"]})
-        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "closingIssuesReferences": {
+                                "nodes": [{"number": 715}]
+                            }
+                        }
+                    }
+                }
+            },
+        )
 
-    transport = httpx.MockTransport(handler)
     client = GitHubPRClient.__new__(GitHubPRClient)
-    client._http = httpx.Client(base_url="https://api.github.com", transport=transport)
-
-    linked = client.ensure_closing_issue_links("o", "r", 12, [20, 20, 19])
-    assert linked == [20, 19]
-    assert bodies["patched"] is not None
-    assert "Related issue: Fixes #20" in bodies["patched"]
-    assert "Related issue: Fixes #19" in bodies["patched"]
-
-
-def test_ensure_closing_issue_links_removes_unwanted_managed_lines() -> None:
-    current = (
-        "meta\n\n"
-        "Related issue: Fixes #20\n"
-        "Related issue: Fixes #19\n"
-        "Fixes #18\n"
+    client._http = httpx.Client(
+        base_url="https://api.github.com",
+        transport=httpx.MockTransport(handler),
     )
+    assert client.list_closing_issue_numbers(
+        "o", "r", 512, pr_body="Fixes #999", include_body=False
+    ) == [715]
+
+
+def test_ensure_related_issues_block_materializes_fence_and_strips_only_legacy() -> None:
+    current = "meta\n\nRelated issue: Fixes #20\nFixes #18\n"
     patched: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -91,30 +97,93 @@ def test_ensure_closing_issue_links_removes_unwanted_managed_lines() -> None:
             return httpx.Response(200, json=data)
         raise AssertionError(request.url.path)
 
-    transport = httpx.MockTransport(handler)
     client = GitHubPRClient.__new__(GitHubPRClient)
-    client._http = httpx.Client(base_url="https://api.github.com", transport=transport)
+    client._http = httpx.Client(
+        base_url="https://api.github.com",
+        transport=httpx.MockTransport(handler),
+    )
+    pairs, block_hash = client.ensure_related_issues_block(
+        "o",
+        "r",
+        12,
+        [(20, 200), (19, 190), (20, 200)],
+        github_repo="o/r",
+        gitcode_owner="gc",
+        gitcode_repo="mirror",
+    )
 
-    linked = client.ensure_closing_issue_links("o", "r", 12, [19])
-    assert linked == [19]
+    expected_block = render_related_issues_block(
+        side="github",
+        github_repo="o/r",
+        gitcode_owner="gc",
+        gitcode_repo="mirror",
+        pairs=[(19, 190), (20, 200)],
+    )
+    assert pairs == [(19, 190), (20, 200)]
+    assert block_hash == related_issues_block_hash(expected_block)
+    assert patched["body"].rstrip().endswith(MANAGED_BLOCK_END)
     assert "Related issue: Fixes #20" not in patched["body"]
-    assert "Related issue: Fixes #19" in patched["body"]
     assert "Fixes #18" in patched["body"]
+    assert "- Fixes #19" in expected_block
+    assert "- Fixes #20" in expected_block
+    assert "gitcode.com" not in expected_block
 
 
-def test_ensure_closing_issue_links_skips_patch_when_already_linked() -> None:
-    current = "Related issue: Fixes #20\n"
-    calls: list[str] = []
+def test_ensure_related_issues_block_removes_fence_when_pairs_empty() -> None:
+    current = (
+        "meta\n\n<!-- bot1-related-issues -->\nLinked Closing Issues:\n"
+        "- stale\n<!-- /bot1-related-issues -->\n"
+    )
+    patched: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.method)
         if request.method == "GET":
             return httpx.Response(200, json={"body": current})
-        raise AssertionError("PATCH should not be called")
+        data = json.loads(request.content.decode())
+        patched["body"] = data["body"]
+        return httpx.Response(200, json=data)
 
-    transport = httpx.MockTransport(handler)
     client = GitHubPRClient.__new__(GitHubPRClient)
-    client._http = httpx.Client(base_url="https://api.github.com", transport=transport)
+    client._http = httpx.Client(
+        base_url="https://api.github.com",
+        transport=httpx.MockTransport(handler),
+    )
 
-    assert client.ensure_closing_issue_links("o", "r", 12, [20]) == [20]
-    assert calls == ["GET"]
+    assert client.ensure_related_issues_block(
+        "o",
+        "r",
+        12,
+        [],
+        github_repo="o/r",
+        gitcode_owner="gc",
+        gitcode_repo="mirror",
+    ) == ([], None)
+    assert "<!-- bot1-related-issues -->" not in patched["body"]
+
+
+def test_ensure_related_issues_block_returns_none_when_empty_clear_patch_fails() -> None:
+    current = (
+        "meta\n\n<!-- bot1-related-issues -->\nLinked Closing Issues:\n"
+        "- stale\n<!-- /bot1-related-issues -->\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"body": current})
+        return httpx.Response(500, json={"message": "boom"})
+
+    client = GitHubPRClient.__new__(GitHubPRClient)
+    client._http = httpx.Client(
+        base_url="https://api.github.com",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert client.ensure_related_issues_block(
+        "o",
+        "r",
+        12,
+        [],
+        github_repo="o/r",
+        gitcode_owner="gc",
+        gitcode_repo="mirror",
+    ) is None

@@ -21,14 +21,30 @@ from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
 from bot1_pr_mirror.github_retry import call_github_with_retry, resolve_github_token
 from bot1_pr_mirror.issue_links import (
+    MANAGED_BLOCK_END,
+    MANAGED_BLOCK_START,
     ReverseIssueLinkPlan,
+    SideLinkObservation,
+    list_legacy_bot1_github_issue_numbers,
+    list_legacy_bot1_gitcode_issue_numbers,
+    parse_github_related_issue_numbers,
+    parse_gitcode_related_issue_numbers,
+    plan_issue_link_reconcile,
     plan_issue_links,
     plan_reverse_issue_links,
+    related_issues_block_hash,
     resolve_desired_issue_pairs,
     resolve_desired_reverse_issue_pairs,
 )
 from bot1_pr_mirror.models.events import PullRequestEvent
-from bot1_pr_mirror.models.state import Bot2Fields, MirrorSnapshot, MirrorSyncRecord, PendingPR, ProcessResult
+from bot1_pr_mirror.models.state import (
+    Bot2Fields,
+    IssueLinkPair,
+    MirrorSnapshot,
+    MirrorSyncRecord,
+    PendingPR,
+    ProcessResult,
+)
 from bot1_pr_mirror.naming import mirror_branch_name
 from bot1_pr_mirror.state.base import StateStore
 from shared.config.mirror_map import MirrorTarget
@@ -401,43 +417,185 @@ class PREventHandler:
         return record
 
     def reconcile_issue_links(self, record: MirrorSyncRecord) -> MirrorSyncRecord:
-        """Re-fetch GitHub closing issues and sync links onto the mirror MR.
-
-        Runs for any active sync with a GitCode MR number — including records with
-        an empty ``pending_github_issue_links`` list (sidebar links after mirror).
-        Failures are logged only and never raise to the poller/main flow.
-        """
+        """Plan and materialize one symmetric issue-link state on both PRs."""
         if record.gitcode_pr_number is None:
             return record
         try:
             target = self._config.resolve_mirror(record.github_repo)
             if target is None:
                 return record
-            event = PullRequestEvent(
-                action="synchronize",
-                delivery_id="",
-                github_pr=record.github_pr,
-                head_repo=record.github_repo,
-                head_ref=record.base_branch or "main",
-                head_sha=record.last_head_sha or "0" * 40,
-                base_repo=record.github_repo,
-                base_ref=record.base_branch or "main",
-                base_sha=record.last_base_sha or "0" * 40,
-                merged=False,
-                pr_title="",
-                pr_url="",
-                github_user="",
-                pr_body="",
-            )
+            owner, repo = _split_github_repo(record.github_repo)
             mirror = self._mirror_service(target)
-            updated = self._apply_issue_links(
-                event=event,
-                target=target,
-                mirror=mirror,
-                record=record,
+
+            def _read_github(token: str) -> tuple[Optional[list[int]], str]:
+                with GitHubPRClient(
+                    token,
+                    timeout=self._config.github_api_timeout_seconds,
+                ) as client:
+                    body = str(
+                        client.get_pull_request(owner, repo, record.github_pr).get("body")
+                        or ""
+                    )
+                    # GraphQL-only: body ``Fixes #N`` must not mask UI unlink.
+                    native = client.fetch_closing_issue_numbers_graphql(
+                        owner,
+                        repo,
+                        record.github_pr,
+                    )
+                    return native, body
+
+            github_native_or_none, github_body = call_github_with_retry(
+                self._config,
+                _read_github,
+                log_label=f"issue links read {record.state_key}",
+                github_repo=record.github_repo,
             )
-            self._store.upsert_sync(updated)
-            return updated
+            github_native_ok = github_native_or_none is not None
+            github_native = list(github_native_or_none or [])
+            gitcode_links = mirror.read_linked_issue_set(record.gitcode_pr_number)
+            gitcode_body = mirror.read_mirror_description(record.gitcode_pr_number)
+            github_managed_issues = parse_github_related_issue_numbers(github_body)
+            gitcode_managed_issues = parse_gitcode_related_issue_numbers(gitcode_body)
+            github_observation = SideLinkObservation(
+                native_github_issues=list(github_native),
+                managed_issues=github_managed_issues,
+                managed_block_hash=(
+                    related_issues_block_hash(github_body)
+                    if (
+                        MANAGED_BLOCK_START in github_body
+                        and MANAGED_BLOCK_END in github_body
+                    )
+                    else None
+                ),
+                legacy_github_issues=list_legacy_bot1_github_issue_numbers(
+                    github_body
+                ),
+            )
+            gitcode_observation = SideLinkObservation(
+                native_gitcode_issues=list(gitcode_links.api_numbers),
+                managed_issues=gitcode_managed_issues,
+                managed_block_hash=(
+                    related_issues_block_hash(gitcode_body)
+                    if (
+                        MANAGED_BLOCK_START in gitcode_body
+                        and MANAGED_BLOCK_END in gitcode_body
+                    )
+                    else None
+                ),
+                legacy_gitcode_issues=list_legacy_bot1_gitcode_issue_numbers(
+                    gitcode_body,
+                    owner=target.gitcode_owner,
+                    repo=target.gitcode_repo,
+                ),
+            )
+            bot3_path = self._config.bot3_state_file
+            preferred_gitcode_repo = f"{target.gitcode_owner}/{target.gitcode_repo}"
+
+            def _lookup_from_github(issue: int) -> Optional[tuple[str, int]]:
+                if bot3_path is None:
+                    return None
+                mapping = lookup_gitcode_issue_by_github(
+                    bot3_path,
+                    github_repo=record.github_repo,
+                    github_issue_number=issue,
+                )
+                if mapping is None:
+                    return None
+                return mapping.gitcode_repo, mapping.gitcode_issue_number
+
+            def _lookup_from_gitcode(issue: int) -> Optional[tuple[str, int]]:
+                if bot3_path is None:
+                    return None
+                mapping = lookup_github_issue_by_gitcode(
+                    bot3_path,
+                    gitcode_repo=preferred_gitcode_repo,
+                    gitcode_issue_number=issue,
+                )
+                if mapping is None:
+                    return None
+                return mapping.github_repo, mapping.github_issue_number
+
+            known_pairs = [
+                (pair.github_issue, pair.gitcode_issue)
+                for pair in record.known_pairs
+            ]
+            plan = plan_issue_link_reconcile(
+                known_pairs=known_pairs,
+                tombstones=list(record.tombstones),
+                github=github_observation,
+                gitcode=gitcode_observation,
+                last_github_managed_hash=record.github_managed_block_hash,
+                last_gitcode_managed_hash=record.gitcode_managed_block_hash,
+                lookup_from_github=_lookup_from_github,
+                lookup_from_gitcode=_lookup_from_gitcode,
+                preferred_github_repo=record.github_repo,
+                preferred_gitcode_repo=preferred_gitcode_repo,
+                now_iso=_utc_now(),
+                prev_github_native_issues=list(record.last_github_native_issues),
+                github_native_observation_ok=github_native_ok,
+            )
+
+            github_ok = False
+            gitcode_ok = False
+            try:
+                def _write_github(
+                    token: str,
+                ) -> Optional[tuple[list[tuple[int, int]], Optional[str]]]:
+                    with GitHubPRClient(
+                        token,
+                        timeout=self._config.github_api_timeout_seconds,
+                    ) as client:
+                        return client.ensure_related_issues_block(
+                            owner,
+                            repo,
+                            record.github_pr,
+                            plan.desired_pairs,
+                            github_repo=record.github_repo,
+                            gitcode_owner=target.gitcode_owner,
+                            gitcode_repo=target.gitcode_repo,
+                        )
+
+                github_result = call_github_with_retry(
+                    self._config,
+                    _write_github,
+                    log_label=f"issue links write {record.state_key}",
+                    github_repo=record.github_repo,
+                )
+                if github_result is not None:
+                    written, block_hash = github_result
+                    github_ok = written == plan.desired_pairs
+                    if github_ok:
+                        record.github_managed_block_hash = block_hash
+            except Exception as exc:
+                log("bot1", f"github issue-link materialize warning for {record.state_key}: {exc}")
+
+            try:
+                gitcode_result = mirror.ensure_related_issues_block(
+                    record.gitcode_pr_number,
+                    plan.desired_pairs,
+                    github_repo=record.github_repo,
+                    gitcode_owner=target.gitcode_owner,
+                    gitcode_repo=target.gitcode_repo,
+                )
+                if gitcode_result is not None:
+                    written, block_hash = gitcode_result
+                    gitcode_ok = written == plan.desired_pairs
+                    if gitcode_ok:
+                        record.gitcode_managed_block_hash = block_hash
+            except Exception as exc:
+                log("bot1", f"gitcode issue-link materialize warning for {record.state_key}: {exc}")
+
+            if github_ok and gitcode_ok:
+                record.known_pairs = [
+                    IssueLinkPair(github_issue=github_n, gitcode_issue=gitcode_n)
+                    for github_n, gitcode_n in plan.desired_pairs
+                ]
+            record.tombstones = list(plan.tombstones)
+            record.pending_issue_links = list(plan.pending)
+            if github_native_ok:
+                record.last_github_native_issues = list(github_native)
+            self._store.upsert_sync(record)
+            return record
         except Exception as exc:
             log(
                 "bot1",
@@ -1128,13 +1286,9 @@ class PREventHandler:
             ),
             linked_gitcode_issues=list(existing.linked_gitcode_issues if existing else []),
         )
-        record = self._apply_issue_links(
-            event=event,
-            target=target,
-            mirror=mirror,
-            record=record,
-            plan_extra_github=link_plan.pending_github,
-        )
+        # Issue-link writes are owned by reconcile_issue_links (single symmetric
+        # writer). Skip the legacy per-side write here; the poller reconciles
+        # this record on its next pass, avoiding transient legacy-format churn.
         self._store.upsert_sync(record)
 
         return ProcessResult(
