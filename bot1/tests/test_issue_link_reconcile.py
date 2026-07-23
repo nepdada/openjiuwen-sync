@@ -65,7 +65,21 @@ def test_poller_reconciles_issue_links_for_active_sync_without_pending(
     handler = MagicMock(spec=PREventHandler)
     handler.__enter__.return_value = handler
     handler.__exit__.return_value = None
-    handler.reconcile_issue_links.return_value = record
+    forward_updated = MirrorSyncRecord(
+        state_key=record.state_key,
+        github_pr=record.github_pr,
+        github_repo=record.github_repo,
+        mirror_branch=record.mirror_branch,
+        base_branch=record.base_branch,
+        gitcode_owner=record.gitcode_owner,
+        gitcode_repo=record.gitcode_repo,
+        gitcode_pr_number=record.gitcode_pr_number,
+        last_head_sha=record.last_head_sha,
+        status="active",
+        linked_gitcode_issues=[20],
+    )
+    handler.reconcile_issue_links.return_value = forward_updated
+    handler.apply_reverse_issue_links.return_value = forward_updated
 
     poller = PendingMirrorPoller(
         config,
@@ -79,6 +93,48 @@ def test_poller_reconciles_issue_links_for_active_sync_without_pending(
     called = handler.reconcile_issue_links.call_args.args[0]
     assert called.state_key == "acme/demo#123"
     assert called.pending_github_issue_links == []
+
+    handler.apply_reverse_issue_links.assert_called_once()
+    reverse_arg = handler.apply_reverse_issue_links.call_args.args[0]
+    assert reverse_arg.state_key == "acme/demo#123"
+    assert reverse_arg.linked_gitcode_issues == [20]
+
+
+def test_poller_runs_reverse_even_when_forward_reconcile_fails(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+        linked_gitcode_issues=[20],
+    )
+    store.upsert_sync(record)
+
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    handler.reconcile_issue_links.side_effect = RuntimeError("forward boom")
+    handler.apply_reverse_issue_links.return_value = record
+
+    poller = PendingMirrorPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: handler,
+        github_scan=False,
+    )
+    poller.run_once(log_waiting=False)
+
+    handler.apply_reverse_issue_links.assert_called_once()
+    assert handler.apply_reverse_issue_links.call_args.args[0].state_key == "acme/demo#123"
 
 
 def test_handler_reconcile_issue_links_runs_without_pending_list(

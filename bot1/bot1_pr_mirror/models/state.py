@@ -70,8 +70,12 @@ class MirrorSyncRecord:
     bot2: Bot2Fields = field(default_factory=Bot2Fields)
     # GitHub issue numbers awaiting Bot3 mapping for MR↔issue link sync.
     pending_github_issue_links: list[int] = field(default_factory=list)
-    # GitCode issue numbers currently mirrored onto the MR body.
+    # GitCode issue numbers awaiting Bot3 mapping for reverse (GC→GH) link sync.
+    pending_gitcode_issue_links: list[int] = field(default_factory=list)
+    # GitCode issue numbers currently mirrored onto the MR body (forward sync).
     linked_gitcode_issues: list[int] = field(default_factory=list)
+    # GitHub issue numbers currently written onto the PR body (reverse sync).
+    linked_github_issues: list[int] = field(default_factory=list)
     # (github_issue, gitcode_issue) pairs for unlink sync / pending preserve.
     linked_issue_pairs: list[tuple[int, int]] = field(default_factory=list)
 
@@ -104,7 +108,9 @@ class MirrorSyncRecord:
                 "extra": dict(self.bot2.extra),
             },
             "pending_github_issue_links": list(self.pending_github_issue_links),
+            "pending_gitcode_issue_links": list(self.pending_gitcode_issue_links),
             "linked_gitcode_issues": list(self.linked_gitcode_issues),
+            "linked_github_issues": list(self.linked_github_issues),
             "linked_issue_pairs": [
                 [int(github_n), int(gitcode_n)]
                 for github_n, gitcode_n in self.linked_issue_pairs
@@ -114,18 +120,20 @@ class MirrorSyncRecord:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "MirrorSyncRecord":
         bot2_raw = data.get("bot2") or {}
-        pending_links = []
-        for item in data.get("pending_github_issue_links") or []:
-            try:
-                pending_links.append(int(item))
-            except (TypeError, ValueError):
-                continue
-        linked_issues = []
-        for item in data.get("linked_gitcode_issues") or []:
-            try:
-                linked_issues.append(int(item))
-            except (TypeError, ValueError):
-                continue
+
+        def _int_list(key: str) -> list[int]:
+            numbers: list[int] = []
+            for item in data.get(key) or []:
+                try:
+                    numbers.append(int(item))
+                except (TypeError, ValueError):
+                    continue
+            return numbers
+
+        pending_links = _int_list("pending_github_issue_links")
+        pending_gitcode_links = _int_list("pending_gitcode_issue_links")
+        linked_issues = _int_list("linked_gitcode_issues")
+        linked_github = _int_list("linked_github_issues")
         linked_pairs: list[tuple[int, int]] = []
         for item in data.get("linked_issue_pairs") or []:
             try:
@@ -159,7 +167,9 @@ class MirrorSyncRecord:
                 extra=dict(bot2_raw.get("extra") or {}),
             ),
             pending_github_issue_links=pending_links,
+            pending_gitcode_issue_links=pending_gitcode_links,
             linked_gitcode_issues=linked_issues,
+            linked_github_issues=linked_github,
             linked_issue_pairs=linked_pairs,
         )
 

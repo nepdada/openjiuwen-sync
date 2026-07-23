@@ -209,10 +209,13 @@ class PendingMirrorPoller:
         store: StateStore,
         pending_list: list[PendingPR],
     ) -> None:
-        """Re-pull closingIssuesReferences for every active mirror MR.
+        """Reconcile PR↔issue links both ways for every active mirror MR.
 
-        Covers sidebar-only issue links (no webhook) and Bot3 mapping catch-up.
-        Skips PRs still waiting in the pending gate queue.
+        1) GitHub → GitCode (forward): closingIssuesReferences / body keywords
+        2) GitCode → GitHub (reverse): native + body associations on the mirror MR
+
+        Forward runs first so ``linked_gitcode_issues`` is fresh for reverse
+        loop-prevention. Skips PRs still waiting in the pending gate queue.
         """
         pending_keys = {item.state_key for item in pending_list}
         records = [
@@ -226,12 +229,21 @@ class PendingMirrorPoller:
             return
         with self._handler_factory() as handler:
             for record in records:
+                current = record
                 try:
-                    handler.reconcile_issue_links(record)
+                    current = handler.reconcile_issue_links(current)
                 except Exception as exc:
                     log(
                         "bot1",
                         f"issue-link reconcile warning for {record.state_key}: {exc}",
+                    )
+                    current = store.get_sync(record.state_key) or record
+                try:
+                    handler.apply_reverse_issue_links(current)
+                except Exception as exc:
+                    log(
+                        "bot1",
+                        f"reverse issue-link reconcile warning for {record.state_key}: {exc}",
                     )
 
     def _sync_conflicted_label_for_record(
