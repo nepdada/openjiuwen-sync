@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from bot1_pr_mirror.issue_links import (
     append_gitcode_issue_links,
+    append_github_closing_issue_links,
     body_has_gitcode_issue_reference,
+    body_has_github_closing_issue_reference,
     build_gitcode_issue_link_set,
     gitcode_issue_markdown_link,
+    github_closing_issue_link,
+    list_managed_github_closing_issue_numbers,
     parse_closing_issue_numbers_from_body,
     plan_issue_links,
+    remove_github_closing_issue_links,
 )
 
 
@@ -136,3 +141,39 @@ def test_build_gitcode_issue_link_set_empty() -> None:
     assert link_set.api_numbers == []
     assert link_set.body_managed_numbers == []
     assert link_set.all_numbers == []
+
+
+def test_github_closing_issue_link_uses_fixes_keyword() -> None:
+    assert github_closing_issue_link(715) == "Related issue: Fixes #715"
+
+
+def test_append_github_closing_issue_links_skips_existing_keyword() -> None:
+    body = "Please review.\n\nCloses #10\n"
+    updated = append_github_closing_issue_links(body, [10, 20])
+    assert "Related issue: Fixes #20" in updated
+    assert updated.count("#10") == 1
+    assert "Related issue: Fixes #10" not in updated
+
+
+def test_remove_github_closing_issue_links_keeps_human_bare_fixes() -> None:
+    body = (
+        "meta\n\n"
+        "Related issue: Fixes #20\n"
+        "Related issue: Fixes #19\n"
+        "Fixes #18\n"
+    )
+    updated = remove_github_closing_issue_links(body, [20, 18])
+    assert "Related issue: Fixes #20" not in updated
+    assert "Related issue: Fixes #19" in updated
+    # Bare human / legacy line is not bot-managed; leave it alone.
+    assert "Fixes #18" in updated
+
+
+def test_list_managed_github_closing_issue_numbers() -> None:
+    body = (
+        "Related issue: Fixes #20\n"
+        "Fixes #18\n"
+        "Related issue: Fixes #19\n"
+    )
+    assert list_managed_github_closing_issue_numbers(body) == [20, 19]
+    assert body_has_github_closing_issue_reference(body, 18)

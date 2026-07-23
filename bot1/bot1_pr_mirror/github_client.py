@@ -7,7 +7,14 @@ from urllib.parse import quote
 
 import httpx
 
-from bot1_pr_mirror.issue_links import parse_closing_issue_numbers_from_body
+from bot1_pr_mirror.issue_links import (
+    append_github_closing_issue_links,
+    body_has_github_closing_issue_reference,
+    list_managed_github_closing_issue_numbers,
+    parse_closing_issue_numbers_from_body,
+    remove_github_closing_issue_links,
+)
+from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
 CI_RUNNING_LABEL = "ci-running"
@@ -148,6 +155,87 @@ class GitHubPRClient:
                 return []
             body = str(pr.get("body") or "")
         return parse_closing_issue_numbers_from_body(body)
+
+    def update_pull_request_body(self, owner: str, repo: str, number: int, *, body: str) -> dict:
+        """PATCH the pull request description (used to write closing-issue keywords)."""
+        response = self._http.patch(
+            f"/repos/{owner}/{repo}/pulls/{number}",
+            json={"body": body},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def ensure_closing_issue_links(
+        self,
+        owner: str,
+        repo: str,
+        number: int,
+        issue_numbers: list[int],
+    ) -> list[int]:
+        """Sync bot-managed GitHub closing-issue body lines to ``issue_numbers``.
+
+        GitHub exposes no API to set Development / ``closingIssuesReferences``
+        directly. The supported write path is closing keywords in the PR body
+        (``Related issue: Fixes #N``). Returns the deduped wanted list.
+        """
+        wanted: list[int] = []
+        seen: set[int] = set()
+        for raw in issue_numbers:
+            try:
+                issue_number = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if issue_number <= 0 or issue_number in seen:
+                continue
+            seen.add(issue_number)
+            wanted.append(issue_number)
+
+        try:
+            pr = self.get_pull_request(owner, repo, number)
+        except httpx.HTTPError as exc:
+            log(
+                "bot1",
+                f"fetch GitHub PR #{number} body for closing-issue links failed: {exc}",
+            )
+            return []
+        current = str(pr.get("body") or "")
+
+        updated = current
+        managed_present = list_managed_github_closing_issue_numbers(updated)
+        to_remove = [n for n in managed_present if n not in seen]
+        if to_remove:
+            updated = remove_github_closing_issue_links(updated, to_remove)
+
+        to_add = [
+            n
+            for n in wanted
+            if not body_has_github_closing_issue_reference(updated, n)
+        ]
+        if to_add:
+            updated = append_github_closing_issue_links(updated, to_add)
+
+        if updated != current:
+            try:
+                self.update_pull_request_body(owner, repo, number, body=updated)
+            except httpx.HTTPError as exc:
+                log(
+                    "bot1",
+                    f"closing-issue body update failed on GitHub PR #{number}: {exc}",
+                )
+                still = set(list_managed_github_closing_issue_numbers(current))
+                return [n for n in wanted if n in still or body_has_github_closing_issue_reference(current, n)]
+            if to_remove:
+                log(
+                    "bot1",
+                    f"removed GitHub closing-issue links {to_remove} on PR #{number}",
+                )
+            if to_add:
+                log(
+                    "bot1",
+                    f"appended GitHub closing-issue links {to_add} on PR #{number}",
+                )
+
+        return list(wanted)
 
     def _closing_issue_numbers_graphql(self, owner: str, repo: str, number: int) -> list[int]:
         query = """

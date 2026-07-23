@@ -106,6 +106,95 @@ def parse_closing_issue_numbers_from_body(body: Optional[str]) -> list[int]:
     return numbers
 
 
+# ---------------------------------------------------------------------------
+# GitHub write path for PR↔issue links
+#
+# GitHub has no REST/GraphQL mutation to set Development / closingIssuesReferences.
+# Official write mechanism: put closing keywords (Fixes/Closes/Resolves #N) in the
+# PR body, then PATCH /repos/{owner}/{repo}/pulls/{number}. Sidebar "manual"
+# links are UI-only and cannot be created or removed via API.
+#
+# Bot1 writes a labeled line so reverse sync can add/remove without touching
+# human-authored bare ``Fixes #N`` prose:
+#   Related issue: Fixes #N
+# ---------------------------------------------------------------------------
+
+
+def github_closing_issue_link(issue_number: int) -> str:
+    """Bot-managed GitHub body line that creates a closing-issue reference."""
+    return f"Related issue: Fixes #{int(issue_number)}"
+
+
+def body_has_github_closing_issue_reference(
+    body: Optional[str],
+    issue_number: int,
+) -> bool:
+    """True if body already links ``issue_number`` via any closing keyword."""
+    if not body:
+        return False
+    n = int(issue_number)
+    if github_closing_issue_link(n) in body:
+        return True
+    return bool(re.search(rf"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#{n}\b", body))
+
+
+def append_github_closing_issue_links(body: str, issue_numbers: list[int]) -> str:
+    """Append bot-managed ``Related issue: Fixes #N`` lines when missing."""
+    text = body or ""
+    to_add = [
+        n
+        for n in _dedupe_positive_ints(issue_numbers)
+        if not body_has_github_closing_issue_reference(text, n)
+    ]
+    if not to_add:
+        return text
+    block = "\n".join(github_closing_issue_link(n) for n in to_add)
+    if text.strip():
+        return text.rstrip() + "\n\n" + block + "\n"
+    return block + "\n"
+
+
+def remove_github_closing_issue_links(body: str, issue_numbers: list[int]) -> str:
+    """Remove bot-managed closing-issue lines for the given numbers only."""
+    text = body or ""
+    numbers = set(_dedupe_positive_ints(issue_numbers))
+    if not text or not numbers:
+        return text
+
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        drop = False
+        for n in numbers:
+            if stripped == github_closing_issue_link(n):
+                drop = True
+                break
+        if not drop:
+            kept.append(line)
+
+    updated = "".join(kept)
+    updated = re.sub(r"\n{3,}", "\n\n", updated)
+    return updated.rstrip() + ("\n" if updated.strip() else "")
+
+
+def list_managed_github_closing_issue_numbers(body: Optional[str]) -> list[int]:
+    """Issue numbers from bot-managed ``Related issue: Fixes #N`` lines."""
+    if not body:
+        return []
+    found: list[int] = []
+    seen: set[int] = set()
+    for match in re.finditer(
+        r"(?im)^Related issue:\s*Fixes\s+#(\d+)\s*$",
+        body,
+    ):
+        n = int(match.group(1))
+        if n not in seen:
+            seen.add(n)
+            found.append(n)
+    return found
+
+
 def gitcode_issue_url(owner: str, repo: str, issue_number: int) -> str:
     return f"https://gitcode.com/{owner}/{repo}/issues/{int(issue_number)}"
 
