@@ -33,6 +33,23 @@ class IssueLinkPlan:
 
 
 @dataclass(frozen=True)
+class ReverseIssueLinkPlan:
+    """GitCode→GitHub plan: mapped pairs, pending GitCode issues, ignored echoes.
+
+    ``ignored_gitcode`` are associations skipped for loop prevention (typically
+    Bot1 forward-sync writes that should not be mirrored back to GitHub).
+    """
+
+    mapped: list[tuple[int, int]]  # (github_issue, gitcode_issue)
+    pending_gitcode: list[int]
+    ignored_gitcode: list[int]
+
+    @property
+    def github_issue_numbers(self) -> list[int]:
+        return [github_n for github_n, _ in self.mapped]
+
+
+@dataclass(frozen=True)
 class GitCodeIssueLinkSet:
     """Current GitCode MR↔issue associations from API and bot-managed body lines.
 
@@ -437,3 +454,109 @@ def plan_issue_links(
         mapped.append((number, gitcode_n))
 
     return IssueLinkPlan(mapped=mapped, pending_github=pending)
+
+
+def plan_reverse_issue_links(
+    *,
+    link_set: GitCodeIssueLinkSet,
+    lookup: Callable[[int], Optional[tuple[str, int]]],
+    preferred_github_repo: str = "",
+    ignore_gitcode_numbers: Iterable[object] = (),
+) -> ReverseIssueLinkPlan:
+    """Map GitCode associations to GitHub issues (reverse of :func:`plan_issue_links`).
+
+    ``lookup(gitcode_issue)`` returns ``(github_repo, github_issue)`` or ``None``.
+    Numbers in ``ignore_gitcode_numbers`` are treated as Bot1 forward-sync echoes
+    and skipped (loop-prevention skeleton); remaining unmapped numbers go to
+    ``pending_gitcode`` for later retry when Bot3 mapping is ready.
+    """
+    ignore = set(_dedupe_positive_ints(ignore_gitcode_numbers))
+    preferred = (preferred_github_repo or "").strip()
+
+    ignored: list[int] = []
+    candidates: list[int] = []
+    for gitcode_n in link_set.all_numbers:
+        if gitcode_n in ignore:
+            ignored.append(gitcode_n)
+            continue
+        candidates.append(gitcode_n)
+
+    mapped: list[tuple[int, int]] = []
+    pending: list[int] = []
+    seen_github: set[int] = set()
+    seen_gitcode: set[int] = set()
+
+    for gitcode_n in candidates:
+        if gitcode_n in seen_gitcode:
+            continue
+        seen_gitcode.add(gitcode_n)
+        result = lookup(gitcode_n)
+        if result is None:
+            pending.append(gitcode_n)
+            continue
+        github_repo, github_n = result
+        try:
+            github_n = int(github_n)
+        except (TypeError, ValueError):
+            pending.append(gitcode_n)
+            continue
+        if github_n <= 0:
+            pending.append(gitcode_n)
+            continue
+        if preferred and github_repo and str(github_repo).strip() != preferred:
+            pending.append(gitcode_n)
+            continue
+        if github_n in seen_github:
+            continue
+        seen_github.add(github_n)
+        mapped.append((github_n, gitcode_n))
+
+    return ReverseIssueLinkPlan(
+        mapped=mapped,
+        pending_gitcode=pending,
+        ignored_gitcode=ignored,
+    )
+
+
+def resolve_desired_reverse_issue_pairs(
+    *,
+    plan: ReverseIssueLinkPlan,
+    previous_pairs: list[tuple[int, int]],
+    gitcode_linked: list[int],
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Compute (github, gitcode) pairs to keep after a GitCode link refresh.
+
+    Drops pairs whose GitCode issue is no longer linked. Keeps previous pairs
+    while the GitCode issue is still present but Bot3 mapping is pending.
+    Returns ``(pairs, desired_github_issue_numbers)``.
+    """
+    linked = set(_dedupe_positive_ints(gitcode_linked))
+    pending = set(plan.pending_gitcode)
+    pairs: list[tuple[int, int]] = []
+    seen_github: set[int] = set()
+    seen_gitcode: set[int] = set()
+
+    def _add(github_n: int, gitcode_n: int) -> None:
+        if github_n in seen_github or gitcode_n in seen_gitcode:
+            return
+        if github_n <= 0 or gitcode_n <= 0:
+            return
+        seen_github.add(github_n)
+        seen_gitcode.add(gitcode_n)
+        pairs.append((github_n, gitcode_n))
+
+    for github_n, gitcode_n in plan.mapped:
+        _add(github_n, gitcode_n)
+
+    for github_n, gitcode_n in previous_pairs:
+        try:
+            gh = int(github_n)
+            gc = int(gitcode_n)
+        except (TypeError, ValueError):
+            continue
+        if gc not in linked:
+            continue
+        if gc in pending:
+            _add(gh, gc)
+
+    return pairs, [gh for gh, _ in pairs]

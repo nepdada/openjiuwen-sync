@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bot1_pr_mirror.issue_links import (
+    ReverseIssueLinkPlan,
     append_gitcode_issue_links,
     append_github_closing_issue_links,
     body_has_gitcode_issue_reference,
@@ -13,7 +14,9 @@ from bot1_pr_mirror.issue_links import (
     list_managed_github_closing_issue_numbers,
     parse_closing_issue_numbers_from_body,
     plan_issue_links,
+    plan_reverse_issue_links,
     remove_github_closing_issue_links,
+    resolve_desired_reverse_issue_pairs,
 )
 
 
@@ -177,3 +180,58 @@ def test_list_managed_github_closing_issue_numbers() -> None:
     )
     assert list_managed_github_closing_issue_numbers(body) == [20, 19]
     assert body_has_github_closing_issue_reference(body, 18)
+
+
+def test_plan_reverse_issue_links_maps_pending_and_ignores_echo() -> None:
+    link_set = build_gitcode_issue_link_set(
+        api_numbers=[20, 21],
+        body_managed_numbers=[20, 22],  # 22 is forward-sync echo only in body
+    )
+    lookups = {
+        20: ("openJiuwen-ai/test-sync", 715),
+        21: None,
+        22: ("openJiuwen-ai/test-sync", 800),
+    }
+    plan = plan_reverse_issue_links(
+        link_set=link_set,
+        lookup=lambda n: lookups.get(n),
+        preferred_github_repo="openJiuwen-ai/test-sync",
+        ignore_gitcode_numbers=[22],  # Bot1 wrote this on GitCode → do not echo
+    )
+    assert plan.mapped == [(715, 20)]
+    assert plan.pending_gitcode == [21]
+    assert plan.ignored_gitcode == [22]
+    assert plan.github_issue_numbers == [715]
+
+
+def test_plan_reverse_issue_links_pending_wrong_github_repo() -> None:
+    link_set = build_gitcode_issue_link_set(api_numbers=[20])
+    plan = plan_reverse_issue_links(
+        link_set=link_set,
+        lookup=lambda _n: ("other-org/other-repo", 715),
+        preferred_github_repo="openJiuwen-ai/test-sync",
+    )
+    assert plan.mapped == []
+    assert plan.pending_gitcode == [20]
+
+
+def test_resolve_desired_reverse_issue_pairs_drops_unlinked_gitcode() -> None:
+    plan = ReverseIssueLinkPlan(mapped=[(10, 20)], pending_gitcode=[], ignored_gitcode=[])
+    pairs, github = resolve_desired_reverse_issue_pairs(
+        plan=plan,
+        previous_pairs=[(10, 20), (11, 21)],
+        gitcode_linked=[20],
+    )
+    assert pairs == [(10, 20)]
+    assert github == [10]
+
+
+def test_resolve_desired_reverse_issue_pairs_keeps_pending_previous() -> None:
+    plan = ReverseIssueLinkPlan(mapped=[], pending_gitcode=[21], ignored_gitcode=[])
+    pairs, github = resolve_desired_reverse_issue_pairs(
+        plan=plan,
+        previous_pairs=[(11, 21)],
+        gitcode_linked=[21],
+    )
+    assert pairs == [(11, 21)]
+    assert github == [11]
