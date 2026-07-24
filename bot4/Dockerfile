@@ -18,7 +18,7 @@ COPY bot4 /app/bot4
 ENV PYTHONPATH=/app
 ENV BOT4_DATA_DIR=/data/bot4
 ENV BOT4_HOST=0.0.0.0
-ENV BOT4_PORT=8087
+ENV BOT4_PORT=8088
 
 RUN pip install --no-cache-dir -e /app/GitCode-API -e /app/bot4
 
@@ -26,9 +26,9 @@ RUN mkdir -p /data/bot4 \
     && chown -R nobody:nogroup /data/bot4
 
 USER nobody
-EXPOSE 8087
+EXPOSE 8088
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.getenv('BOT4_PORT','8087')+'/healthz')"
+    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.getenv('BOT4_PORT','8088')+'/healthz')"
 
 CMD ["python", "-m", "bot4_pr_sync", "serve"]

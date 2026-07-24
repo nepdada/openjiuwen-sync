@@ -31,7 +31,8 @@ def test_parse_open_mr_webhook() -> None:
     assert "openJiuwen-cla/yes" in event.labels
 
 
-def test_skip_merged_webhook() -> None:
+def test_parse_merged_webhook_for_mapping_drop() -> None:
+    """Merge is Bot0's GitHub cleanup, but Bot4 still drops its own mapping."""
     payload = {
         "object_kind": "merge_request",
         "object_attributes": {
@@ -42,11 +43,15 @@ def test_skip_merged_webhook() -> None:
         },
         "repository": {"full_name": "openJiuwen/test-sync"},
     }
-    assert parse_open_pr_event(payload) is None
+    event = parse_open_pr_event(payload)
+    assert event is not None
+    assert event.merge_request_id == 3
+    assert event.is_mapping_drop is True
+    assert event.is_cleanup is False
 
 
-def test_skip_close_when_already_merged() -> None:
-    """Merge disguised as close stays with Bot0 — Bot4 must ignore it."""
+def test_parse_close_when_already_merged_for_mapping_drop() -> None:
+    """Merged close must not run GH reverse cleanup — only clear Bot4 mapping."""
     payload = {
         "object_kind": "merge_request",
         "object_attributes": {
@@ -59,7 +64,11 @@ def test_skip_close_when_already_merged() -> None:
         },
         "repository": {"full_name": "openJiuwen/test-sync"},
     }
-    assert parse_open_pr_event(payload) is None
+    event = parse_open_pr_event(payload)
+    assert event is not None
+    assert event.merge_request_id == 4
+    assert event.is_mapping_drop is True
+    assert event.is_cleanup is False
 
 
 def test_parse_close_webhook() -> None:

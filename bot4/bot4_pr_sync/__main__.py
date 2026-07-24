@@ -11,6 +11,9 @@ from shared.logging.console import log
 from .config import load_config
 from .github_app_auth import GitHubAppAuth
 from .github_client import GitHubSyncClient
+from .issue_link_poller import IssueLinkPoller
+from .issue_link_reconcile import IssueLinkReconciler
+from .mr_queue import MrSyncQueue
 from .processor import PrSyncProcessor
 from .server import start_server
 from .state import StateStore
@@ -42,7 +45,18 @@ def cmd_serve(_: argparse.Namespace) -> int:
             "WARNING: BOT4_WEBHOOK_SECRET is empty; /gitcode/webhook accepts "
             "UNAUTHENTICATED requests. Set BOT4_WEBHOOK_SECRET in production.",
         )
-    server = start_server(config, processor)
+    # Shared with the poller below so a webhook-triggered sync and a periodic
+    # issue-link reconcile for the same MR can never run concurrently.
+    mr_queue = MrSyncQueue()
+    server = start_server(config, processor, queue=mr_queue)
+    reconciler = IssueLinkReconciler(
+        github=github,
+        gitcode=gitcode,
+        store=store,
+        bot3_state_file=config.bot3_state_file,
+    )
+    poller = IssueLinkPoller(config, store, reconciler, mr_queue)
+    poller.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

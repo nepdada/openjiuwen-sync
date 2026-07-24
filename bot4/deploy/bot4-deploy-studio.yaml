@@ -4,6 +4,10 @@
 # GitCode webhook secret: same as Bot0 — `bot0-webhook`.
 # Fork push token: `github-fork-token` (GITHUB_FORK_TOKEN).
 # Scope repos via bot4-studio-env; do NOT overlap main bot4-env.
+# Bidirectional issue-link sync: read-only mounts the `bot3-data` PVC
+#   (same claim name Bot1/Bot2 studio already use on this cluster) at
+#   /data/bot3 so the poller can cross-map GitHub<->GitCode issue numbers.
+#   Confirm the real PVC name on cluster before applying.
 #
 #   export BOT4_IMAGE=bot4-pr-sync-studio:TAG
 #   sed "s|REPLACE_ME_IMAGE|${BOT4_IMAGE}|g" bot4/deploy/bot4-deploy-studio.yaml | kubectl apply -f -
@@ -44,14 +48,20 @@ spec:
           command: ["python", "-m", "bot4_pr_sync", "serve"]
           ports:
             - name: http
-              containerPort: 8087
+              containerPort: 8088
           env:
             - name: BOT4_DATA_DIR
               value: /data/bot4
             - name: BOT4_HOST
               value: "0.0.0.0"
             - name: BOT4_PORT
-              value: "8087"
+              value: "8088"
+            - name: BOT4_ENABLE_ISSUE_LINK_SYNC
+              value: "true"
+            - name: BOT4_ISSUE_LINK_POLL_SECONDS
+              value: "60"
+            - name: BOT3_STATE_FILE
+              value: /data/bot3/bot3-issue-state.json
             - name: PROW_CONFIG
               value: /config/config.yaml
             - name: GITHUB_APP_ID
@@ -90,6 +100,9 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data/bot4
+            - name: bot3-data
+              mountPath: /data/bot3
+              readOnly: true
             - name: github-app
               mountPath: /secrets/github-app
               readOnly: true
@@ -124,6 +137,11 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: bot4-data
+        - name: bot3-data
+          persistentVolumeClaim:
+            # Same PVC name Bot1/Bot2 studio already use on this cluster.
+            claimName: bot3-data
+            readOnly: true
         - name: github-app
           secret:
             secretName: bot4-studio-github-app

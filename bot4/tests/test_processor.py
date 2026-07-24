@@ -36,7 +36,7 @@ def _config(tmp_path: Path) -> Bot4Config:
         state_file=tmp_path / "state.json",
         git_workdir=tmp_path / "git",
         host="127.0.0.1",
-        port=8087,
+        port=8088,
         webhook_secret="",
         branch_prefix="sync/pr-",
         sync_managed_label="sync-managed",
@@ -363,6 +363,41 @@ def test_processor_cleanup_skips_when_no_mapping(tmp_path: Path) -> None:
     assert action == "skipped"
     github.close_pull_request.assert_not_called()
     assert store.has_delivery("d-cleanup-miss") is True
+
+
+def test_processor_merge_drops_mapping_without_touching_github(tmp_path: Path) -> None:
+    """Merged events clear Bot4 state only; Bot0 still owns GitHub merge cleanup."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    store.upsert_mapping(
+        __import__("bot4_pr_sync.state", fromlist=["PrMapping"]).PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=9,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=77,
+            github_branch="sync/pr-9",
+            github_fork_repo="openjiuwenai/test-sync",
+            head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    )
+    github = MagicMock()
+    github_fork = MagicMock()
+    processor = PrSyncProcessor(
+        config,
+        store,
+        gitcode=MagicMock(),
+        github=github,
+        github_fork=github_fork,
+    )
+    action = processor.process(
+        _event(action="merge", state="merged", delivery_id="d-merge", labels=())
+    )
+    assert action == "mapping_dropped"
+    assert store.get_mapping("openJiuwen/test-sync", 9) is None
+    assert store.has_delivery("d-merge") is True
+    github.close_pull_request.assert_not_called()
+    github_fork.delete_branch.assert_not_called()
+    github.get_pr_state.assert_not_called()
 
 
 def test_processor_ignores_closed_github_pr(tmp_path: Path, monkeypatch) -> None:

@@ -28,6 +28,10 @@ DEFAULT_BOT4_ENV_FILES = (
     "/root/bot4.env",
 )
 DEFAULT_BOT4_DATA_DIR = "/data/bot4"
+DEFAULT_BOT3_STATE_FILES = (
+    "/data/bot3/bot3-issue-state.json",
+    "/data/bot3/state.json",
+)
 DEFAULT_GITCODE_WEBHOOK_SECRET_FILES = (
     "/secrets/gitcode-webhook/secret",
     "/opt/prowx-secrets/gitcode-webhook-secret",
@@ -61,6 +65,10 @@ class Bot4Config:
     api_timeout_seconds: int
     default_github_fork_repo: str = ""
     github_fork_token_configured: bool = False
+    # Bidirectional issue-link sync (reads Bot3's read-only state to cross-map issues).
+    enable_issue_link_sync: bool = True
+    issue_link_poll_seconds: int = 60
+    bot3_state_file: Optional[Path] = None
 
     def gitcode_remote_url(self, target: MirrorTarget) -> str:
         return self.gitcode_clone_url_template.format(
@@ -153,6 +161,14 @@ def _resolve_webhook_secret() -> str:
     )
 
 
+def _resolve_bot3_state_file() -> Optional[Path]:
+    explicit = os.getenv("BOT3_STATE_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    found = first_existing_file(DEFAULT_BOT3_STATE_FILES)
+    return Path(found) if found else None
+
+
 def _default_github_app_account(mirror_map: MirrorMap) -> str:
     for repo in sorted(mirror_map.mapped_github_repos()):
         if "/" in repo:
@@ -218,7 +234,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot4Config:
         state_file=data_dir / "bot4-pr-state.json",
         git_workdir=data_dir / "git-sync",
         host=os.getenv("BOT4_HOST", "0.0.0.0").strip() or "0.0.0.0",
-        port=int(os.getenv("BOT4_PORT", "8087")),
+        port=int(os.getenv("BOT4_PORT", "8088")),
         webhook_secret=_resolve_webhook_secret(),
         branch_prefix=(
             os.getenv("BOT4_BRANCH_PREFIX", DEFAULT_BOT4_BRANCH_PREFIX).strip()
@@ -241,4 +257,9 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot4Config:
         api_timeout_seconds=int(os.getenv("BOT4_API_TIMEOUT_SECONDS", "60")),
         default_github_fork_repo=os.getenv("BOT4_GITHUB_FORK_REPO", "").strip(),
         github_fork_token_configured=fork_configured,
+        enable_issue_link_sync=parse_env_bool(
+            os.getenv("BOT4_ENABLE_ISSUE_LINK_SYNC", ""), default=True
+        ),
+        issue_link_poll_seconds=int(os.getenv("BOT4_ISSUE_LINK_POLL_SECONDS", "60")),
+        bot3_state_file=_resolve_bot3_state_file(),
     )

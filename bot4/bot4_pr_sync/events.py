@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 # Open/update actions create or refresh the GitHub PR.
-# close/closed (unmerged) triggers reverse cleanup; merge/merged stays with Bot0.
+# close/closed (unmerged) triggers reverse GitHub cleanup.
+# merge/merged (and close-when-already-merged) only clears Bot4 mapping; Bot0 owns GitHub merge cleanup.
 SUPPORTED_ACTIONS = frozenset(
     {
         "open",
@@ -24,6 +25,8 @@ SUPPORTED_ACTIONS = frozenset(
         "unlabeled",
         "close",
         "closed",
+        "merge",
+        "merged",
     }
 )
 
@@ -58,7 +61,12 @@ class OpenPrEvent:
     @property
     def is_cleanup(self) -> bool:
         """True when this is an unmerged GitCode close that needs GitHub cleanup."""
-        return self.action in CLEANUP_ACTIONS
+        return self.action in CLEANUP_ACTIONS and self.state != "merged"
+
+    @property
+    def is_mapping_drop(self) -> bool:
+        """True when GitCode MR merged — clear Bot4 state only (Bot0 owns GitHub)."""
+        return self.action in MERGE_ACTIONS or self.state == "merged"
 
 
 def _repo_from_payload(payload: dict[str, Any]) -> tuple[str, str]:
@@ -173,7 +181,7 @@ def _is_merge_request_payload(payload: dict[str, Any]) -> bool:
 
 
 def _is_merged_event(attrs: dict[str, Any], action: str) -> bool:
-    """True for real merges — Bot0 owns these; Bot4 must not handle them."""
+    """True for real merges — Bot4 drops mapping only; Bot0 owns GitHub cleanup."""
     state = str(attrs.get("state") or "").lower()
     if action in MERGE_ACTIONS:
         return True
@@ -208,10 +216,10 @@ def parse_open_pr_event(
     headers: Optional[dict[str, str]] = None,
     reason_out: Optional[list[str]] = None,
 ) -> Optional[OpenPrEvent]:
-    """Parse a GitCode MR webhook for open-PR sync or unmerged close cleanup.
+    """Parse a GitCode MR webhook for open-PR sync, unmerged close, or merge mapping drop.
 
-    Merged events are ignored (Bot0). If ``reason_out`` is provided, append a
-    short skip reason when returning None.
+    Merged events clear Bot4 mapping only (GitHub merge cleanup stays with Bot0).
+    If ``reason_out`` is provided, append a short skip reason when returning None.
     """
 
     def _skip(reason: str) -> None:
@@ -232,23 +240,26 @@ def parse_open_pr_event(
         _skip(f"unsupported_action:{action}")
         return None
 
-    if _is_merged_event(attrs, action):
-        _skip("merged_owned_by_bot0")
-        return None
-
-    is_cleanup = _is_unmerged_close(attrs, action)
-    state = str(attrs.get("state") or ("closed" if is_cleanup else "opened")).lower().strip()
-    state = state or ("closed" if is_cleanup else "opened")
-    if state == "merged":
-        _skip("state:merged")
-        return None
-    if state == "closed" and not is_cleanup:
-        _skip("state:closed")
-        return None
-    if is_cleanup:
+    is_merged = _is_merged_event(attrs, action)
+    is_cleanup = (not is_merged) and _is_unmerged_close(attrs, action)
+    state = str(attrs.get("state") or "").lower().strip()
+    if is_merged:
+        # Normalize so OpenPrEvent.is_mapping_drop is reliable.
+        action = action if action in MERGE_ACTIONS else "merge"
+        state = "merged"
+    elif is_cleanup:
         # Normalize action so OpenPrEvent.is_cleanup is reliable.
         action = action if action in CLEANUP_ACTIONS else "close"
         state = "closed"
+    else:
+        state = state or "opened"
+        if state == "merged":
+            # State says merged but flags were incomplete — still mapping-drop.
+            action = action if action in MERGE_ACTIONS else "merge"
+            is_merged = True
+        elif state == "closed":
+            _skip("state:closed")
+            return None
 
     try:
         owner, repo = _repo_from_payload(payload)

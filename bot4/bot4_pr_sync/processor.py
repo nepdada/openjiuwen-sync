@@ -66,6 +66,9 @@ class PrSyncProcessor:
             log("bot4", f"skip duplicate delivery={event.delivery_id} {event.state_key}")
             return ProcessResult(action="skipped", reason="duplicate_delivery")
 
+        if event.is_mapping_drop:
+            return self._handle_mapping_drop(event)
+
         if event.is_cleanup:
             return self._handle_cleanup(event)
 
@@ -258,6 +261,21 @@ class PrSyncProcessor:
             f"from {event.state_key} branch={branch} sha={push_sha[:7]}",
         )
         return ProcessResult(action=action, github_pr=github_pr)
+
+    def _handle_mapping_drop(self, event: OpenPrEvent) -> ProcessResult:
+        """Clear Bot4 mapping after GitCode merge. Does not touch GitHub (Bot0)."""
+        removed = self._store.remove_mapping(
+            event.gitcode_repo_full, event.merge_request_id
+        )
+        self._store.mark_delivery(event.delivery_id)
+        if removed:
+            log("bot4", f"mapping dropped after merge {event.state_key}")
+        else:
+            log("bot4", f"mapping drop noop {event.state_key}: no bot4 mapping")
+        return ProcessResult(
+            action="mapping_dropped" if removed else "skipped",
+            reason="merged" if removed else "no_mapping",
+        )
 
     def _handle_cleanup(self, event: OpenPrEvent) -> ProcessResult:
         """Close the mirrored GitHub PR and delete the fork branch (Bot1 reverse)."""

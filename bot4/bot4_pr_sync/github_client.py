@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Union
+from typing import Any, Callable, Optional, Union
 
 import httpx
 
@@ -271,3 +271,68 @@ class GitHubSyncClient:
         if not isinstance(items, list):
             return []
         return [str(item.get("name") or "") for item in items if item.get("name")]
+
+    def fetch_closing_issue_numbers_graphql(
+        self,
+        github_repo: str,
+        github_pr: int,
+    ) -> Optional[list[int]]:
+        """Return GraphQL closingIssuesReferences, or None if the query failed.
+
+        Used by issue-link reconcile so UI unlink (GraphQL drop) is not masked
+        by lingering managed ``Fixes #N`` body lines. Callers must not treat
+        None as an empty link set.
+        """
+        owner, repo = self.split_repo(github_repo)
+        return self._closing_issue_numbers_graphql(owner, repo, github_pr)
+
+    def _closing_issue_numbers_graphql(
+        self, owner: str, repo: str, number: int
+    ) -> Optional[list[int]]:
+        query = """
+        query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              closingIssuesReferences(first: 50) {
+                nodes { number }
+              }
+            }
+          }
+        }
+        """
+        try:
+            response = self._http.post(
+                "/graphql",
+                json={
+                    "query": query,
+                    "variables": {"owner": owner, "name": repo, "number": int(number)},
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPError:
+            return None
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return None
+        try:
+            nodes = (
+                payload["data"]["repository"]["pullRequest"]["closingIssuesReferences"]["nodes"]
+            )
+        except (KeyError, TypeError):
+            return None
+        if not isinstance(nodes, list):
+            return None
+        seen: set[int] = set()
+        numbers: list[int] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            try:
+                issue_number = int(node.get("number"))
+            except (TypeError, ValueError):
+                continue
+            if issue_number in seen:
+                continue
+            seen.add(issue_number)
+            numbers.append(issue_number)
+        return numbers
