@@ -56,6 +56,7 @@ CI_GATE_MARKERS = (
 
 EXCLUDED_SNIPPETS = (
     "bot1-mirror-meta",
+    "bot4-pr-sync-meta",
     "bot2-ci-writeback",
     "bot2-github-comment-sync",
     "github pr mirror for codearts ci",
@@ -66,6 +67,7 @@ _FAILED_RE = re.compile(r"(?:&#10060;|❌)\s*(?:FAILED|NOT_FOUND)", re.IGNORECAS
 
 DENYLIST_SNIPPETS = (
     "bot1-mirror-meta",
+    "bot4-pr-sync-meta",
     "bot2-ci-writeback",
     "bot2-github-comment-sync",
     "github pr mirror for codearts ci",
