@@ -45,6 +45,47 @@ def test_skip_merged_webhook() -> None:
     assert parse_open_pr_event(payload) is None
 
 
+def test_skip_close_when_already_merged() -> None:
+    """Merge disguised as close stays with Bot0 — Bot4 must ignore it."""
+    payload = {
+        "object_kind": "merge_request",
+        "object_attributes": {
+            "action": "close",
+            "state": "merged",
+            "iid": 4,
+            "merged": True,
+            "merged_at": "2026-07-24T00:00:00Z",
+            "target_branch": "main",
+        },
+        "repository": {"full_name": "openJiuwen/test-sync"},
+    }
+    assert parse_open_pr_event(payload) is None
+
+
+def test_parse_close_webhook() -> None:
+    payload = {
+        "object_kind": "merge_request",
+        "action": "close",
+        "repository": {"full_name": "openJiuwen/test-sync"},
+        "object_attributes": {
+            "action": "close",
+            "state": "closed",
+            "iid": 15,
+            "title": "Abandoned",
+            "description": "bye",
+            "source_branch": "feat/y",
+            "target_branch": "main",
+            "last_commit": {"id": "abc1234deadbeef"},
+        },
+    }
+    event = parse_open_pr_event(payload)
+    assert event is not None
+    assert event.action in {"close", "closed"}
+    assert event.state == "closed"
+    assert event.merge_request_id == 15
+    assert event.is_cleanup is True
+
+
 def test_parse_reports_missing_iid_reason() -> None:
     payload = {
         "object_kind": "merge_request",

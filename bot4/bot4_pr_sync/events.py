@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-# Actions that may create/update a GitHub PR. Merged/closed are ignored for sync.
+# Open/update actions create or refresh the GitHub PR.
+# close/closed (unmerged) triggers reverse cleanup; merge/merged stays with Bot0.
 SUPPORTED_ACTIONS = frozenset(
     {
         "open",
@@ -21,8 +22,13 @@ SUPPORTED_ACTIONS = frozenset(
         "labeled",
         "unlabel",
         "unlabeled",
+        "close",
+        "closed",
     }
 )
+
+CLEANUP_ACTIONS = frozenset({"close", "closed"})
+MERGE_ACTIONS = frozenset({"merge", "merged"})
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,11 @@ class OpenPrEvent:
     @property
     def state_key(self) -> str:
         return f"{self.gitcode_repo_full}#{self.merge_request_id}"
+
+    @property
+    def is_cleanup(self) -> bool:
+        """True when this is an unmerged GitCode close that needs GitHub cleanup."""
+        return self.action in CLEANUP_ACTIONS
 
 
 def _repo_from_payload(payload: dict[str, Any]) -> tuple[str, str]:
@@ -161,15 +172,25 @@ def _is_merge_request_payload(payload: dict[str, Any]) -> bool:
     return False
 
 
-def _is_merged_or_closed(attrs: dict[str, Any], action: str) -> bool:
+def _is_merged_event(attrs: dict[str, Any], action: str) -> bool:
+    """True for real merges — Bot0 owns these; Bot4 must not handle them."""
     state = str(attrs.get("state") or "").lower()
-    if action in {"merge", "merged", "close", "closed"}:
+    if action in MERGE_ACTIONS:
         return True
-    if state in {"merged", "closed"}:
+    if state == "merged":
         return True
-    if attrs.get("merged") is True or attrs.get("merged_at"):
+    if attrs.get("merged") is True:
+        return True
+    if action in CLEANUP_ACTIONS and attrs.get("merged_at"):
         return True
     return False
+
+
+def _is_unmerged_close(attrs: dict[str, Any], action: str) -> bool:
+    """True for abandoned closes (not merges disguised as close)."""
+    if action not in CLEANUP_ACTIONS:
+        return False
+    return not _is_merged_event(attrs, action)
 
 
 def _merge_attrs(payload: dict[str, Any]) -> dict[str, Any]:
@@ -187,9 +208,10 @@ def parse_open_pr_event(
     headers: Optional[dict[str, str]] = None,
     reason_out: Optional[list[str]] = None,
 ) -> Optional[OpenPrEvent]:
-    """Parse a GitCode MR webhook that may warrant open-PR sync.
+    """Parse a GitCode MR webhook for open-PR sync or unmerged close cleanup.
 
-    If ``reason_out`` is provided, append a short skip reason when returning None.
+    Merged events are ignored (Bot0). If ``reason_out`` is provided, append a
+    short skip reason when returning None.
     """
 
     def _skip(reason: str) -> None:
@@ -210,14 +232,23 @@ def parse_open_pr_event(
         _skip(f"unsupported_action:{action}")
         return None
 
-    if _is_merged_or_closed(attrs, action):
-        _skip("merged_or_closed")
+    if _is_merged_event(attrs, action):
+        _skip("merged_owned_by_bot0")
         return None
 
-    state = str(attrs.get("state") or "opened").lower().strip() or "opened"
-    if state in {"closed", "merged"}:
-        _skip(f"state:{state}")
+    is_cleanup = _is_unmerged_close(attrs, action)
+    state = str(attrs.get("state") or ("closed" if is_cleanup else "opened")).lower().strip()
+    state = state or ("closed" if is_cleanup else "opened")
+    if state == "merged":
+        _skip("state:merged")
         return None
+    if state == "closed" and not is_cleanup:
+        _skip("state:closed")
+        return None
+    if is_cleanup:
+        # Normalize action so OpenPrEvent.is_cleanup is reliable.
+        action = action if action in CLEANUP_ACTIONS else "close"
+        state = "closed"
 
     try:
         owner, repo = _repo_from_payload(payload)

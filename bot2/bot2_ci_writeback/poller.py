@@ -43,7 +43,31 @@ class Poller:
         else:
             log(
                 "bot2",
-                "BOT1_STATE_FILE not configured — will fallback to filtered open PR scan",
+                "BOT1_STATE_FILE not configured",
+            )
+        bot4_state = self._config.bot4_state_file
+        if bot4_state is not None:
+            exists = bot4_state.is_file()
+            log(
+                "bot2",
+                f"bot4 state file: {bot4_state} exists={exists}",
+            )
+            if not exists:
+                log(
+                    "bot2",
+                    "BOT4_STATE_FILE is set but file is missing — "
+                    "mount PVC bot4-data at /data/bot4 in bot2 deployment",
+                )
+        else:
+            log(
+                "bot2",
+                "BOT4_STATE_FILE not configured",
+            )
+        if bot1_state is None and bot4_state is None:
+            log(
+                "bot2",
+                "neither BOT1_STATE_FILE nor BOT4_STATE_FILE configured — "
+                "will fallback to filtered open PR scan",
             )
         log("bot2", f"poller started interval={self._config.poll_interval_seconds}s")
         while True:

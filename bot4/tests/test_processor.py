@@ -267,6 +267,104 @@ def test_processor_skips_already_synced(tmp_path: Path) -> None:
     assert store.has_delivery("d-noop") is True
 
 
+def test_processor_cleanup_closes_github_pr_and_deletes_fork_branch(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    store.upsert_mapping(
+        __import__("bot4_pr_sync.state", fromlist=["PrMapping"]).PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=9,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=77,
+            github_branch="sync/pr-9",
+            github_fork_repo="openjiuwenai/test-sync",
+            head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    )
+    gitcode = MagicMock()
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.get_pr_state.return_value = "open"
+    github_fork.delete_branch.return_value = True
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    action = processor.process(
+        _event(
+            action="close",
+            state="closed",
+            delivery_id="d-cleanup",
+            labels=(),
+        )
+    )
+    assert action == "cleaned"
+    github.close_pull_request.assert_called_once_with("openJiuwen-ai/test-sync", 77)
+    github_fork.delete_branch.assert_called_once_with(
+        "openjiuwenai/test-sync", "sync/pr-9"
+    )
+    assert store.get_mapping("openJiuwen/test-sync", 9) is None
+    assert store.has_delivery("d-cleanup") is True
+    gitcode.pulls.get.assert_not_called()
+
+
+def test_processor_cleanup_resolves_mapping_from_meta(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=88,
+        github_branch="sync/pr-9",
+    )
+    body = f"body text\n\n{meta}"
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=body, state="closed")
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.get_pr_state.return_value = "open"
+    github_fork.delete_branch.return_value = True
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    action = processor.process(
+        _event(
+            action="closed",
+            state="closed",
+            description=body,
+            delivery_id="d-cleanup-meta",
+            labels=(),
+        )
+    )
+    assert action == "cleaned"
+    github.close_pull_request.assert_called_once_with("openJiuwen-ai/test-sync", 88)
+    github_fork.delete_branch.assert_called_once_with(
+        "openjiuwenai/test-sync", "sync/pr-9"
+    )
+    assert store.has_delivery("d-cleanup-meta") is True
+
+
+def test_processor_cleanup_skips_when_no_mapping(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description="no meta", state="closed")
+    github = MagicMock()
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    action = processor.process(
+        _event(action="close", state="closed", delivery_id="d-cleanup-miss", labels=())
+    )
+    assert action == "skipped"
+    github.close_pull_request.assert_not_called()
+    assert store.has_delivery("d-cleanup-miss") is True
+
+
 def test_processor_ignores_closed_github_pr(tmp_path: Path, monkeypatch) -> None:
     config = _config(tmp_path)
     store = StateStore(config.state_file)

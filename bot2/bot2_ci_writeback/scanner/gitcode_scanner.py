@@ -8,6 +8,7 @@ from typing import Callable, Iterator, Optional
 from gitcode_api import GitCode
 
 from bot2_ci_writeback.bot1_registry import load_bot1_last_head_sha, load_gitcode_pr_numbers
+from bot2_ci_writeback import bot4_registry
 from bot2_ci_writeback.metadata import (
     META_START,
     latest_meta_comment_sha,
@@ -58,6 +59,7 @@ class GitCodeScanner:
         target: MirrorTarget,
         *,
         bot1_state_file: Optional[Path] = None,
+        bot4_state_file: Optional[Path] = None,
         list_tracked_pr_numbers: Optional[TrackedPRNumbers] = None,
         branch_client: Optional[GitCode] = None,
         comment_sync_mode: str = SYNC_MODE_ALLOWLIST,
@@ -65,6 +67,7 @@ class GitCodeScanner:
         self._client = client
         self._target = target
         self._bot1_state_file = bot1_state_file
+        self._bot4_state_file = bot4_state_file
         self._list_tracked_pr_numbers = list_tracked_pr_numbers
         self._branch_client = branch_client
         self._comment_sync_mode = comment_sync_mode
@@ -159,6 +162,7 @@ class GitCodeScanner:
 
     def _active_scan_pr_numbers(self) -> list[int]:
         numbers = set(self._bot1_pr_numbers(active_only=True))
+        numbers.update(self._bot4_pr_numbers())
         if self._list_tracked_pr_numbers is not None:
             numbers.update(
                 self._list_tracked_pr_numbers(
@@ -169,33 +173,42 @@ class GitCodeScanner:
             )
         if numbers:
             return sorted(numbers)
-        if self._bot1_state_file is not None:
+        # When Bot1 and/or Bot4 state paths are configured, stay registry-only
+        # (do not fall back to listing every open MR).
+        if self._bot1_state_file is not None or self._bot4_state_file is not None:
             self._log_tracked_scan_empty()
             return []
         return self._discover_open_mirror_pr_numbers()
 
     def _log_tracked_scan_empty(self) -> None:
         owner_repo = f"{self._target.gitcode_owner}/{self._target.gitcode_repo}"
-        path = self._bot1_state_file
-        if path is None:
-            return
-        if not path.is_file():
+        bot1 = self._bot1_state_file
+        bot4 = self._bot4_state_file
+        if bot1 is not None and not bot1.is_file():
             log(
                 "bot2",
-                f"{owner_repo}: BOT1_STATE_FILE={path} not found in pod — "
+                f"{owner_repo}: BOT1_STATE_FILE={bot1} not found in pod — "
                 f"mount bot1-data PVC at /data/bot1 (read-only)",
             )
-            return
-        log(
-            "bot2",
-            f"{owner_repo}: no active bot1 mirror PRs in {path} and none tracked in bot2 state",
-        )
+        if bot4 is not None and not bot4.is_file():
+            log(
+                "bot2",
+                f"{owner_repo}: BOT4_STATE_FILE={bot4} not found in pod — "
+                f"mount bot4-data PVC at /data/bot4 (read-only)",
+            )
+        if (bot1 is None or bot1.is_file()) and (bot4 is None or bot4.is_file()):
+            log(
+                "bot2",
+                f"{owner_repo}: no active bot1/bot4 mirror PRs in registry "
+                f"and none tracked in bot2 state",
+            )
 
     def _cleanup_scan_pr_numbers(
         self,
         is_cleaned_up: Callable[[str, str, int], bool],
     ) -> list[int]:
         numbers = set(self._bot1_pr_numbers(active_only=False))
+        numbers.update(self._bot4_pr_numbers())
         if self._list_tracked_pr_numbers is not None:
             numbers.update(
                 self._list_tracked_pr_numbers(
@@ -222,6 +235,14 @@ class GitCodeScanner:
             self._target,
             active_only=active_only,
             quiet=not active_only,
+        )
+
+    def _bot4_pr_numbers(self) -> list[int]:
+        if self._bot4_state_file is None:
+            return []
+        return bot4_registry.load_gitcode_pr_numbers(
+            self._bot4_state_file,
+            self._target,
         )
 
     def _bot1_last_head_sha(self, gitcode_pr_number: int) -> Optional[str]:
@@ -303,7 +324,8 @@ class GitCodeScanner:
             "bot2",
             f"{self._target.gitcode_owner}/{self._target.gitcode_repo}: "
             f"discovered {matched} syncable PR(s) from {scanned} open PR(s) "
-            f"(fallback open scan — set BOT1_STATE_FILE and mount bot1-data PVC)",
+            f"(fallback open scan — set BOT1_STATE_FILE / BOT4_STATE_FILE "
+            f"and mount bot1-data / bot4-data PVC)",
         )
         return sorted(set(numbers))
 

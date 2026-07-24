@@ -9,6 +9,7 @@ from typing import Optional
 from gitcode_api import GitCode
 
 from bot2_ci_writeback.bot1_registry import find_gitcode_pr_for_github
+from bot2_ci_writeback import bot4_registry
 from bot2_ci_writeback.cla_labels import GitCodeClaLabelService
 from bot2_ci_writeback.cleanup import MirrorCleanupService
 from bot2_ci_writeback.config import Bot2Config
@@ -254,6 +255,7 @@ class CIResultProcessor:
                 self._get_gitcode(target),
                 target,
                 bot1_state_file=self._config.bot1_state_file,
+                bot4_state_file=self._config.bot4_state_file,
                 list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
                 branch_client=self._get_gitcode_branch(target),
                 comment_sync_mode=self._config.comment_sync_mode,
@@ -333,6 +335,19 @@ class CIResultProcessor:
                 if owner == target.gitcode_owner and repo == target.gitcode_repo:
                     return number
 
+        bot4_path = self._config.bot4_state_file
+        if bot4_path is not None:
+            found = bot4_registry.find_gitcode_pr_for_github(
+                bot4_path,
+                github_repo=github_repo,
+                github_pr=github_pr,
+                preferred_target=target,
+            )
+            if found is not None:
+                owner, repo, number = found
+                if owner == target.gitcode_owner and repo == target.gitcode_repo:
+                    return number
+
         bot4_mr = self._lookup_gitcode_pr_via_bot4_meta(
             target, github_repo=github_repo, github_pr=github_pr
         )
@@ -344,6 +359,7 @@ class CIResultProcessor:
             self._get_gitcode(target),
             target,
             bot1_state_file=self._config.bot1_state_file,
+            bot4_state_file=self._config.bot4_state_file,
             list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
             branch_client=self._get_gitcode_branch(target),
             comment_sync_mode=self._config.comment_sync_mode,
@@ -401,6 +417,7 @@ class CIResultProcessor:
             self._get_gitcode(target),
             target,
             bot1_state_file=self._config.bot1_state_file,
+            bot4_state_file=self._config.bot4_state_file,
             list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
             branch_client=self._get_gitcode_branch(target),
             comment_sync_mode=self._config.comment_sync_mode,
@@ -531,6 +548,7 @@ class CIResultProcessor:
             self._get_gitcode(target),
             target,
             bot1_state_file=self._config.bot1_state_file,
+            bot4_state_file=self._config.bot4_state_file,
             list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
             branch_client=self._get_gitcode_branch(target),
             comment_sync_mode=self._config.comment_sync_mode,

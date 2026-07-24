@@ -212,6 +212,7 @@ class GitHubSyncClient:
         *,
         title: str | None = None,
         body: str | None = None,
+        state: str | None = None,
     ) -> None:
         owner, repo = self.split_repo(github_repo)
         payload: dict[str, Any] = {}
@@ -219,6 +220,8 @@ class GitHubSyncClient:
             payload["title"] = title
         if body is not None:
             payload["body"] = body
+        if state is not None:
+            payload["state"] = state
         if not payload:
             return
         response = self._http.patch(
@@ -226,6 +229,27 @@ class GitHubSyncClient:
             json=payload,
         )
         response.raise_for_status()
+
+    def close_pull_request(self, github_repo: str, github_pr: int) -> None:
+        self.update_pull_request(github_repo, github_pr, state="closed")
+
+    def delete_branch(self, github_repo: str, branch: str) -> bool:
+        """Delete a branch ref. Returns True when the branch is gone."""
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.delete(f"/repos/{owner}/{repo}/git/refs/heads/{branch}")
+        if response.status_code == 204:
+            return True
+        if response.status_code == 404:
+            return True
+        if response.status_code == 422:
+            try:
+                detail = str((response.json() or {}).get("message") or "").lower()
+            except ValueError:
+                detail = (response.text or "").lower()
+            if "reference does not exist" in detail:
+                return True
+        response.raise_for_status()
+        return True
 
     def add_labels(self, github_repo: str, github_pr: int, labels: list[str]) -> list[str]:
         if not labels:

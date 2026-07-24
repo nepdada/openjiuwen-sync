@@ -133,6 +133,18 @@ class StateStore:
                 self._write_unlocked()
                 return mapping
 
+    def remove_mapping(self, gitcode_repo: str, gitcode_mr: int) -> bool:
+        """Remove a PR mapping after cleanup. Returns True when a row was deleted."""
+        with self._lock:
+            with self._flock():
+                self._load()
+                key = mapping_key(gitcode_repo, gitcode_mr)
+                if key not in self._state.mappings:
+                    return False
+                del self._state.mappings[key]
+                self._write_unlocked()
+                return True
+
     def has_delivery(self, delivery_id: str) -> bool:
         """Return True when ``delivery_id`` was already successfully processed."""
         delivery = (delivery_id or "").strip()

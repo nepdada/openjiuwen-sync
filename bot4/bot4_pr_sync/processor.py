@@ -66,6 +66,9 @@ class PrSyncProcessor:
             log("bot4", f"skip duplicate delivery={event.delivery_id} {event.state_key}")
             return ProcessResult(action="skipped", reason="duplicate_delivery")
 
+        if event.is_cleanup:
+            return self._handle_cleanup(event)
+
         mapped = resolve_github_repo(self._config.mirror_map, event.gitcode_repo_full)
         if mapped.status != "ok":
             log(
@@ -255,6 +258,150 @@ class PrSyncProcessor:
             f"from {event.state_key} branch={branch} sha={push_sha[:7]}",
         )
         return ProcessResult(action=action, github_pr=github_pr)
+
+    def _handle_cleanup(self, event: OpenPrEvent) -> ProcessResult:
+        """Close the mirrored GitHub PR and delete the fork branch (Bot1 reverse)."""
+        mapped = resolve_github_repo(self._config.mirror_map, event.gitcode_repo_full)
+        if mapped.status != "ok":
+            log(
+                "bot4",
+                f"cleanup skip unmapped gitcode repo {event.gitcode_repo_full} "
+                f"status={mapped.status}",
+            )
+            self._store.mark_delivery(event.delivery_id)
+            return ProcessResult(action="skipped", reason=f"repo_{mapped.status}")
+
+        github_repo = mapped.github_repo
+        mapping = self._resolve_cleanup_mapping(event, github_repo=github_repo)
+        if mapping is None:
+            log("bot4", f"cleanup skip {event.state_key}: no bot4 mapping")
+            self._store.mark_delivery(event.delivery_id)
+            return ProcessResult(action="skipped", reason="no_mapping")
+
+        github_pr = mapping.github_pr
+        branch = mapping.github_branch or bot4_branch_name(
+            event.merge_request_id, prefix=self._config.branch_prefix
+        )
+        github_fork_repo = (
+            mapping.github_fork_repo
+            or self._config.resolve_github_fork_repo(github_repo)
+            or ""
+        )
+
+        if github_pr > 0:
+            try:
+                state = self._github.get_pr_state(github_repo, github_pr)
+            except httpx.HTTPStatusError as exc:
+                if exc.response is not None and exc.response.status_code == 404:
+                    state = None
+                else:
+                    log(
+                        "bot4",
+                        f"cleanup get PR state failed {github_repo}#{github_pr}: "
+                        f"{GitHubSyncClient.http_error_detail(exc)}",
+                    )
+                    return ProcessResult(action="skipped", reason="github_pr_state_failed")
+            if state == "open":
+                try:
+                    self._github.close_pull_request(github_repo, github_pr)
+                    log("bot4", f"cleanup closed github PR {github_repo}#{github_pr}")
+                except httpx.HTTPStatusError as exc:
+                    log(
+                        "bot4",
+                        f"cleanup close PR failed {github_repo}#{github_pr}: "
+                        f"{GitHubSyncClient.http_error_detail(exc)}",
+                    )
+                    return ProcessResult(action="skipped", reason="github_pr_close_failed")
+            elif state:
+                log(
+                    "bot4",
+                    f"cleanup github PR {github_repo}#{github_pr} already state={state}",
+                )
+
+        if github_fork_repo and branch:
+            try:
+                self._github_fork.delete_branch(github_fork_repo, branch)
+                log(
+                    "bot4",
+                    f"cleanup deleted fork branch {github_fork_repo}:{branch}",
+                )
+            except httpx.HTTPStatusError as exc:
+                log(
+                    "bot4",
+                    f"cleanup delete branch warning {github_fork_repo}:{branch}: "
+                    f"{GitHubSyncClient.http_error_detail(exc)}",
+                )
+                # Branch delete is best-effort; still clear state so close is not stuck.
+        elif branch and not github_fork_repo:
+            log(
+                "bot4",
+                f"cleanup skip branch delete for {event.state_key}: "
+                f"missing github fork repo for {github_repo}",
+            )
+
+        self._store.remove_mapping(event.gitcode_repo_full, event.merge_request_id)
+        self._store.mark_delivery(event.delivery_id)
+        log(
+            "bot4",
+            f"cleaned {event.state_key} github={github_repo}#{github_pr} branch={branch}",
+        )
+        return ProcessResult(action="cleaned", github_pr=github_pr, reason="closed")
+
+    def _resolve_cleanup_mapping(
+        self,
+        event: OpenPrEvent,
+        *,
+        github_repo: str,
+    ) -> Optional[PrMapping]:
+        cached = self._store.get_mapping(event.gitcode_repo_full, event.merge_request_id)
+        if (
+            cached
+            and cached.github_pr > 0
+            and (not cached.github_repo or cached.github_repo == github_repo)
+        ):
+            fork_repo = cached.github_fork_repo or self._config.resolve_github_fork_repo(
+                github_repo
+            )
+            branch = cached.github_branch or bot4_branch_name(
+                event.merge_request_id, prefix=self._config.branch_prefix
+            )
+            return PrMapping(
+                gitcode_repo=event.gitcode_repo_full,
+                gitcode_mr=event.merge_request_id,
+                github_repo=cached.github_repo or github_repo,
+                github_pr=cached.github_pr,
+                github_branch=branch,
+                github_fork_repo=fork_repo or "",
+                head_sha=cached.head_sha,
+            )
+
+        try:
+            mr = self._load_mr_details(event)
+        except Exception as exc:  # noqa: BLE001
+            log("bot4", f"cleanup load MR failed {event.state_key}: {exc}")
+            mr = None
+
+        body = (mr.description if mr is not None else "") or event.description
+        meta = parse_bot4_meta(body)
+        if meta is None:
+            return None
+        if meta.github_repo.lower() != github_repo.lower():
+            log(
+                "bot4",
+                f"cleanup meta github_repo mismatch {event.state_key}: "
+                f"{meta.github_repo} != {github_repo}",
+            )
+            return None
+        fork_repo = self._config.resolve_github_fork_repo(github_repo) or ""
+        return PrMapping(
+            gitcode_repo=event.gitcode_repo_full,
+            gitcode_mr=event.merge_request_id,
+            github_repo=github_repo,
+            github_pr=meta.github_pr,
+            github_branch=meta.github_branch
+            or bot4_branch_name(event.merge_request_id, prefix=self._config.branch_prefix),
+            github_fork_repo=fork_repo,
+        )
 
     def _resolve_labels(self, event: OpenPrEvent, mr: GitCodeMrDetails) -> tuple[str, ...]:
         """Merge webhook/API labels with an explicit list_labels call when needed."""
