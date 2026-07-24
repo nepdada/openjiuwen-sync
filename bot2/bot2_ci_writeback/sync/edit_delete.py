@@ -8,7 +8,13 @@ from typing import Optional, Protocol
 
 from bot2_ci_writeback.state.store import StateStore
 from bot2_ci_writeback.sync.comment_hash import hash_comment_body
-from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex, format_github_forward_comment
+from bot2_ci_writeback.sync.issue_links import (
+    Bot1PrIndex,
+    Bot3IssueIndex,
+    Bot4MetaPrResolver,
+    Bot4PrIndex,
+    format_github_forward_comment,
+)
 from bot2_ci_writeback.writeback.github_comment_format import (
     format_github_to_gitcode_comment,
     strip_reverse_github_wrapper,
@@ -50,12 +56,16 @@ class CommentEditDeleteSync:
         gitcode_writeback: GitCodeWritebackService,
         issue_index: Optional[Bot3IssueIndex] = None,
         pr_index: Optional[Bot1PrIndex] = None,
+        bot4_pr_index: Optional[Bot4PrIndex] = None,
+        bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
     ) -> None:
         self._store = store
         self._github = github
         self._gitcode = gitcode_writeback
         self._issue_index = issue_index
         self._pr_index = pr_index
+        self._bot4_pr_index = bot4_pr_index
+        self._bot4_meta_resolver = bot4_meta_resolver
 
     def apply_github_edit_to_gitcode(
         self,
@@ -93,6 +103,8 @@ class CommentEditDeleteSync:
                 github_repo=github_repo,
                 issue_index=self._issue_index,
                 pr_index=self._pr_index,
+                bot4_pr_index=self._bot4_pr_index,
+                bot4_meta_resolver=self._bot4_meta_resolver,
             )
         else:
             # Forward-mirrored GitCode-native comment: restore plain body, never reverse-wrap.
@@ -194,6 +206,9 @@ class CommentEditDeleteSync:
                 stale=stale,
                 github_repo=github_repo,
                 issue_index=self._issue_index,
+                pr_index=self._pr_index,
+                bot4_pr_index=self._bot4_pr_index,
+                bot4_meta_resolver=self._bot4_meta_resolver,
             )
         outbound_hash = hash_comment_body(outbound)
         meta = self._store.get_comment_sync_meta(sync_key, "gc", gitcode_comment_id)

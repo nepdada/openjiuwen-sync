@@ -27,7 +27,12 @@ from bot2_ci_writeback.writeback.gitcode_discussion_reply import (
 )
 from bot2_ci_writeback.writeback.gitcode_writeback import GitCodeWritebackService
 from bot2_ci_writeback.writeback.github_comment_format import truncate_summary
-from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
+from bot2_ci_writeback.sync.issue_links import (
+    Bot1PrIndex,
+    Bot3IssueIndex,
+    Bot4MetaPrResolver,
+    Bot4PrIndex,
+)
 from bot2_ci_writeback.sync.reverse import ReverseCommentSync
 from shared.config.mirror_map import MirrorTarget
 from shared.github_app import GitHubAppAuth
@@ -58,6 +63,11 @@ class CIResultProcessor:
         self._owns_github = github_client is None
         self._issue_index = Bot3IssueIndex(config.bot3_state_file)
         self._pr_index = Bot1PrIndex(config.bot1_state_file)
+        self._bot4_pr_index = Bot4PrIndex(config.bot4_state_file)
+        self._bot4_meta_resolver = Bot4MetaPrResolver(
+            fetch_github_pr_body=self._fetch_github_pr_body,
+            fetch_gitcode_pr_body=self._fetch_gitcode_pr_body,
+        )
 
     def close(self) -> None:
         if self._owns_github and self._github is not None:
@@ -140,6 +150,29 @@ class CIResultProcessor:
             else:
                 self._github = GitHubWritebackClient(self._config.github_token)
         return self._github
+
+    def _fetch_github_pr_body(self, github_repo: str, github_pr: int) -> Optional[str]:
+        owner, repo = GitHubWritebackClient.split_repo(github_repo)
+        data = self._get_github().get_pull_request(owner, repo, github_pr)
+        return str(data.get("body") or "")
+
+    def _fetch_gitcode_pr_body(self, gitcode_repo: str, gitcode_pr: int) -> Optional[str]:
+        from bot2_ci_writeback.scanner.mirror_filter import pull_body
+
+        text = (gitcode_repo or "").strip()
+        if "/" not in text:
+            return None
+        owner, repo = text.split("/", 1)
+        owner, repo = owner.strip(), repo.strip()
+        if not owner or not repo:
+            return None
+        target = self._config.mirror_map.resolve_gitcode_target(owner, repo)
+        if target is None:
+            target = MirrorTarget(gitcode_owner=owner, gitcode_repo=repo)
+        pull = self._get_gitcode(target).pulls.get(
+            number=int(gitcode_pr), owner=owner, repo=repo
+        )
+        return pull_body(pull)
 
     def _sync_key(self, snapshot: MirrorPRSnapshot) -> str:
         return StateStore.gitcode_pr_key(
@@ -490,10 +523,14 @@ class CIResultProcessor:
                 reply_poster=make_discussion_reply_poster(gitcode),
                 issue_index=self._issue_index,
                 pr_index=self._pr_index,
+                bot4_pr_index=self._bot4_pr_index,
+                bot4_meta_resolver=self._bot4_meta_resolver,
                 github_repo=github_repo,
             ),
             issue_index=self._issue_index,
             pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
         if action == "deleted":
             result = sync.apply_github_delete_to_gitcode(
@@ -565,6 +602,9 @@ class CIResultProcessor:
             github=self._get_github(),
             gitcode_writeback=GitCodeWritebackService(gitcode),
             issue_index=self._issue_index,
+            pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
         if action == "deleted":
             result = sync.apply_gitcode_delete_to_github(
@@ -639,6 +679,8 @@ class CIResultProcessor:
             reply_poster=make_discussion_reply_poster(gitcode),
             issue_index=self._issue_index,
             pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
             github_repo=snapshot.metadata.github_repo,
         )
         sync = ReverseCommentSync(
@@ -648,6 +690,8 @@ class CIResultProcessor:
             extra_bot_logins=self._config.github_bot_logins,
             issue_index=self._issue_index,
             pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
         return sync.sync_snapshot(snapshot)
 
@@ -717,6 +761,9 @@ class CIResultProcessor:
             enable_check_run=False,
             retry_attempts=self._config.writeback_retry_attempts,
             issue_index=self._issue_index,
+            pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
         try:
             svc.sync_labels(payload, stale=False)
@@ -874,6 +921,9 @@ class CIResultProcessor:
             enable_check_run=self._config.enable_check_run,
             retry_attempts=self._config.writeback_retry_attempts,
             issue_index=self._issue_index,
+            pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
         validator = HeadShaValidator(self._get_github())
 
@@ -997,6 +1047,9 @@ class CIResultProcessor:
             enable_check_run=self._config.enable_check_run,
             retry_attempts=self._config.writeback_retry_attempts,
             issue_index=self._issue_index,
+            pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
         try:
             result = svc.writeback(payload)
@@ -1051,6 +1104,9 @@ class CIResultProcessor:
                         stale=payload.stale,
                         github_repo=payload.github_repo,
                         issue_index=self._issue_index,
+                        pr_index=self._pr_index,
+                        bot4_pr_index=self._bot4_pr_index,
+                        bot4_meta_resolver=self._bot4_meta_resolver,
                     )
                     self._store.set_comment_sync_meta(
                         sync_key,

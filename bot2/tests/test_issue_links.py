@@ -8,6 +8,8 @@ from pathlib import Path
 from bot2_ci_writeback.sync.issue_links import (
     Bot1PrIndex,
     Bot3IssueIndex,
+    Bot4MetaPrResolver,
+    Bot4PrIndex,
     format_github_forward_comment,
     rewrite_gitcode_issue_links,
     rewrite_github_issue_refs,
@@ -274,6 +276,111 @@ def test_rewrite_github_pull_url_via_bot1(tmp_path: Path) -> None:
     )
 
 
+def test_rewrite_github_pull_via_bot4(tmp_path: Path) -> None:
+    bot4 = tmp_path / "bot4-pr-state.json"
+    _write_bot4_state(
+        bot4,
+        {
+            "openJiuwen/test-sync#9": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 9,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 99,
+                "github_branch": "sync/pr-9",
+            }
+        },
+    )
+    out = rewrite_github_issue_refs(
+        "see #99 and https://github.com/openJiuwen-ai/test-sync/pull/99",
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+        pr_lookup=Bot4PrIndex(bot4).lookup_by_github,
+    )
+    assert "[!9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)" in out
+    assert "#99" not in out.replace("[!9]", "")
+    assert "github.com" not in out
+
+
+def test_format_github_to_gitcode_rewrites_bot4_pr(tmp_path: Path) -> None:
+    bot4 = tmp_path / "bot4-pr-state.json"
+    _write_bot4_state(
+        bot4,
+        {
+            "openJiuwen/test-sync#9": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 9,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 99,
+                "github_branch": "sync/pr-9",
+            }
+        },
+    )
+    out = format_github_to_gitcode_comment(
+        author="alice",
+        body="related #99",
+        github_repo="openJiuwen-ai/test-sync",
+        bot4_pr_index=Bot4PrIndex(bot4),
+    )
+    assert "[!9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)" in out
+
+
+def test_rewrite_github_pull_via_bot4_meta_body_when_state_missing() -> None:
+    from shared.bot4_pr_sync import format_bot4_meta
+
+    meta_body = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=99,
+        github_branch="sync/pr-9",
+    )
+    resolver = Bot4MetaPrResolver(
+        fetch_github_pr_body=lambda repo, num: meta_body if num == 99 else None,
+    )
+    out = rewrite_github_issue_refs(
+        "see #99",
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+        pr_lookup=resolver.lookup_by_github,
+    )
+    assert out == "see [!9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)"
+
+
+def test_rewrite_gitcode_mr_via_bot4_meta_body_when_state_missing() -> None:
+    from shared.bot4_pr_sync import format_bot4_meta
+
+    meta_body = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=99,
+        github_branch="sync/pr-9",
+    )
+    resolver = Bot4MetaPrResolver(
+        fetch_gitcode_pr_body=lambda repo, num: meta_body if num == 9 else None,
+    )
+    out = rewrite_gitcode_issue_links(
+        "see [!9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)",
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+        pr_lookup=resolver.lookup,
+    )
+    assert out == "see #99"
+
+
+def test_bot4_meta_resolver_keeps_original_without_meta() -> None:
+    resolver = Bot4MetaPrResolver(
+        fetch_github_pr_body=lambda repo, num: "plain body without meta",
+    )
+    out = rewrite_github_issue_refs(
+        "see #99",
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+        pr_lookup=resolver.lookup_by_github,
+    )
+    assert out == "see #99"
+
+
 def test_format_github_to_gitcode_rewrites_mapped_issue(tmp_path: Path) -> None:
     state = tmp_path / "bot3-issue-state.json"
     _write_bot3_state(
@@ -354,3 +461,98 @@ def test_format_github_forward_comment_rewrites_then_neutralizes(
     assert "gitcode.com" not in out
     # Unmapped bare hash still neutralized (no autolink to wrong PR).
     assert "#\u200b9" in out
+
+
+def _write_bot4_state(path: Path, mappings: dict) -> None:
+    path.write_text(json.dumps({"mappings": mappings}), encoding="utf-8")
+
+
+def test_rewrite_gitcode_mr_link_via_bot1(tmp_path: Path) -> None:
+    bot1 = tmp_path / "bot1-state.json"
+    _write_bot1_state(
+        bot1,
+        {
+            "openJiuwen-ai/test-sync#7": {
+                "status": "active",
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 7,
+                "gitcode_owner": "openJiuwen",
+                "gitcode_repo": "test-sync",
+                "gitcode_pr_number": 70,
+            }
+        },
+    )
+    body = "see [!70](https://gitcode.com/openJiuwen/test-sync/merge_requests/70)"
+    out = rewrite_gitcode_issue_links(
+        body,
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+        pr_lookup=Bot1PrIndex(bot1).lookup_by_gitcode,
+    )
+    assert out == "see #7"
+    assert "gitcode.com" not in out
+
+
+def test_rewrite_gitcode_pulls_url_via_bot4(tmp_path: Path) -> None:
+    bot4 = tmp_path / "bot4-pr-state.json"
+    _write_bot4_state(
+        bot4,
+        {
+            "openJiuwen/test-sync#9": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 9,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 99,
+                "github_branch": "sync/pr-9",
+            }
+        },
+    )
+    body = "see https://gitcode.com/openJiuwen/test-sync/pulls/9"
+    out = rewrite_gitcode_issue_links(
+        body,
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+        pr_lookup=Bot4PrIndex(bot4).lookup,
+    )
+    assert out == "see #99"
+
+
+def test_rewrite_gitcode_pr_unmapped_keeps_original(tmp_path: Path) -> None:
+    bot1 = tmp_path / "bot1-state.json"
+    _write_bot1_state(bot1, {})
+    link = "[!70](https://gitcode.com/openJiuwen/test-sync/merge_requests/70)"
+    body = f"see {link}"
+    out = rewrite_gitcode_issue_links(
+        body,
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+        pr_lookup=Bot1PrIndex(bot1).lookup_by_gitcode,
+    )
+    assert out == body
+
+
+def test_format_github_forward_rewrites_gitcode_pr(
+    tmp_path: Path,
+) -> None:
+    bot4 = tmp_path / "bot4-pr-state.json"
+    _write_bot4_state(
+        bot4,
+        {
+            "openJiuwen/test-sync#9": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 9,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 99,
+                "github_branch": "sync/pr-9",
+            }
+        },
+    )
+    out = format_github_forward_comment(
+        head_sha="abc",
+        body="related [!9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)",
+        stale=False,
+        github_repo="openJiuwen-ai/test-sync",
+        bot4_pr_index=Bot4PrIndex(bot4),
+    )
+    assert "#99" in out
+    assert "gitcode.com" not in out

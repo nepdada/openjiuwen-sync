@@ -14,7 +14,7 @@ from bot2_ci_writeback.scanner.github_comment_scanner import (
     should_sync_github_comment,
 )
 from bot2_ci_writeback.state.store import StateStore
-from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex, Bot4MetaPrResolver, Bot4PrIndex
 from bot2_ci_writeback.sync.review_submission import ReviewSubmissionSync
 from bot2_ci_writeback.writeback.gitcode_writeback import (
     GitCodeWritebackService,
@@ -34,6 +34,8 @@ class ReverseCommentSync:
         extra_bot_logins: frozenset[str] = frozenset(),
         issue_index: Optional[Bot3IssueIndex] = None,
         pr_index: Optional[Bot1PrIndex] = None,
+        bot4_pr_index: Optional[Bot4PrIndex] = None,
+        bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
     ) -> None:
         self._store = store
         self._github = github
@@ -41,6 +43,8 @@ class ReverseCommentSync:
         self._extra_bot_logins = extra_bot_logins
         self._issue_index = issue_index
         self._pr_index = pr_index
+        self._bot4_pr_index = bot4_pr_index
+        self._bot4_meta_resolver = bot4_meta_resolver
 
     def list_comments(self, github_repo: str, github_pr: int) -> list[GitHubPRComment]:
         comments: list[GitHubPRComment] = []
@@ -154,6 +158,8 @@ class ReverseCommentSync:
                     github_repo=github_repo,
                     issue_index=self._issue_index,
                     pr_index=self._pr_index,
+                    bot4_pr_index=self._bot4_pr_index,
+                    bot4_meta_resolver=self._bot4_meta_resolver,
                 )
                 self._store.set_comment_sync_meta(
                     sync_key,
@@ -207,6 +213,8 @@ class ReverseCommentSync:
             extra_bot_logins=self._extra_bot_logins,
             issue_index=self._issue_index,
             pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
         results.extend(
             review_sync.sync_reviews(

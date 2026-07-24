@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional, Sequence
 
-from bot2_ci_writeback.sync.issue_links import rewrite_github_issue_refs
+from bot2_ci_writeback.sync.issue_links import (
+    compose_github_pr_lookups,
+    rewrite_github_issue_refs,
+)
 from shared.gitcode_comments.rules import is_command_only_comment
 
 if TYPE_CHECKING:
-    from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
+    from bot2_ci_writeback.sync.issue_links import (
+        Bot1PrIndex,
+        Bot3IssueIndex,
+        Bot4MetaPrResolver,
+        Bot4PrIndex,
+    )
 
 REVERSE_META_START = "<!-- bot2-github-comment-sync -->"
 
@@ -35,6 +43,8 @@ def format_github_to_gitcode_comment(
     github_repo: str = "",
     issue_index: Optional["Bot3IssueIndex"] = None,
     pr_index: Optional["Bot1PrIndex"] = None,
+    bot4_pr_index: Optional["Bot4PrIndex"] = None,
+    bot4_meta_resolver: Optional["Bot4MetaPrResolver"] = None,
 ) -> str:
     """Build a GitCode comment body for a mirrored GitHub comment.
 
@@ -45,8 +55,9 @@ def format_github_to_gitcode_comment(
     no attribution line and no reverse marker — so GitCode-side bots can parse
     them. Forward denylist blocks those same bodies from syncing back to GitHub.
 
-    Mapped GitHub ``#N`` refs become GitCode links (Bot3 issue first, then Bot1
-    PR→MR); unmapped refs stay unchanged.
+    Mapped GitHub ``#N`` refs become GitCode links (Bot3 issue first, then
+    Bot1/Bot4 PR→MR, then bot4-pr-sync-meta on the PR body); unmapped refs stay
+    unchanged.
     """
     if is_command_only_comment(body):
         return (body or "").rstrip() + "\n"
@@ -56,7 +67,11 @@ def format_github_to_gitcode_comment(
         (body or "").rstrip(),
         github_repo=github_repo,
         lookup=None if issue_index is None else issue_index.lookup_by_github,
-        pr_lookup=None if pr_index is None else pr_index.lookup,
+        pr_lookup=compose_github_pr_lookups(
+            None if pr_index is None else pr_index.lookup,
+            None if bot4_pr_index is None else bot4_pr_index.lookup_by_github,
+            None if bot4_meta_resolver is None else bot4_meta_resolver.lookup_by_github,
+        ),
     )
     # Avoid "[label]: …" — Markdown treats that as a reference-link definition
     # and can hide the following line as a URL target.
@@ -88,6 +103,8 @@ def format_github_review_submission(
     github_repo: str = "",
     issue_index: Optional["Bot3IssueIndex"] = None,
     pr_index: Optional["Bot1PrIndex"] = None,
+    bot4_pr_index: Optional["Bot4PrIndex"] = None,
+    bot4_meta_resolver: Optional["Bot4MetaPrResolver"] = None,
 ) -> str:
     """Build a GitCode conversation note for a GitHub review submission.
 
@@ -104,7 +121,11 @@ def format_github_review_submission(
         (body or "").rstrip(),
         github_repo=github_repo,
         lookup=None if issue_index is None else issue_index.lookup_by_github,
-        pr_lookup=None if pr_index is None else pr_index.lookup,
+        pr_lookup=compose_github_pr_lookups(
+            None if pr_index is None else pr_index.lookup,
+            None if bot4_pr_index is None else bot4_pr_index.lookup_by_github,
+            None if bot4_meta_resolver is None else bot4_meta_resolver.lookup_by_github,
+        ),
     )
     if text:
         lines.append("")

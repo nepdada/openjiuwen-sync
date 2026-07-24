@@ -141,7 +141,6 @@ bash bot4/scripts/build-image-studio.sh
 docker save "${BOT4_IMAGE}" | sudo k3s ctr images import -
 
 # 3) 用完整 yaml 更新 Deployment（含 image、端口、bot3-data 等）
-#    不要用：kubectl set image ...
 sed "s|REPLACE_ME_IMAGE|${BOT4_IMAGE}|g" bot4/deploy/bot4-deploy-studio.yaml | kubectl apply -f -
 
 kubectl -n prow rollout restart deployment/bot4-pr-sync-studio

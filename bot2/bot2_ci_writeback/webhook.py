@@ -16,6 +16,7 @@ from bot2_ci_writeback.processor import CIResultProcessor
 from bot2_ci_writeback.state.store import StateStore
 from bot2_ci_writeback.writeback.github_comment_format import REVERSE_META_START
 from shared.config.mirror_map import MirrorMap
+from shared.gitcode_comments.rules import text_outside_quotes
 from shared.logging.console import log
 
 # Probe / proxy clients often disconnect before the response is fully written.
@@ -364,10 +365,39 @@ def _classify_gitcode_note_action(attrs: dict[str, Any]) -> str:
     return "created"
 
 
+def _comment_body_from_webhook_payload(payload: dict[str, Any]) -> str:
+    for key in ("comment", "note", "object_attributes"):
+        node = payload.get(key)
+        if isinstance(node, dict):
+            body = str(node.get("body") or node.get("description") or "")
+            if body.strip():
+                return body
+    return ""
+
+
+def _has_self_sync_marker(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(marker.lower() in lowered for marker in _SELF_SYNC_MARKERS)
+
+
 def is_self_sync_webhook_payload(body: bytes) -> bool:
-    """True when the webhook was likely caused by Bot2's own comment writeback."""
-    text = body.decode("utf-8", errors="ignore").lower()
-    return any(marker.lower() in text for marker in _SELF_SYNC_MARKERS)
+    """True when the webhook was likely caused by Bot2's own comment writeback.
+
+    Markers that appear only inside markdown/HTML blockquotes are ignored so
+    humans can quote a mirrored GitHub comment without being dropped as self-sync.
+    """
+    try:
+        payload = json.loads(body.decode("utf-8") or "{}")
+    except json.JSONDecodeError:
+        return _has_self_sync_marker(
+            text_outside_quotes(body.decode("utf-8", errors="ignore"))
+        )
+    if not isinstance(payload, dict):
+        return False
+    comment_body = _comment_body_from_webhook_payload(payload)
+    if not comment_body:
+        return False
+    return _has_self_sync_marker(text_outside_quotes(comment_body))
 
 
 class WebhookServer:
