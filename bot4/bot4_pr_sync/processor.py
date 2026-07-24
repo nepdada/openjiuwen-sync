@@ -201,11 +201,14 @@ class PrSyncProcessor:
                 )
                 action = "updated"
             else:
-                # Create with visible body only; attach complete meta after we know github_pr.
+                # Include bot4-pr-sync-meta on create so Bot1's opened webhook can skip
+                # before the follow-up update fills in github_pr.
+                create_fields = {**meta_fields, "github_pr": "0"}
+                create_body = upsert_bot4_meta(visible_body, fields=create_fields)
                 github_pr = self._github.create_pull_request(
                     github_repo,
                     title=mr.title,
-                    body=visible_body,
+                    body=create_body,
                     head=head,
                     base=mr.target_branch,
                     maintainer_can_modify=False,

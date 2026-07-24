@@ -45,8 +45,13 @@ def test_detects_sync_managed_label() -> None:
     assert is_probable_bot4_sync_pr(labels=("sync-managed",)) is True
 
 
-def test_does_not_skip_without_meta_or_label() -> None:
-    # Spec: primary meta, auxiliary sync-managed label only (no branch heuristic).
+def test_does_not_skip_on_branch_name_alone() -> None:
+    # Humans may use sync/pr-* branch names; do not treat that as Bot4.
+    # Bot1 only keys off meta / sync-managed label (event.head_ref is ignored).
+    assert is_bot4_sync_event(
+        type("Cfg", (), {"skip_bot4_sync_prs": True, "bot4_sync_managed_label": "sync-managed"})(),
+        _event(head_ref="sync/pr-70"),
+    ) is False
     assert is_probable_bot4_sync_pr(pr_body="", labels=()) is False
     assert is_probable_bot4_sync_pr(pr_body="normal PR", labels=("enhancement",)) is False
 

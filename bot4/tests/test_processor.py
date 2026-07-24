@@ -178,7 +178,7 @@ def test_processor_uses_list_labels_for_cla(tmp_path: Path, monkeypatch) -> None
     gitcode.pulls.list_labels.assert_called()
 
 
-def test_processor_creates_github_pr_without_placeholder_meta(
+def test_processor_creates_github_pr_with_meta_marker_for_bot1_skip(
     tmp_path: Path, monkeypatch
 ) -> None:
     config = _config(tmp_path)
@@ -202,8 +202,9 @@ def test_processor_creates_github_pr_without_placeholder_meta(
     action = processor.process(_event(delivery_id="d-create"))
     assert action == "created"
     create_body = github.create_pull_request.call_args.kwargs["body"]
-    assert "bot4-pr-sync-meta" not in create_body
-    assert create_body == "body text"
+    # Marker must be present on create so Bot1 opened webhook skips the PR.
+    assert "bot4-pr-sync-meta" in create_body
+    assert "github_branch: sync/pr-9" in create_body
     update_body = github.update_pull_request.call_args.kwargs["body"]
     assert "github_pr: 77" in update_body
     assert "github_pr: 0" not in update_body
@@ -453,5 +454,7 @@ def test_processor_ignores_closed_github_pr(tmp_path: Path, monkeypatch) -> None
     )
     assert action == "created"
     github.create_pull_request.assert_called_once()
-    assert github.create_pull_request.call_args.kwargs["body"] == "body text"
+    create_body = github.create_pull_request.call_args.kwargs["body"]
+    assert create_body.startswith("body text")
+    assert "bot4-pr-sync-meta" in create_body
     github.get_pr_state.assert_called_with("openJiuwen-ai/test-sync", 55)

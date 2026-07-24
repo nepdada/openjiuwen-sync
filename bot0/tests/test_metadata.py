@@ -53,3 +53,19 @@ def test_parse_bot4_pr_sync_meta() -> None:
     assert ref is not None
     assert ref.github_pr == 456
     assert ref.github_repo == "openJiuwen-ai/test-sync"
+    assert ref.github_branch == "sync/pr-123"
+    assert ref.is_bot4 is True
+
+
+def test_parse_bot1_mirror_is_not_bot4() -> None:
+    body = "\n".join(
+        [
+            "<!-- bot1-mirror-meta -->",
+            "github_pr: 99",
+            "github_repo: org/repo",
+            "<!-- /bot1-mirror-meta -->",
+        ]
+    )
+    ref = parse_github_mirror_ref(body)
+    assert ref is not None
+    assert ref.is_bot4 is False
