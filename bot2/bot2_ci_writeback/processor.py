@@ -12,6 +12,7 @@ from bot2_ci_writeback.bot1_registry import find_gitcode_pr_for_github
 from bot2_ci_writeback.cla_labels import GitCodeClaLabelService
 from bot2_ci_writeback.cleanup import MirrorCleanupService
 from bot2_ci_writeback.config import Bot2Config
+from bot2_ci_writeback.metadata import parse_bot4_sync_meta
 from bot2_ci_writeback.models.ci_state import CIResult, CIStatus, MirrorPRSnapshot, resolve_ci_status
 from bot2_ci_writeback.models.writeback import ProcessOutcome, WritebackPayload
 from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner
@@ -332,6 +333,12 @@ class CIResultProcessor:
                 if owner == target.gitcode_owner and repo == target.gitcode_repo:
                     return number
 
+        bot4_mr = self._lookup_gitcode_pr_via_bot4_meta(
+            target, github_repo=github_repo, github_pr=github_pr
+        )
+        if bot4_mr is not None:
+            return bot4_mr
+
         # Fallback: inspect tracked open MRs on this mirror target only.
         scanner = GitCodeScanner(
             self._get_gitcode(target),
@@ -351,6 +358,36 @@ class CIResultProcessor:
             ):
                 return pr_number
         return None
+
+    def _lookup_gitcode_pr_via_bot4_meta(
+        self,
+        target: MirrorTarget,
+        *,
+        github_repo: str,
+        github_pr: int,
+    ) -> Optional[int]:
+        """Resolve GitCode MR from Bot4 metadata on the GitHub PR body."""
+        try:
+            owner, repo = github_repo.split("/", 1)
+            pr = self._get_github().get_pull_request(owner, repo, github_pr)
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot2",
+                f"bot4 meta lookup failed for {github_repo}#{github_pr}: {exc}",
+            )
+            return None
+        body = str(pr.get("body") or "")
+        meta = parse_bot4_sync_meta(body)
+        if meta is None:
+            return None
+        if meta.github_repo.lower() != github_repo.lower():
+            return None
+        if meta.github_pr != github_pr:
+            return None
+        expected = f"{target.gitcode_owner}/{target.gitcode_repo}".lower()
+        if meta.gitcode_repo.lower() != expected:
+            return None
+        return meta.gitcode_mr
 
     def _process_one_gitcode_pr(
         self,

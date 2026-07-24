@@ -8,7 +8,14 @@ from typing import Callable, Iterator, Optional
 from gitcode_api import GitCode
 
 from bot2_ci_writeback.bot1_registry import load_bot1_last_head_sha, load_gitcode_pr_numbers
-from bot2_ci_writeback.metadata import META_START, latest_meta_comment_sha, parse_mirror_body, resolve_mirror_metadata
+from bot2_ci_writeback.metadata import (
+    META_START,
+    latest_meta_comment_sha,
+    mirror_metadata_from_bot4,
+    parse_mirror_body,
+    resolve_mirror_metadata,
+)
+from shared.bot4_pr_sync import BOT4_META_START
 from bot2_ci_writeback.models.ci_state import (
     CIResult,
     CIStatus,
@@ -29,8 +36,8 @@ from bot2_ci_writeback.scanner.review_comment import is_review_comment_target
 from shared.gitcode_comments.loader import list_merge_request_comments
 from bot2_ci_writeback.scanner.mirror_filter import (
     has_ci_signal,
-    is_bot1_mirror_body,
     is_probable_bot1_mirror,
+    is_syncable_pr_body,
     labels_from_pull,
     pull_body,
     pull_number,
@@ -281,21 +288,21 @@ class GitCodeScanner:
             if number is None:
                 continue
             body = pull_body(pull)
-            if META_START not in body:
+            if META_START not in body and BOT4_META_START not in body:
                 pull = self._client.pulls.get(
                     number=number,
                     owner=self._target.gitcode_owner,
                     repo=self._target.gitcode_repo,
                 )
                 body = pull_body(pull)
-            if not is_bot1_mirror_body(body):
+            if not is_syncable_pr_body(body):
                 continue
             matched += 1
             numbers.append(number)
         log(
             "bot2",
             f"{self._target.gitcode_owner}/{self._target.gitcode_repo}: "
-            f"discovered {matched} bot1 mirror PR(s) from {scanned} open PR(s) "
+            f"discovered {matched} syncable PR(s) from {scanned} open PR(s) "
             f"(fallback open scan — set BOT1_STATE_FILE and mount bot1-data PVC)",
         )
         return sorted(set(numbers))
@@ -357,10 +364,12 @@ class GitCodeScanner:
         for_cleanup: bool = False,
     ) -> Optional[MirrorPRSnapshot]:
         body = pull_body(pull)
-        if not is_bot1_mirror_body(body):
+        if not is_syncable_pr_body(body):
             return None
 
         meta = parse_mirror_body(body)
+        if meta is None:
+            meta = mirror_metadata_from_bot4(body, pull=pull)
         if meta is None:
             return None
 

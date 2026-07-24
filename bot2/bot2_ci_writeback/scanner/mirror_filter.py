@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from bot2_ci_writeback.metadata import META_START, parse_mirror_body
+from bot2_ci_writeback.metadata import META_START, parse_bot4_sync_meta, parse_mirror_body
+from shared.bot4_pr_sync import BOT4_META_START
 
 MIRROR_BRANCH_PREFIX = "github-pr-"
 MIRROR_TITLE_PREFIX = "[mirror]"
@@ -55,7 +56,7 @@ def pull_number(pull: object) -> int | None:
 def is_probable_bot1_mirror(pull: object) -> bool:
     """Cheap filter using list payload fields (no extra API calls)."""
     body = pull_body(pull)
-    if META_START in body:
+    if META_START in body or BOT4_META_START in body:
         return True
     title = pull_title(pull)
     branch = pull_source_branch(pull)
@@ -64,6 +65,15 @@ def is_probable_bot1_mirror(pull: object) -> bool:
 
 def is_bot1_mirror_body(body: str) -> bool:
     return parse_mirror_body(body) is not None
+
+
+def is_bot4_sync_body(body: str) -> bool:
+    return parse_bot4_sync_meta(body) is not None
+
+
+def is_syncable_pr_body(body: str) -> bool:
+    """True when the MR body has Bot1 or Bot4 mapping metadata."""
+    return is_bot1_mirror_body(body) or is_bot4_sync_body(body)
 
 
 def labels_from_pull(pull: object) -> list[str]:
