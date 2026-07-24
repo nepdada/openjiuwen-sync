@@ -1,0 +1,324 @@
+"""Tests for Bot4 processor create/update path."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from bot4_pr_sync.config import Bot4Config
+from bot4_pr_sync.events import OpenPrEvent
+from bot4_pr_sync.processor import PrSyncProcessor
+from bot4_pr_sync.state import StateStore
+from shared.bot4_pr_sync import format_bot4_meta
+from shared.config.mirror_map import MirrorMap, MirrorTarget
+from shared.github_app import GitHubAppCredentials
+
+
+def _config(tmp_path: Path) -> Bot4Config:
+    mirror = MirrorMap(
+        entries={"openJiuwen-ai/test-sync": MirrorTarget("openJiuwen", "test-sync")},
+        github_fork_repos={"openJiuwen-ai/test-sync": "openjiuwenai/test-sync"},
+    )
+    return Bot4Config(
+        github_app=GitHubAppCredentials(
+            app_id="1",
+            private_key_pem="dummy",
+            installation_id="1",
+            account_login="openJiuwen-ai",
+        ),
+        github_fork_token="fork-token",
+        gitcode_token="gc-token",
+        mirror_map=mirror,
+        github_clone_url_template="https://x-access-token:{token}@github.com/{owner}/{repo}.git",
+        gitcode_clone_url_template="https://oauth2:{token}@gitcode.com/{owner}/{repo}.git",
+        data_dir=tmp_path,
+        state_file=tmp_path / "state.json",
+        git_workdir=tmp_path / "git",
+        host="127.0.0.1",
+        port=8087,
+        webhook_secret="",
+        branch_prefix="sync/pr-",
+        sync_managed_label="sync-managed",
+        cla_yes_label="openJiuwen-cla/yes",
+        conflicted_label="conflicted",
+        force_push=True,
+        api_retry_attempts=1,
+        api_timeout_seconds=5,
+        github_fork_token_configured=True,
+    )
+
+
+def _event(**overrides: object) -> OpenPrEvent:
+    base = dict(
+        delivery_id="d1",
+        action="open",
+        gitcode_owner="openJiuwen",
+        gitcode_repo="test-sync",
+        merge_request_id=9,
+        state="opened",
+        source_branch="feat/x",
+        target_branch="main",
+        head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        title="Hello",
+        description="body text",
+        labels=("openJiuwen-cla/yes",),
+        pr_lookup_numbers=(9,),
+    )
+    base.update(overrides)
+    return OpenPrEvent(**base)  # type: ignore[arg-type]
+
+
+def _pull(**overrides: object) -> SimpleNamespace:
+    base = dict(
+        iid=9,
+        number=9,
+        title="Hello",
+        description="body text",
+        source_branch="feat/x",
+        target_branch="main",
+        state="opened",
+        head={"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "feat/x"},
+        labels=[{"name": "openJiuwen-cla/yes"}],
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _patch_git(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "bot4_pr_sync.processor.ensure_github_fork_repo",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        "bot4_pr_sync.processor.verify_fork_belongs_to_upstream",
+        lambda *args, **kwargs: None,
+    )
+
+    class FakeSync:
+        def __init__(self, **kwargs):
+            pass
+
+        def push_gitcode_ref_to_github_branch(self, **kwargs):
+            return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    monkeypatch.setattr("bot4_pr_sync.processor.GitCodeToGitHubSync", FakeSync)
+
+
+def test_processor_skips_without_cla(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(labels=[])
+    gitcode.pulls.list_labels.return_value = []
+    processor = PrSyncProcessor(
+        config,
+        store,
+        gitcode=gitcode,
+        github=MagicMock(),
+        github_fork=MagicMock(),
+    )
+    action = processor.process(_event(labels=(), delivery_id="d-skip"))
+    assert action == "skipped"
+    assert store.has_delivery("d-skip") is True
+
+
+def test_processor_skips_bot1_mirror(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    body = "\n".join(
+        [
+            "mirror",
+            "<!-- bot1-mirror-meta -->",
+            "github_pr: 1",
+            "github_repo: openJiuwen-ai/test-sync",
+            "head_sha: abc",
+            "base_branch: main",
+            "<!-- /bot1-mirror-meta -->",
+        ]
+    )
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(
+        description=body,
+        labels=[{"name": "openJiuwen-cla/yes"}],
+    )
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    action = processor.process(_event(description=body, delivery_id="d-bot1"))
+    assert action == "skipped"
+    github.create_pull_request.assert_not_called()
+    assert store.has_delivery("d-bot1") is True
+
+
+def test_processor_uses_list_labels_for_cla(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    # pulls.get omits labels; list_labels has CLA yes.
+    gitcode.pulls.get.return_value = _pull(labels=[])
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.repo_exists.return_value = True
+    github_fork.repo_owner_login.return_value = "openjiuwenai"
+    github_fork.wait_for_branch_sha.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.create_pull_request.return_value = 88
+    github.list_issue_labels.return_value = []
+    _patch_git(monkeypatch)
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    action = processor.process(_event(labels=(), delivery_id="d-labels"))
+    assert action == "created"
+    gitcode.pulls.list_labels.assert_called()
+
+
+def test_processor_creates_github_pr_without_placeholder_meta(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull()
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.repo_exists.return_value = True
+    github_fork.repo_owner_login.return_value = "openjiuwenai"
+    github_fork.wait_for_branch_sha.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.create_pull_request.return_value = 77
+    github.list_issue_labels.return_value = []
+    _patch_git(monkeypatch)
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    action = processor.process(_event(delivery_id="d-create"))
+    assert action == "created"
+    create_body = github.create_pull_request.call_args.kwargs["body"]
+    assert "bot4-pr-sync-meta" not in create_body
+    assert create_body == "body text"
+    update_body = github.update_pull_request.call_args.kwargs["body"]
+    assert "github_pr: 77" in update_body
+    assert "github_pr: 0" not in update_body
+    assert store.has_delivery("d-create") is True
+    mapping = store.get_mapping("openJiuwen/test-sync", 9)
+    assert mapping is not None
+    assert mapping.github_pr == 77
+
+
+def test_processor_does_not_mark_delivery_on_push_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull()
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    monkeypatch.setattr(
+        "bot4_pr_sync.processor.ensure_github_fork_repo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("fork boom")),
+    )
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=MagicMock(), github_fork=MagicMock()
+    )
+    action = processor.process(_event(delivery_id="d-fail"))
+    assert action == "skipped"
+    assert store.has_delivery("d-fail") is False
+
+
+def test_processor_skips_already_synced(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=77,
+        github_branch="sync/pr-9",
+    )
+    body = f"body text\n\n{meta}"
+    store.upsert_mapping(
+        __import__("bot4_pr_sync.state", fromlist=["PrMapping"]).PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=9,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=77,
+            github_branch="sync/pr-9",
+            head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    )
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=body)
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    action = processor.process(_event(description=body, delivery_id="d-noop"))
+    assert action == "skipped"
+    github.create_pull_request.assert_not_called()
+    assert store.has_delivery("d-noop") is True
+
+
+def test_processor_ignores_closed_github_pr(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=55,
+        github_branch="sync/pr-9",
+    )
+    body = f"body text\n\n{meta}"
+    new_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(
+        description=body,
+        head={"sha": new_sha, "ref": "feat/x"},
+    )
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.repo_exists.return_value = True
+    github_fork.repo_owner_login.return_value = "openjiuwenai"
+    github_fork.wait_for_branch_sha.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.get_pr_state.return_value = "closed"
+    github.create_pull_request.return_value = 99
+    github.list_issue_labels.return_value = []
+
+    class FakeSync:
+        def __init__(self, **kwargs):
+            pass
+
+        def push_gitcode_ref_to_github_branch(self, **kwargs):
+            return new_sha
+
+    monkeypatch.setattr(
+        "bot4_pr_sync.processor.ensure_github_fork_repo",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        "bot4_pr_sync.processor.verify_fork_belongs_to_upstream",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr("bot4_pr_sync.processor.GitCodeToGitHubSync", FakeSync)
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    action = processor.process(
+        _event(description=body, delivery_id="d-closed", head_sha=new_sha)
+    )
+    assert action == "created"
+    github.create_pull_request.assert_called_once()
+    assert github.create_pull_request.call_args.kwargs["body"] == "body text"
+    github.get_pr_state.assert_called_with("openJiuwen-ai/test-sync", 55)
