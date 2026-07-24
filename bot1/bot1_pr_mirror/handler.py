@@ -9,6 +9,7 @@ from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeAPIError
 
 from bot1_pr_mirror.bot0_export_filter import is_bot0_export_event
+from bot1_pr_mirror.bot4_sync_filter import is_bot4_sync_event
 from bot1_pr_mirror.bot3_registry import (
     lookup_gitcode_issue_by_github,
     lookup_github_issue_by_gitcode,
@@ -979,6 +980,22 @@ class PREventHandler:
                 mirror_branch=mirror_branch,
             )
 
+        if is_bot4_sync_event(self._config, event):
+            self._store.remove_pending_pr(event.state_key)
+            log(
+                "bot1",
+                f"skip bot4 sync PR {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot4_sync_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
         target = self._resolve_target(event)
         if target is None:
             return ProcessResult(
@@ -1092,6 +1109,22 @@ class PREventHandler:
                 state_key=event.state_key,
                 skipped=True,
                 reason="bot0_export_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        if is_bot4_sync_event(self._config, event):
+            self._store.remove_pending_pr(event.state_key)
+            log(
+                "bot1",
+                f"skip bot4 sync PR mirror {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot4_sync_pr",
                 head_sha=head_sha,
                 mirror_branch=mirror_branch,
             )
@@ -1318,6 +1351,21 @@ class PREventHandler:
                 state_key=event.state_key,
                 skipped=True,
                 reason="bot0_export_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        if is_bot4_sync_event(self._config, event):
+            log(
+                "bot1",
+                f"skip bot4 sync PR cleanup {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot4_sync_pr",
                 head_sha=head_sha,
                 mirror_branch=mirror_branch,
             )

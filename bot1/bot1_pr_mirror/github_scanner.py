@@ -7,6 +7,7 @@ from typing import Callable, Optional
 import httpx
 
 from bot1_pr_mirror.bot0_export_filter import is_bot0_export_event
+from bot1_pr_mirror.bot4_sync_filter import is_bot4_sync_event
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_retry import github_token_for_repo
 from bot1_pr_mirror.handler import PREventHandler
@@ -96,6 +97,15 @@ class GitHubPRScanner:
                 log(
                     "bot1",
                     f"github scan skip bot0 export PR {event.state_key} "
+                    f"(head={event.head_repo}:{event.head_ref})",
+                )
+                continue
+
+            if is_bot4_sync_event(self._config, event):
+                store.remove_pending_pr(event.state_key)
+                log(
+                    "bot1",
+                    f"github scan skip bot4 sync PR {event.state_key} "
                     f"(head={event.head_repo}:{event.head_ref})",
                 )
                 continue
