@@ -72,18 +72,35 @@ def start_server(
                 self._write_json({"ok": False, "action": "skipped"})
                 return
 
-            event = parse_open_pr_event(payload, headers=dict(self.headers.items()))
+            skip_reasons: list[str] = []
+            event = parse_open_pr_event(
+                payload,
+                headers=dict(self.headers.items()),
+                reason_out=skip_reasons,
+            )
             if event is None:
                 kind = str(payload.get("object_kind") or payload.get("event_type") or "")
-                attrs = payload.get("object_attributes")
+                attrs = (
+                    payload.get("object_attributes")
+                    or payload.get("pull_request")
+                    or payload.get("merge_request")
+                    or {}
+                )
                 nested_action = ""
+                nested_iid = ""
                 if isinstance(attrs, dict):
                     nested_action = str(attrs.get("action") or "")
+                    nested_iid = str(
+                        attrs.get("iid") or attrs.get("number") or attrs.get("id") or ""
+                    )
                 top_action = str(payload.get("action") or "")
+                reason = skip_reasons[0] if skip_reasons else "unknown"
                 log(
                     "bot4",
                     "action=skipped webhook unsupported "
-                    f"object_kind={kind!r} action={top_action or nested_action!r}",
+                    f"object_kind={kind!r} action={top_action or nested_action!r} "
+                    f"iid={nested_iid!r} reason={reason!r} "
+                    f"keys={sorted(payload.keys())}",
                 )
                 self._write_json({"ok": False, "action": "skipped"})
                 return

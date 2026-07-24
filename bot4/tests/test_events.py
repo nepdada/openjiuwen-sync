@@ -43,3 +43,35 @@ def test_skip_merged_webhook() -> None:
         "repository": {"full_name": "openJiuwen/test-sync"},
     }
     assert parse_open_pr_event(payload) is None
+
+
+def test_parse_reports_missing_iid_reason() -> None:
+    payload = {
+        "object_kind": "merge_request",
+        "action": "open",
+        "object_attributes": {"action": "open", "state": "opened"},
+        "repository": {"full_name": "openJiuwen/test-sync"},
+    }
+    reasons: list[str] = []
+    assert parse_open_pr_event(payload, reason_out=reasons) is None
+    assert reasons
+    assert "merge_request_id missing" in reasons[0]
+
+
+def test_parse_top_level_number_fallback() -> None:
+    payload = {
+        "object_kind": "merge_request",
+        "action": "open",
+        "number": 67,
+        "object_attributes": {
+            "action": "open",
+            "state": "opened",
+            "title": "x",
+            "source_branch": "feat/x",
+            "target_branch": "main",
+        },
+        "project": {"path_with_namespace": "openJiuwen/test-sync"},
+    }
+    event = parse_open_pr_event(payload)
+    assert event is not None
+    assert event.merge_request_id == 67

@@ -74,18 +74,24 @@ def _repo_from_payload(payload: dict[str, Any]) -> tuple[str, str]:
     raise ValueError("unable to resolve gitcode repository from webhook payload")
 
 
-def _mr_lookup_numbers(attrs: dict[str, Any]) -> tuple[int, ...]:
+def _mr_lookup_numbers(*sources: dict[str, Any]) -> tuple[int, ...]:
     seen: set[int] = set()
     numbers: list[int] = []
-    for key in ("iid", "number", "id"):
-        value = attrs.get(key)
-        if value is None:
+    for attrs in sources:
+        if not isinstance(attrs, dict):
             continue
-        number = int(value)
-        if number in seen:
-            continue
-        seen.add(number)
-        numbers.append(number)
+        for key in ("iid", "number", "id"):
+            value = attrs.get(key)
+            if value is None:
+                continue
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if number in seen:
+                continue
+            seen.add(number)
+            numbers.append(number)
     if not numbers:
         raise ValueError("merge_request_id missing from webhook payload")
     return tuple(numbers)
@@ -147,12 +153,11 @@ def _is_merge_request_payload(payload: dict[str, Any]) -> bool:
     object_kind = str(payload.get("object_kind") or payload.get("event_type") or "").lower()
     if object_kind in {"merge_request", "pull_request"}:
         return True
-    if isinstance(payload.get("pull_request"), dict) or isinstance(
-        payload.get("object_attributes"), dict
-    ):
-        # Some GitCode deliveries omit object_kind but still carry PR attrs.
-        if payload.get("action") or (payload.get("object_attributes") or {}).get("action"):
-            return True
+    for key in ("object_attributes", "pull_request", "merge_request"):
+        if isinstance(payload.get(key), dict):
+            # Some GitCode deliveries omit object_kind but still carry PR attrs.
+            if payload.get("action") or (payload.get(key) or {}).get("action"):
+                return True
     return False
 
 
@@ -167,40 +172,59 @@ def _is_merged_or_closed(attrs: dict[str, Any], action: str) -> bool:
     return False
 
 
+def _merge_attrs(payload: dict[str, Any]) -> dict[str, Any]:
+    """GitCode may use object_attributes, pull_request, or merge_request."""
+    for key in ("object_attributes", "pull_request", "merge_request"):
+        value = payload.get(key)
+        if isinstance(value, dict) and value:
+            return value
+    return {}
+
+
 def parse_open_pr_event(
     payload: dict[str, Any],
     *,
     headers: Optional[dict[str, str]] = None,
+    reason_out: Optional[list[str]] = None,
 ) -> Optional[OpenPrEvent]:
-    """Parse a GitCode MR webhook that may warrant open-PR sync."""
+    """Parse a GitCode MR webhook that may warrant open-PR sync.
+
+    If ``reason_out`` is provided, append a short skip reason when returning None.
+    """
+
+    def _skip(reason: str) -> None:
+        if reason_out is not None:
+            reason_out.append(reason)
+
     if not isinstance(payload, dict) or not _is_merge_request_payload(payload):
+        _skip("not_merge_request_payload")
         return None
 
-    attrs = payload.get("object_attributes") or payload.get("pull_request") or {}
-    if not isinstance(attrs, dict):
+    attrs = _merge_attrs(payload)
+    if not attrs:
+        _skip("missing_object_attributes")
         return None
 
     action = str(attrs.get("action") or payload.get("action") or "").lower().strip()
     if action and action not in SUPPORTED_ACTIONS:
-        # Still allow empty action with open state (some label payloads).
-        if _is_merged_or_closed(attrs, action):
-            return None
-        if action not in SUPPORTED_ACTIONS:
-            return None
+        _skip(f"unsupported_action:{action}")
+        return None
 
     if _is_merged_or_closed(attrs, action):
+        _skip("merged_or_closed")
         return None
 
     state = str(attrs.get("state") or "opened").lower().strip() or "opened"
-    if state not in {"open", "opened", "reopened"}:
-        # Label events may keep state open; reject clearly closed/merged.
-        if state in {"closed", "merged"}:
-            return None
+    if state in {"closed", "merged"}:
+        _skip(f"state:{state}")
+        return None
 
     try:
         owner, repo = _repo_from_payload(payload)
-        lookup = _mr_lookup_numbers(attrs)
-    except ValueError:
+        # Some GitCode deliveries put number only on the top-level payload.
+        lookup = _mr_lookup_numbers(attrs, payload)
+    except ValueError as exc:
+        _skip(str(exc))
         return None
 
     headers = headers or {}
