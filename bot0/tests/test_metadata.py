@@ -31,3 +31,25 @@ def test_parse_loose_fields() -> None:
 
 def test_returns_none_for_native_pr() -> None:
     assert parse_github_mirror_ref("Regular GitCode PR description") is None
+
+
+def test_parse_bot4_pr_sync_meta() -> None:
+    body = "\n".join(
+        [
+            "Original GitCode PR body",
+            "",
+            "<!-- bot4-pr-sync-meta",
+            "schema_version: 1",
+            "source: gitcode",
+            "gitcode_repo: openJiuwen/test-sync",
+            "gitcode_mr: 123",
+            "github_repo: openJiuwen-ai/test-sync",
+            "github_pr: 456",
+            "github_branch: sync/pr-123",
+            "-->",
+        ]
+    )
+    ref = parse_github_mirror_ref(body)
+    assert ref is not None
+    assert ref.github_pr == 456
+    assert ref.github_repo == "openJiuwen-ai/test-sync"

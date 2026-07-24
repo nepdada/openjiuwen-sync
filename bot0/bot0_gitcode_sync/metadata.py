@@ -1,10 +1,12 @@
-"""Parse GitHub mirror metadata embedded in GitCode PR bodies (Bot 1 format)."""
+"""Parse GitHub PR references embedded in GitCode PR bodies (Bot 1 / Bot 4)."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Optional
+
+from shared.bot4_pr_sync import parse_bot4_meta
 
 META_START = "<!-- bot1-mirror-meta -->"
 META_END = "<!-- /bot1-mirror-meta -->"
@@ -37,7 +39,11 @@ def _build_ref(fields: dict[str, str]) -> Optional[GitHubMirrorRef]:
 
 
 def parse_github_mirror_ref(body: Optional[str]) -> Optional[GitHubMirrorRef]:
-    """Return GitHub PR reference when Bot 1 mirror metadata is present."""
+    """Return GitHub PR reference when Bot 1 or Bot 4 metadata is present.
+
+    Bot 1 ``bot1-mirror-meta`` is tried first; then Bot 4 ``bot4-pr-sync-meta``.
+    Native export fallback in the handler runs only when neither is present.
+    """
     if not body:
         return None
 
@@ -47,6 +53,10 @@ def parse_github_mirror_ref(body: Optional[str]) -> Optional[GitHubMirrorRef]:
         ref = _build_ref(_fields_from_block(body[start:end]))
         if ref is not None:
             return ref
+
+    bot4 = parse_bot4_meta(body)
+    if bot4 is not None:
+        return GitHubMirrorRef(github_pr=bot4.github_pr, github_repo=bot4.github_repo)
 
     ref = _build_ref(_fields_from_block(body))
     if ref is not None:
