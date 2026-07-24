@@ -9,6 +9,7 @@ from typing import Callable, Optional
 import httpx
 
 from bot1_pr_mirror.bot0_export_filter import purge_bot0_export_pending
+from bot1_pr_mirror.bot4_sync_filter import purge_bot4_sync_pending
 from bot1_pr_mirror.cla_guidance import build_cla_guidance_comment
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
@@ -108,6 +109,7 @@ class PendingMirrorPoller:
         outcomes: list[PendingPollOutcome] = []
 
         purge_bot0_export_pending(self._config, store)
+        purge_bot4_sync_pending(self._config, store)
 
         if self._github_scan:
             with self._handler_factory() as handler:

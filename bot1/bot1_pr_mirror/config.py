@@ -63,6 +63,9 @@ class Bot1Config:
     github_api_retry_attempts: int
     skip_bot0_export_prs: bool = True
     bot0_export_branch_prefix: str = "gitcode-mr-"
+    skip_bot4_sync_prs: bool = True
+    bot4_branch_prefix: str = "sync/pr-"
+    bot4_sync_managed_label: str = "sync-managed"
     # Prefer GitHub App (openjiuwen-mirror-bot) over PAT when set — not bot2/bot3's App.
     github_app: Optional[GitHubAppCredentials] = None
     # Read-only Bot3 issue mapping state (optional; enables MR↔issue link sync).
@@ -249,6 +252,13 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         skip_bot0_export_prs=_env_bool("BOT1_SKIP_BOT0_EXPORT_PRS", True),
         bot0_export_branch_prefix=(
             os.getenv("BOT1_BOT0_EXPORT_BRANCH_PREFIX", "gitcode-mr-").strip() or "gitcode-mr-"
+        ),
+        skip_bot4_sync_prs=_env_bool("BOT1_SKIP_BOT4_SYNC_PRS", True),
+        bot4_branch_prefix=(
+            os.getenv("BOT1_BOT4_BRANCH_PREFIX", "sync/pr-").strip() or "sync/pr-"
+        ),
+        bot4_sync_managed_label=(
+            os.getenv("BOT1_BOT4_SYNC_MANAGED_LABEL", "sync-managed").strip() or "sync-managed"
         ),
         github_app=github_app,
         bot3_state_file=_resolve_bot3_state_file(),

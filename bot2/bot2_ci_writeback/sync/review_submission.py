@@ -11,7 +11,7 @@ from bot2_ci_writeback.models.reverse import (
 )
 from bot2_ci_writeback.scanner.github_comment_scanner import is_github_bot_author
 from bot2_ci_writeback.state.store import StateStore
-from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex, Bot4MetaPrResolver, Bot4PrIndex
 from bot2_ci_writeback.writeback.gitcode_writeback import GitCodeWritebackService
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from bot2_ci_writeback.writeback.github_comment_format import format_github_review_submission
@@ -103,6 +103,8 @@ class ReviewSubmissionSync:
         extra_bot_logins: frozenset[str] = frozenset(),
         issue_index: Optional[Bot3IssueIndex] = None,
         pr_index: Optional[Bot1PrIndex] = None,
+        bot4_pr_index: Optional[Bot4PrIndex] = None,
+        bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
     ) -> None:
         self._store = store
         self._github = github
@@ -110,6 +112,8 @@ class ReviewSubmissionSync:
         self._extra_bot_logins = extra_bot_logins
         self._issue_index = issue_index
         self._pr_index = pr_index
+        self._bot4_pr_index = bot4_pr_index
+        self._bot4_meta_resolver = bot4_meta_resolver
 
     def list_reviews(self, github_repo: str, github_pr: int) -> list[GitHubPRReview]:
         reviews: list[GitHubPRReview] = []
@@ -177,6 +181,8 @@ class ReviewSubmissionSync:
                 github_repo=github_repo,
                 issue_index=self._issue_index,
                 pr_index=self._pr_index,
+                bot4_pr_index=self._bot4_pr_index,
+                bot4_meta_resolver=self._bot4_meta_resolver,
             )
             try:
                 gitcode_id = self._writeback.post_conversation_comment(

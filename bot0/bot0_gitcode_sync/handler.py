@@ -277,7 +277,12 @@ class MergeEventHandler:
             return ref
         resolved = self._config.resolve_github_repo(event.gitcode_owner, event.gitcode_repo)
         if resolved:
-            return GitHubMirrorRef(github_pr=ref.github_pr, github_repo=resolved)
+            return GitHubMirrorRef(
+                github_pr=ref.github_pr,
+                github_repo=resolved,
+                github_branch=ref.github_branch,
+                is_bot4=ref.is_bot4,
+            )
         return ref
 
     def _mirror_ref_from_api(self, event: MergeEvent) -> Optional[GitHubMirrorRef]:
@@ -329,6 +334,86 @@ class MergeEventHandler:
         else:
             self._close_pr_if_open(mirror_ref)
             self._add_merged_label_with_retry(mirror_ref)
+        if mirror_ref.is_bot4:
+            self._add_bot4_check_successful_label(mirror_ref)
+        self._delete_bot4_sync_branch_if_present(mirror_ref)
+
+    def _add_bot4_check_successful_label(self, mirror_ref: GitHubMirrorRef) -> None:
+        """Label Bot4 GitHub PRs with check-successful after GitCode merge (best-effort)."""
+        label = (self._config.native_pr_mirror_label or "").strip()
+        if not label:
+            return
+
+        def _add() -> None:
+            self._github.add_labels(
+                mirror_ref.github_repo,
+                mirror_ref.github_pr,
+                [label],
+            )
+
+        try:
+            retry_call(
+                _add,
+                max_attempts=self._config.api_retry_attempts,
+                should_retry=is_transient_github_error,
+            )
+            log(
+                "bot0",
+                f"labeled {label!r} on bot4 github "
+                f"{mirror_ref.github_repo}#{mirror_ref.github_pr}",
+            )
+        except Exception:
+            log(
+                "bot0",
+                f"failed to add label {label!r} on bot4 github "
+                f"{mirror_ref.github_repo}#{mirror_ref.github_pr}\n"
+                f"{traceback.format_exc()}",
+            )
+
+    def _delete_bot4_sync_branch_if_present(self, mirror_ref: GitHubMirrorRef) -> None:
+        """Delete Bot4 fork head ``sync/pr-*`` after GitCode merge (best-effort)."""
+        branch = (mirror_ref.github_branch or "").strip()
+        if not branch:
+            return
+        fork_repo = self._config.resolve_github_fork_repo(mirror_ref.github_repo)
+        if not fork_repo:
+            log(
+                "bot0",
+                f"WARN: skip deleting {branch}: no github fork mapping for "
+                f"{mirror_ref.github_repo}",
+            )
+            return
+        if not self._config.github_fork_token:
+            log(
+                "bot0",
+                f"WARN: skip deleting {fork_repo}:{branch}: GITHUB_FORK_TOKEN not configured",
+            )
+            return
+
+        def _delete() -> bool:
+            client = GitHubSyncClient(self._config.github_fork_token)
+            try:
+                return client.delete_branch(fork_repo, branch)
+            finally:
+                client.close()
+
+        try:
+            retry_call(
+                _delete,
+                max_attempts=self._config.api_retry_attempts,
+                should_retry=is_transient_github_error,
+            )
+            log(
+                "bot0",
+                f"deleted bot4 sync branch {fork_repo}:{branch} "
+                f"(github PR {mirror_ref.github_repo}#{mirror_ref.github_pr})",
+            )
+        except Exception as exc:
+            message = (
+                f"Bot0 failed to delete bot4 sync branch {fork_repo}:{branch}: {exc}"
+            )
+            log("bot0", f"WARN: {message}\n{traceback.format_exc()}")
+            send_notification(message, subject="[Bot0] Bot4 sync branch delete failed")
 
     def _merge_github_pr_if_open(self, mirror_ref: GitHubMirrorRef) -> None:
         try:

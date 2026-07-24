@@ -24,6 +24,7 @@ class PullRequestEvent:
     pr_url: str
     github_user: str
     pr_body: str = ""
+    labels: tuple[str, ...] = ()
 
     @property
     def github_repo(self) -> str:
@@ -55,6 +56,23 @@ def _repo_full_name(repository: dict[str, Any]) -> str:
     owner = (repository.get("owner") or {}).get("login", "")
     name = repository.get("name", "")
     return f"{owner}/{name}".strip("/")
+
+
+def _labels_from_pull(pull_request: dict[str, Any]) -> tuple[str, ...]:
+    raw = pull_request.get("labels")
+    if not isinstance(raw, list):
+        return ()
+    names: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            name = item.strip()
+        elif isinstance(item, dict):
+            name = str(item.get("name") or item.get("title") or "").strip()
+        else:
+            name = ""
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
 
 
 def parse_pull_request_event(
@@ -99,6 +117,7 @@ def parse_pull_request_event(
         pr_url=str(pull_request.get("html_url") or ""),
         github_user=github_user,
         pr_body=str(pull_request.get("body") or ""),
+        labels=_labels_from_pull(pull_request),
     )
 
 
@@ -148,4 +167,5 @@ def pull_request_event_from_api(
         pr_url=str(pull_request.get("html_url") or ""),
         github_user=github_user,
         pr_body=str(pull_request.get("body") or ""),
+        labels=_labels_from_pull(pull_request),
     )

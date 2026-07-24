@@ -9,7 +9,13 @@ import httpx
 
 from bot2_ci_writeback.models.ci_state import CIStatus
 from bot2_ci_writeback.models.writeback import WritebackPayload, WritebackResult
-from bot2_ci_writeback.sync.issue_links import Bot3IssueIndex, format_github_forward_comment
+from bot2_ci_writeback.sync.issue_links import (
+    Bot1PrIndex,
+    Bot3IssueIndex,
+    Bot4MetaPrResolver,
+    Bot4PrIndex,
+    format_github_forward_comment,
+)
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from bot2_ci_writeback.writeback.review_anchor import (
     is_unresolved_line_error,
@@ -40,11 +46,17 @@ class GitHubWritebackService:
         enable_check_run: bool = False,
         retry_attempts: int = 3,
         issue_index: Optional[Bot3IssueIndex] = None,
+        pr_index: Optional[Bot1PrIndex] = None,
+        bot4_pr_index: Optional[Bot4PrIndex] = None,
+        bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
     ) -> None:
         self._client = client
         self._enable_check_run = enable_check_run
         self._retry_attempts = retry_attempts
         self._issue_index = issue_index
+        self._pr_index = pr_index
+        self._bot4_pr_index = bot4_pr_index
+        self._bot4_meta_resolver = bot4_meta_resolver
 
     def sync_labels(
         self,
@@ -184,6 +196,9 @@ class GitHubWritebackService:
                 stale=payload.stale,
                 github_repo=payload.github_repo,
                 issue_index=self._issue_index,
+                pr_index=self._pr_index,
+                bot4_pr_index=self._bot4_pr_index,
+                bot4_meta_resolver=self._bot4_meta_resolver,
             )
             comment_id, comment_kind, review_fallback = self._post_comment(payload, comment_body)
             applied = self.sync_labels(payload, stale=payload.stale)

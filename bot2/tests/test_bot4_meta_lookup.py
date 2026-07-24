@@ -1,0 +1,68 @@
+"""Tests for Bot2 Bot4 metadata PR mapping."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+from bot2_ci_writeback.metadata import mirror_metadata_from_bot4, parse_bot4_sync_meta
+from bot2_ci_writeback.processor import CIResultProcessor
+from shared.bot4_pr_sync import format_bot4_meta
+from shared.config.mirror_map import MirrorTarget
+
+
+def test_parse_bot4_sync_meta() -> None:
+    body = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=11,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=22,
+        github_branch="sync/pr-11",
+    )
+    meta = parse_bot4_sync_meta(f"hello\n\n{body}")
+    assert meta is not None
+    assert meta.gitcode_mr == 11
+    assert meta.github_pr == 22
+
+
+def test_mirror_metadata_from_bot4_uses_pull_head() -> None:
+    body = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=11,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=22,
+        github_branch="sync/pr-11",
+    )
+    pull = {
+        "head": {"sha": "abcdef0123456789abcdef0123456789abcdef01"},
+        "target_branch": "develop",
+    }
+    meta = mirror_metadata_from_bot4(body, pull=pull)
+    assert meta is not None
+    assert meta.github_pr == 22
+    assert meta.github_repo == "openJiuwen-ai/test-sync"
+    assert meta.head_sha.startswith("abcdef01")
+    assert meta.base_branch == "develop"
+
+
+def test_processor_lookup_via_bot4_meta() -> None:
+    config = MagicMock()
+    config.bot1_state_file = None
+    store = MagicMock()
+    processor = CIResultProcessor(config, store, gitcode_client=MagicMock(), github_client=MagicMock())
+    body = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=33,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=44,
+        github_branch="sync/pr-33",
+    )
+    processor._get_github = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(get_pull_request=MagicMock(return_value={"body": body}))
+    )
+    target = MirrorTarget("openJiuwen", "test-sync")
+    found = processor._lookup_gitcode_pr_via_bot4_meta(
+        target,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=44,
+    )
+    assert found == 33

@@ -1,4 +1,4 @@
-"""Mirror PR metadata (same format as Bot 1)."""
+"""Mirror PR metadata (Bot 1 format) and Bot 4 open-PR sync metadata."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
+from shared.bot4_pr_sync import Bot4PrSyncMeta, parse_bot4_meta
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
@@ -143,4 +144,47 @@ def parse_mirror_body(body: Optional[str]) -> Optional[MirrorMetadata]:
         head_sha=fields["head_sha"],
         base_branch=fields["base_branch"],
         base_sha=fields.get("base_sha", ""),
+    )
+
+
+def parse_bot4_sync_meta(body: Optional[str]) -> Optional[Bot4PrSyncMeta]:
+    """Return Bot4 mapping metadata when present on a PR/MR body."""
+    return parse_bot4_meta(body)
+
+
+def mirror_metadata_from_bot4(
+    body: Optional[str],
+    *,
+    pull: object = None,
+    fallback_base_branch: str = "",
+) -> Optional[MirrorMetadata]:
+    """Adapt Bot4 metadata into MirrorMetadata for existing comment/CI paths."""
+    bot4 = parse_bot4_meta(body)
+    if bot4 is None:
+        return None
+    head_sha = pull_head_sha(pull) if pull is not None else ""
+    base_branch = fallback_base_branch
+    if not base_branch and pull is not None:
+        if isinstance(pull, dict):
+            base_branch = str(
+                pull.get("target_branch")
+                or (pull.get("base") or {}).get("ref")
+                or ""
+            ).strip()
+        else:
+            base_branch = str(
+                getattr(pull, "target_branch", None)
+                or getattr(getattr(pull, "base", None), "ref", None)
+                or ""
+            ).strip()
+    if not head_sha:
+        # Keep a placeholder so callers can still resolve via resolve_mirror_metadata.
+        head_sha = "0" * 40
+    if not base_branch:
+        base_branch = "main"
+    return MirrorMetadata(
+        github_pr=bot4.github_pr,
+        github_repo=bot4.github_repo,
+        head_sha=head_sha,
+        base_branch=base_branch,
     )

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol
 
 from bot2_ci_writeback.models.reverse import GitHubPRComment, ReverseWritebackResult
-from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex
+from bot2_ci_writeback.sync.issue_links import Bot1PrIndex, Bot3IssueIndex, Bot4MetaPrResolver, Bot4PrIndex
 from bot2_ci_writeback.writeback.gitcode_discussion_reply import (
     extract_created_comment_note_id,
     is_numeric_note_id,
@@ -81,12 +81,16 @@ class GitCodeWritebackService:
         reply_poster: Optional[ReplyPoster] = None,
         issue_index: Optional[Bot3IssueIndex] = None,
         pr_index: Optional[Bot1PrIndex] = None,
+        bot4_pr_index: Optional[Bot4PrIndex] = None,
+        bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
         github_repo: str = "",
     ) -> None:
         self._client = client
         self._reply_poster = reply_poster
         self._issue_index = issue_index
         self._pr_index = pr_index
+        self._bot4_pr_index = bot4_pr_index
+        self._bot4_meta_resolver = bot4_meta_resolver
         self._github_repo = (github_repo or "").strip()
 
     def _build_body(
@@ -107,6 +111,8 @@ class GitCodeWritebackService:
             github_repo=self._github_repo,
             issue_index=self._issue_index,
             pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
         )
 
     def _normalize_note_id(

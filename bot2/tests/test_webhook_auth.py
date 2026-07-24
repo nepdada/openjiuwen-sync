@@ -104,6 +104,36 @@ def test_is_self_sync_webhook_payload() -> None:
     assert not is_self_sync_webhook_payload(b'{"comment":{"body":"normal human note"}}')
 
 
+def test_quoted_reverse_sync_comment_is_not_self_sync() -> None:
+    from bot2_ci_writeback.webhook import is_self_sync_webhook_payload
+
+    # Human quotes a GitHub→GitCode mirrored note; marker appears only in blockquote.
+    body = (
+        b'{"object_attributes":{"body":"'
+        b'> @alice on GitHub:\\n'
+        b'> \\n'
+        b'> original text\\n'
+        b'> <!-- bot2-github-comment-sync -->\\n'
+        b'\\n'
+        b'my reply about that'
+        b'"}}'
+    )
+    assert not is_self_sync_webhook_payload(body)
+
+
+def test_self_sync_still_detected_when_marker_outside_quotes() -> None:
+    from bot2_ci_writeback.webhook import is_self_sync_webhook_payload
+
+    body = (
+        b'{"comment":{"body":"'
+        b'@bob on GitHub:\\n\\n'
+        b'hi\\n'
+        b'<!-- bot2-github-comment-sync -->'
+        b'"}}'
+    )
+    assert is_self_sync_webhook_payload(body)
+
+
 def test_client_disconnect_errors_include_broken_pipe() -> None:
     from bot2_ci_writeback.webhook import _CLIENT_DISCONNECT_ERRORS
 

@@ -1,0 +1,50 @@
+# Share existing nip.io host — /bot4-studio/* paths only.
+#
+#   export NIPIO_HOST="${PUBLIC_IP}.nip.io"
+#   sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+#       -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+#       -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+#       bot4/deploy/nipio/ingress-bot4-studio-shared-path.yaml | kubectl apply -f -
+#
+# URLs:
+#   GitCode: https://${NIPIO_HOST}/bot4-studio/gitcode/webhook
+#   Health:  https://${NIPIO_HOST}/bot4-studio/healthz
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bot4-studio-webhook-shared
+  namespace: prow
+  annotations:
+    cert-manager.io/cluster-issuer: REPLACE_ME_CLUSTER_ISSUER
+spec:
+  ingressClassName: REPLACE_ME_INGRESS_CLASS
+  tls:
+    - hosts:
+        - REPLACE_ME_NIPIO_HOST
+      secretName: bot1-webhook-tls
+  rules:
+    - host: REPLACE_ME_NIPIO_HOST
+      http:
+        paths:
+          - path: /bot4-studio/gitcode/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot4-pr-sync-studio
+                port:
+                  number: 80
+          - path: /bot4-studio/healthz
+            pathType: Prefix
+            backend:
+              service:
+                name: bot4-pr-sync-studio
+                port:
+                  number: 80
+          - path: /bot4-studio/health
+            pathType: Prefix
+            backend:
+              service:
+                name: bot4-pr-sync-studio
+                port:
+                  number: 80

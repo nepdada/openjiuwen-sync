@@ -155,6 +155,22 @@ def test_denylist_blocks_reverse_sync_marker() -> None:
     ) is False
 
 
+def test_denylist_allows_quoting_reverse_sync_marker() -> None:
+    body = (
+        "> @alice on GitHub:\n"
+        "> \n"
+        "> looks good\n"
+        "> <!-- bot2-github-comment-sync -->\n"
+        "\n"
+        "I agree with the above"
+    )
+    assert is_denylisted_comment(body) is False
+    assert should_sync_comment(
+        GitCodeComment(comment_id="1", body=body),
+        mode=SYNC_MODE_DENYLIST,
+    ) is True
+
+
 def test_denylist_blocks_pipeline_running_notice() -> None:
     body = (
         "The pipeline(pipeline number:3931) is running. Please wait a moment..."

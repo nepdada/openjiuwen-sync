@@ -56,6 +56,7 @@ CI_GATE_MARKERS = (
 
 EXCLUDED_SNIPPETS = (
     "bot1-mirror-meta",
+    "bot4-pr-sync-meta",
     "bot2-ci-writeback",
     "bot2-github-comment-sync",
     "github pr mirror for codearts ci",
@@ -66,6 +67,7 @@ _FAILED_RE = re.compile(r"(?:&#10060;|❌)\s*(?:FAILED|NOT_FOUND)", re.IGNORECAS
 
 DENYLIST_SNIPPETS = (
     "bot1-mirror-meta",
+    "bot4-pr-sync-meta",
     "bot2-ci-writeback",
     "bot2-github-comment-sync",
     "github pr mirror for codearts ci",
@@ -80,6 +82,10 @@ DENYLIST_SNIPPETS = (
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_BLOCKQUOTE_RE = re.compile(
+    r"<blockquote\b[^>]*>.*?</blockquote>",
+    re.IGNORECASE | re.DOTALL,
+)
 _SLASH_COMMAND_RE = re.compile(r"^/[a-z][a-z0-9\-]*(?:\s.*)?$", re.IGNORECASE)
 
 # Bare tokens (no leading '/') that are still treated as command-only comments.
@@ -92,6 +98,21 @@ BARE_COMMAND_TOKENS = frozenset(
 
 def _strip_html(text: str) -> str:
     return _HTML_TAG_RE.sub(" ", text or "")
+
+
+def text_outside_quotes(body: str) -> str:
+    """Return comment text with markdown/HTML blockquotes removed.
+
+    Used so quoting a Bot2-mirrored note (which embeds sync markers) does not
+    look like Bot2 self-sync / denylist noise.
+    """
+    without_html_quotes = _HTML_BLOCKQUOTE_RE.sub(" ", body or "")
+    lines: list[str] = []
+    for line in without_html_quotes.splitlines():
+        if line.lstrip().startswith(">"):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _is_command_line(line: str) -> bool:
@@ -126,8 +147,10 @@ def denylist_block_reason(body: str) -> Optional[str]:
     text = (body or "").strip()
     if not text:
         return "empty_body"
-    raw_lowered = text.lower()
-    stripped_lowered = _strip_html(text).lower()
+    # Snippets inside quotes (e.g. quoted bot2-github-comment-sync) must not block.
+    check_text = text_outside_quotes(text).strip() or text
+    raw_lowered = check_text.lower()
+    stripped_lowered = _strip_html(check_text).lower()
     for snippet in DENYLIST_SNIPPETS:
         if snippet in raw_lowered or snippet in stripped_lowered:
             return f"denylist_snippet:{snippet}"

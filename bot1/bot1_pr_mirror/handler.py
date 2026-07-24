@@ -9,6 +9,7 @@ from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeAPIError
 
 from bot1_pr_mirror.bot0_export_filter import is_bot0_export_event
+from bot1_pr_mirror.bot4_sync_filter import is_bot4_sync_event
 from bot1_pr_mirror.bot3_registry import (
     lookup_gitcode_issue_by_github,
     lookup_github_issue_by_gitcode,
@@ -20,6 +21,12 @@ from bot1_pr_mirror.gitcode_mirror import GitCodeMirrorService, is_missing_mirro
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
 from bot1_pr_mirror.github_retry import call_github_with_retry, resolve_github_token
+from bot1_pr_mirror.issue_link_adapters import (
+    from_shared_pending,
+    from_shared_tombstone,
+    to_shared_pairs,
+    to_shared_tombstone,
+)
 from bot1_pr_mirror.issue_links import (
     MANAGED_BLOCK_END,
     MANAGED_BLOCK_START,
@@ -515,13 +522,13 @@ class PREventHandler:
                     return None
                 return mapping.github_repo, mapping.github_issue_number
 
-            known_pairs = [
-                (pair.github_issue, pair.gitcode_issue)
-                for pair in record.known_pairs
+            known_pairs = to_shared_pairs(record.known_pairs)
+            shared_tombstones = [
+                to_shared_tombstone(tombstone) for tombstone in record.tombstones
             ]
             plan = plan_issue_link_reconcile(
                 known_pairs=known_pairs,
-                tombstones=list(record.tombstones),
+                tombstones=shared_tombstones,
                 github=github_observation,
                 gitcode=gitcode_observation,
                 last_github_managed_hash=record.github_managed_block_hash,
@@ -590,8 +597,12 @@ class PREventHandler:
                     IssueLinkPair(github_issue=github_n, gitcode_issue=gitcode_n)
                     for github_n, gitcode_n in plan.desired_pairs
                 ]
-            record.tombstones = list(plan.tombstones)
-            record.pending_issue_links = list(plan.pending)
+            record.tombstones = [
+                from_shared_tombstone(tombstone) for tombstone in plan.tombstones
+            ]
+            record.pending_issue_links = [
+                from_shared_pending(pending) for pending in plan.pending
+            ]
             if github_native_ok:
                 record.last_github_native_issues = list(github_native)
             self._store.upsert_sync(record)
@@ -979,6 +990,22 @@ class PREventHandler:
                 mirror_branch=mirror_branch,
             )
 
+        if is_bot4_sync_event(self._config, event):
+            self._store.remove_pending_pr(event.state_key)
+            log(
+                "bot1",
+                f"skip bot4 sync PR {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot4_sync_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
         target = self._resolve_target(event)
         if target is None:
             return ProcessResult(
@@ -1092,6 +1119,22 @@ class PREventHandler:
                 state_key=event.state_key,
                 skipped=True,
                 reason="bot0_export_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        if is_bot4_sync_event(self._config, event):
+            self._store.remove_pending_pr(event.state_key)
+            log(
+                "bot1",
+                f"skip bot4 sync PR mirror {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot4_sync_pr",
                 head_sha=head_sha,
                 mirror_branch=mirror_branch,
             )
@@ -1318,6 +1361,21 @@ class PREventHandler:
                 state_key=event.state_key,
                 skipped=True,
                 reason="bot0_export_pr",
+                head_sha=head_sha,
+                mirror_branch=mirror_branch,
+            )
+
+        if is_bot4_sync_event(self._config, event):
+            log(
+                "bot1",
+                f"skip bot4 sync PR cleanup {event.state_key} "
+                f"(head={event.head_repo}:{event.head_ref})",
+            )
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=True,
+                reason="bot4_sync_pr",
                 head_sha=head_sha,
                 mirror_branch=mirror_branch,
             )

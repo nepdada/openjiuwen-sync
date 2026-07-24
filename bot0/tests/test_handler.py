@@ -301,6 +301,90 @@ def test_close_pr_if_open_retries_transient_error(
     assert attempts["count"] == 2
 
 
+def test_post_sync_deletes_bot4_fork_sync_branch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mirror = MirrorMap(
+        entries={
+            "openJiuwen-ai/test-sync": MirrorTarget(
+                gitcode_owner="openJiuwen",
+                gitcode_repo="test-sync",
+            )
+        },
+        github_fork_repos={"openJiuwen-ai/test-sync": "openJiuwen-bot/test-sync"},
+    )
+    config = _config(tmp_path, mirror_map=mirror)
+    handler = MergeEventHandler(config, StateStore(config.state_file))
+    handler._github.create_pr_comment = MagicMock(return_value=1)  # type: ignore[method-assign]
+    handler._github.is_pr_open = MagicMock(return_value=True)  # type: ignore[method-assign]
+    handler._github.close_pull_request = MagicMock()  # type: ignore[method-assign]
+    handler._github.add_labels = MagicMock(return_value=["merged"])  # type: ignore[method-assign]
+
+    fork_client = MagicMock()
+    fork_client.delete_branch.return_value = True
+    fork_client.close = MagicMock()
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.handler.GitHubSyncClient",
+        MagicMock(return_value=fork_client),
+    )
+
+    ref = GitHubMirrorRef(
+        github_pr=70,
+        github_repo="openJiuwen-ai/test-sync",
+        github_branch="sync/pr-70",
+        is_bot4=True,
+    )
+    handler._post_sync_github_actions(ref)
+
+    fork_client.delete_branch.assert_called_once_with(
+        "openJiuwen-bot/test-sync",
+        "sync/pr-70",
+    )
+    fork_client.close.assert_called_once()
+    handler._github.add_labels.assert_any_call(
+        "openJiuwen-ai/test-sync",
+        70,
+        ["merged"],
+    )
+    handler._github.add_labels.assert_any_call(
+        "openJiuwen-ai/test-sync",
+        70,
+        ["check-successful"],
+    )
+
+
+def test_post_sync_skips_check_successful_for_bot1_mirror(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    handler = MergeEventHandler(config, StateStore(config.state_file))
+    handler._github.create_pr_comment = MagicMock(return_value=1)  # type: ignore[method-assign]
+    handler._github.is_pr_open = MagicMock(return_value=True)  # type: ignore[method-assign]
+    handler._github.close_pull_request = MagicMock()  # type: ignore[method-assign]
+    handler._github.add_labels = MagicMock(return_value=["merged"])  # type: ignore[method-assign]
+
+    handler._post_sync_github_actions(_mirror_ref())
+
+    handler._github.add_labels.assert_called_once_with(
+        "openJiuwen-ai/test-sync",
+        42,
+        ["merged"],
+    )
+
+
+def test_delete_bot4_sync_branch_noop_without_github_branch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    handler = MergeEventHandler(config, StateStore(config.state_file))
+    client_ctor = MagicMock()
+    monkeypatch.setattr("bot0_gitcode_sync.handler.GitHubSyncClient", client_ctor)
+
+    handler._delete_bot4_sync_branch_if_present(_mirror_ref())
+
+    client_ctor.assert_not_called()
+
+
 def test_merge_mode_merges_before_push_and_skips_close(tmp_path: Path) -> None:
     payload = json.loads((FIXTURES / "merge_request_merged.json").read_text(encoding="utf-8"))
     mirror_body = "\n".join(
