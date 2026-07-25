@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Sequence
 
 from bot2_ci_writeback.models.ci_state import MirrorPRSnapshot
 from bot2_ci_writeback.models.reverse import GitHubPRComment, ReverseWritebackResult
@@ -24,6 +24,21 @@ from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from shared.logging.console import log
 
 
+def select_newest_github_comments(
+    comments: Sequence[GitHubPRComment],
+    limit: int,
+) -> list[GitHubPRComment]:
+    """Return the newest ``limit`` comments by ``created_at`` (then id)."""
+    if limit <= 0 or len(comments) <= limit:
+        return list(comments)
+    ordered = sorted(
+        comments,
+        key=lambda item: (item.created_at or "", item.comment_id),
+        reverse=True,
+    )
+    return ordered[:limit]
+
+
 class ReverseCommentSync:
     def __init__(
         self,
@@ -36,6 +51,7 @@ class ReverseCommentSync:
         pr_index: Optional[Bot1PrIndex] = None,
         bot4_pr_index: Optional[Bot4PrIndex] = None,
         bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
+        max_comments_per_pr: int = 0,
     ) -> None:
         self._store = store
         self._github = github
@@ -45,18 +61,31 @@ class ReverseCommentSync:
         self._pr_index = pr_index
         self._bot4_pr_index = bot4_pr_index
         self._bot4_meta_resolver = bot4_meta_resolver
+        self._max_comments_per_pr = max(0, int(max_comments_per_pr))
 
     def list_comments(self, github_repo: str, github_pr: int) -> list[GitHubPRComment]:
+        newest_limit = self._max_comments_per_pr
         comments: list[GitHubPRComment] = []
-        for raw in self._github.list_issue_comments(github_repo, github_pr):
+        for raw in self._github.list_issue_comments(
+            github_repo, github_pr, newest_limit=newest_limit
+        ):
             parsed = parse_issue_comment_payload(raw)
             if parsed is not None:
                 comments.append(parsed)
-        for raw in self._github.list_review_comments(github_repo, github_pr):
+        for raw in self._github.list_review_comments(
+            github_repo, github_pr, newest_limit=newest_limit
+        ):
             parsed = parse_review_comment_payload(raw)
             if parsed is not None:
                 comments.append(parsed)
-        return comments
+        capped = select_newest_github_comments(comments, newest_limit)
+        if newest_limit > 0 and len(comments) > len(capped):
+            log(
+                "bot2",
+                f"reverse {github_repo}#{github_pr}: capped to newest "
+                f"{len(capped)}/{len(comments)} github comment(s)",
+            )
+        return capped
 
     def _parent_context(
         self,
@@ -93,6 +122,10 @@ class ReverseCommentSync:
         all_comments = comments if comments is not None else self.list_comments(
             github_repo, github_pr
         )
+        if comments is not None and self._max_comments_per_pr > 0:
+            all_comments = select_newest_github_comments(
+                all_comments, self._max_comments_per_pr
+            )
         by_id = {item.comment_id: item for item in all_comments}
         ordered = order_parents_before_children(all_comments)
         results: list[ReverseWritebackResult] = []
@@ -215,6 +248,7 @@ class ReverseCommentSync:
             pr_index=self._pr_index,
             bot4_pr_index=self._bot4_pr_index,
             bot4_meta_resolver=self._bot4_meta_resolver,
+            max_reviews_per_pr=self._max_comments_per_pr,
         )
         results.extend(
             review_sync.sync_reviews(

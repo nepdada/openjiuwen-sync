@@ -44,6 +44,7 @@ def cmd_once(args: argparse.Namespace) -> int:
                     bot1_state_file=config.bot1_state_file,
                     bot4_state_file=config.bot4_state_file,
                     list_tracked_pr_numbers=store.list_tracked_gitcode_pr_numbers,
+                    max_comments_per_pr=config.max_comments_per_pr,
                 )  # noqa: SLF001
                 snapshot = scanner.scan_pr(int(args.gitcode_pr))
                 if snapshot is not None:

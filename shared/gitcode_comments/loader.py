@@ -22,13 +22,21 @@ def list_merge_request_comments(
     repo: str,
     mr_number: int,
     include_issue_comments: bool = True,
+    max_comments: Optional[int] = None,
 ) -> list[GitCodeComment]:
     """Merge comments from several GitCode APIs.
 
     Individual sources are soft-failed (404 / 429 / network): one broken surface
     must not abort the whole load. GitCode mirror MRs often are not Issues; callers
     that already know this can set ``include_issue_comments=False`` to save quota.
+
+    When ``max_comments`` is a positive int, discussion pagination stops after the
+    first page and only the newest ``max_comments`` items (by ``created_at``) are
+    returned. Use this to keep reconcile/webhook scans bounded on huge MRs.
     """
+    limit = int(max_comments) if max_comments is not None else 0
+    if limit < 0:
+        limit = 0
     merged: dict[str, GitCodeComment] = {}
 
     sources: list[tuple[str, object]] = []
@@ -69,7 +77,11 @@ def list_merge_request_comments(
             (
                 "discussions-v4",
                 lambda: _fetch_v4_discussion_notes(
-                    client, owner=owner, repo=repo, pr_number=mr_number
+                    client,
+                    owner=owner,
+                    repo=repo,
+                    pr_number=mr_number,
+                    max_pages=1 if limit > 0 else None,
                 ),
             ),
         ]
@@ -91,7 +103,14 @@ def list_merge_request_comments(
                 continue
             merged[comment.comment_id] = _merge_comment(existing, comment)
 
-    return list(merged.values())
+    comments = list(merged.values())
+    if limit > 0 and len(comments) > limit:
+        comments.sort(
+            key=lambda item: (item.created_at or "", item.comment_id),
+            reverse=True,
+        )
+        comments = comments[:limit]
+    return comments
 
 
 def count_syncable_comments(
@@ -161,12 +180,14 @@ def _fetch_v4_discussion_notes(
     owner: str,
     repo: str,
     pr_number: int,
+    max_pages: Optional[int] = None,
 ) -> list[GitCodeComment]:
     host = client.base_url.split("/api/", maxsplit=1)[0]
     project = quote(f"{owner}/{repo}", safe="")
     path = f"{host}/api/v4/projects/{project}/merge_requests/{pr_number}/discussions"
     comments: list[GitCodeComment] = []
     end_id: Optional[str] = None
+    pages = 0
     while True:
         params: dict[str, object] = {"per_page": 100}
         if end_id:
@@ -177,6 +198,7 @@ def _fetch_v4_discussion_notes(
             if _is_soft_comment_fetch_error(exc):
                 return comments
             raise
+        pages += 1
         if not isinstance(raw, dict):
             break
         discussions = raw.get("data")
@@ -186,6 +208,8 @@ def _fetch_v4_discussion_notes(
             comments.extend(
                 _parse_v4_discussion_notes(discussion, source="discussions-v4"),
             )
+        if max_pages is not None and pages >= int(max_pages):
+            break
         next_end_id = raw.get("end_id")
         if not next_end_id or next_end_id == end_id or len(discussions) < 100:
             break

@@ -50,6 +50,8 @@ from shared.logging.console import log
 
 GitHubPROpenChecker = Callable[[str, int], bool]
 TrackedPRNumbers = Callable[[str, str, bool], list[int]]
+InactiveSkipChecker = Callable[[str], bool]
+InactiveSkipMarker = Callable[[str, str], None]
 
 
 class GitCodeScanner:
@@ -63,6 +65,9 @@ class GitCodeScanner:
         list_tracked_pr_numbers: Optional[TrackedPRNumbers] = None,
         branch_client: Optional[GitCode] = None,
         comment_sync_mode: str = SYNC_MODE_ALLOWLIST,
+        max_comments_per_pr: int = 0,
+        is_inactive_skip: Optional[InactiveSkipChecker] = None,
+        mark_inactive_skip: Optional[InactiveSkipMarker] = None,
     ) -> None:
         self._client = client
         self._target = target
@@ -71,6 +76,9 @@ class GitCodeScanner:
         self._list_tracked_pr_numbers = list_tracked_pr_numbers
         self._branch_client = branch_client
         self._comment_sync_mode = comment_sync_mode
+        self._max_comments_per_pr = max(0, int(max_comments_per_pr))
+        self._is_inactive_skip = is_inactive_skip
+        self._mark_inactive_skip = mark_inactive_skip
 
     def list_active_mirror_prs(
         self,
@@ -171,6 +179,24 @@ class GitCodeScanner:
                     False,
                 )
             )
+        if self._is_inactive_skip is not None and numbers:
+            kept: set[int] = set()
+            skipped = 0
+            for number in numbers:
+                key = (
+                    f"{self._target.gitcode_owner}/{self._target.gitcode_repo}#{number}"
+                )
+                if self._is_inactive_skip(key):
+                    skipped += 1
+                    continue
+                kept.add(number)
+            if skipped:
+                log(
+                    "bot2",
+                    f"{self._target.gitcode_owner}/{self._target.gitcode_repo}: "
+                    f"skipped {skipped} inactive (merged/closed) PR(s) from cache",
+                )
+            numbers = kept
         if numbers:
             return sorted(numbers)
         # When Bot1 and/or Bot4 state paths are configured, stay registry-only
@@ -356,6 +382,14 @@ class GitCodeScanner:
         require_ci_signal: bool,
         for_cleanup: bool = False,
     ) -> Optional[MirrorPRSnapshot]:
+        if (
+            require_ci_signal
+            and not for_cleanup
+            and self._is_inactive_skip is not None
+        ):
+            key = f"{self._target.gitcode_owner}/{self._target.gitcode_repo}#{pr_number}"
+            if self._is_inactive_skip(key):
+                return None
         try:
             pull = self._client.pulls.get(
                 number=pr_number,
@@ -375,6 +409,20 @@ class GitCodeScanner:
             require_ci_signal=require_ci_signal,
             for_cleanup=for_cleanup,
         )
+
+    def _remember_inactive(self, pr_number: int, reason: str) -> None:
+        if self._mark_inactive_skip is None:
+            return
+        key = f"{self._target.gitcode_owner}/{self._target.gitcode_repo}#{pr_number}"
+        try:
+            self._mark_inactive_skip(key, reason)
+        except Exception as exc:  # noqa: BLE001
+            log("bot2", f"inactive skip cache write failed {key}: {exc}")
+        else:
+            log(
+                "bot2",
+                f"gitcode PR #{pr_number}: cached inactive skip reason={reason}",
+            )
 
     def _scan_pull(
         self,
@@ -401,6 +449,14 @@ class GitCodeScanner:
 
         title = pull_title(pull)
         branch = pull_source_branch(pull)
+        gitcode_state = _pull_state(pull)
+
+        # Active reconcile: terminal GitCode states are cached and skipped before
+        # expensive branch-tip / comment fan-out.
+        if require_ci_signal and not for_cleanup and not _is_gitcode_open(gitcode_state):
+            self._remember_inactive(int(number), gitcode_state or "closed")
+            return None
+
         # Cleanup only needs identity + open/merged flags; skip tip lookup so
         # already-deleted github-pr-* branches don't spam 404 every reconcile.
         meta_comment_sha = (
@@ -416,13 +472,10 @@ class GitCodeScanner:
             meta_comment_sha=meta_comment_sha,
             gitcode_pr_number=int(number),
         )
-        gitcode_state = _pull_state(pull)
-        if not _is_gitcode_open(gitcode_state):
-            if require_ci_signal:
-                return None
 
         github_open = github_pr_open(meta.github_repo, meta.github_pr)
         if require_ci_signal and not github_open:
+            self._remember_inactive(int(number), "github_closed")
             return None
 
         if for_cleanup:
@@ -539,16 +592,23 @@ class GitCodeScanner:
             # Mirror MRs are not GitCode Issues; skip that surface to avoid
             # burning the 50 req/min quota on guaranteed 404s.
             include_issue_comments=False,
+            max_comments=self._max_comments_per_pr or None,
         )
         if comments:
             ci_matches = sum(
                 1 for item in comments if should_sync_comment(item, mode=self._comment_sync_mode)
             )
             reply_matches = sum(1 for item in comments if item.parent_comment_id)
+            limit_note = (
+                f", capped_to_newest={self._max_comments_per_pr}"
+                if self._max_comments_per_pr > 0
+                else ""
+            )
             log(
                 "bot2",
                 f"gitcode PR #{pr_number}: {len(comments)} unique comment(s), "
-                f"{ci_matches} syncable CI comment(s), {reply_matches} threaded reply note(s)",
+                f"{ci_matches} syncable CI comment(s), {reply_matches} threaded reply note(s)"
+                f"{limit_note}",
             )
         return comments
 

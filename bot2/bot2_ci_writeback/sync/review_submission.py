@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Sequence
 
 from bot2_ci_writeback.models.reverse import (
     GitHubPRReview,
@@ -18,6 +18,21 @@ from bot2_ci_writeback.writeback.github_comment_format import format_github_revi
 from shared.logging.console import log
 
 _SKIP_STATES = frozenset({"PENDING", ""})
+
+
+def select_newest_github_reviews(
+    reviews: Sequence[GitHubPRReview],
+    limit: int,
+) -> list[GitHubPRReview]:
+    """Return the newest ``limit`` reviews by ``submitted_at`` (then id)."""
+    if limit <= 0 or len(reviews) <= limit:
+        return list(reviews)
+    ordered = sorted(
+        reviews,
+        key=lambda item: (item.submitted_at or "", item.review_id),
+        reverse=True,
+    )
+    return ordered[:limit]
 
 
 def parse_review_payload(
@@ -105,6 +120,7 @@ class ReviewSubmissionSync:
         pr_index: Optional[Bot1PrIndex] = None,
         bot4_pr_index: Optional[Bot4PrIndex] = None,
         bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
+        max_reviews_per_pr: int = 0,
     ) -> None:
         self._store = store
         self._github = github
@@ -114,32 +130,48 @@ class ReviewSubmissionSync:
         self._pr_index = pr_index
         self._bot4_pr_index = bot4_pr_index
         self._bot4_meta_resolver = bot4_meta_resolver
+        self._max_reviews_per_pr = max(0, int(max_reviews_per_pr))
 
     def list_reviews(self, github_repo: str, github_pr: int) -> list[GitHubPRReview]:
-        reviews: list[GitHubPRReview] = []
+        shells: list[GitHubPRReview] = []
         for raw in self._github.list_reviews(github_repo, github_pr):
-            review_id = raw.get("id")
+            parsed = parse_review_payload(raw)
+            if parsed is not None:
+                shells.append(parsed)
+        selected = select_newest_github_reviews(shells, self._max_reviews_per_pr)
+        if self._max_reviews_per_pr > 0 and len(shells) > len(selected):
+            log(
+                "bot2",
+                f"reverse reviews {github_repo}#{github_pr}: capped to newest "
+                f"{len(selected)}/{len(shells)} github review(s)",
+            )
+        reviews: list[GitHubPRReview] = []
+        for shell in selected:
             locs: tuple[GitHubReviewLocation, ...] = ()
             try:
-                rid = int(review_id)
-            except (TypeError, ValueError):
-                rid = 0
-            if rid:
-                try:
-                    locs = locations_from_review_comments(
-                        self._github.list_review_comments_for_review(
-                            github_repo, github_pr, rid
-                        )
+                locs = locations_from_review_comments(
+                    self._github.list_review_comments_for_review(
+                        github_repo, github_pr, shell.review_id
                     )
-                except Exception as exc:
-                    log(
-                        "bot2",
-                        f"list review comments failed {github_repo}#{github_pr} "
-                        f"review={rid}: {exc}",
-                    )
-            parsed = parse_review_payload(raw, locations=locs)
-            if parsed is not None:
-                reviews.append(parsed)
+                )
+            except Exception as exc:
+                log(
+                    "bot2",
+                    f"list review comments failed {github_repo}#{github_pr} "
+                    f"review={shell.review_id}: {exc}",
+                )
+            reviews.append(
+                GitHubPRReview(
+                    review_id=shell.review_id,
+                    body=shell.body,
+                    author=shell.author,
+                    author_type=shell.author_type,
+                    state=shell.state,
+                    commit_id=shell.commit_id,
+                    submitted_at=shell.submitted_at,
+                    locations=locs,
+                )
+            )
         return reviews
 
     def sync_reviews(
@@ -154,6 +186,8 @@ class ReviewSubmissionSync:
         reviews: Optional[list[GitHubPRReview]] = None,
     ) -> list[ReverseWritebackResult]:
         items = reviews if reviews is not None else self.list_reviews(github_repo, github_pr)
+        if reviews is not None and self._max_reviews_per_pr > 0:
+            items = select_newest_github_reviews(items, self._max_reviews_per_pr)
         synced = self._store.get_synced_github_review_ids(sync_key)
         results: list[ReverseWritebackResult] = []
         for review in items:

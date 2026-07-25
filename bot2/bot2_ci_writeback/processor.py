@@ -136,6 +136,29 @@ class CIResultProcessor:
             f"no GitCode mirror target for github repo {snapshot.metadata.github_repo!r}"
         )
 
+    def _scanner_for(self, target: MirrorTarget) -> GitCodeScanner:
+        def _mark(key: str, reason: str) -> None:
+            from datetime import datetime, timezone
+
+            self._store.mark_inactive_skip(
+                key,
+                reason=reason,
+                skipped_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+        return GitCodeScanner(
+            self._get_gitcode(target),
+            target,
+            bot1_state_file=self._config.bot1_state_file,
+            bot4_state_file=self._config.bot4_state_file,
+            list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
+            branch_client=self._get_gitcode_branch(target),
+            comment_sync_mode=self._config.comment_sync_mode,
+            max_comments_per_pr=self._config.max_comments_per_pr,
+            is_inactive_skip=self._store.is_inactive_skip,
+            mark_inactive_skip=_mark,
+        )
+
     def _get_github(self) -> GitHubWritebackClient:
         if self._github is None:
             if self._config.github_app is not None:
@@ -284,15 +307,7 @@ class CIResultProcessor:
         outcomes.extend(self._drain_pending())
 
         for target in self._config.mirror_map.unique_gitcode_targets():
-            scanner = GitCodeScanner(
-                self._get_gitcode(target),
-                target,
-                bot1_state_file=self._config.bot1_state_file,
-                bot4_state_file=self._config.bot4_state_file,
-                list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
-                branch_client=self._get_gitcode_branch(target),
-                comment_sync_mode=self._config.comment_sync_mode,
-            )
+            scanner = self._scanner_for(target)
 
             cla = GitCodeClaLabelService(self._get_gitcode(target), target)
             for pr_number in scanner.list_tracked_open_pr_numbers():
@@ -388,15 +403,7 @@ class CIResultProcessor:
             return bot4_mr
 
         # Fallback: inspect tracked open MRs on this mirror target only.
-        scanner = GitCodeScanner(
-            self._get_gitcode(target),
-            target,
-            bot1_state_file=self._config.bot1_state_file,
-            bot4_state_file=self._config.bot4_state_file,
-            list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
-            branch_client=self._get_gitcode_branch(target),
-            comment_sync_mode=self._config.comment_sync_mode,
-        )
+        scanner = self._scanner_for(target)
         for pr_number in scanner.list_tracked_open_pr_numbers():
             snapshot = scanner.scan_pr(pr_number)
             if snapshot is None:
@@ -446,15 +453,7 @@ class CIResultProcessor:
         outcomes: list[ProcessOutcome] = []
         outcomes.extend(self._drain_pending())
 
-        scanner = GitCodeScanner(
-            self._get_gitcode(target),
-            target,
-            bot1_state_file=self._config.bot1_state_file,
-            bot4_state_file=self._config.bot4_state_file,
-            list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
-            branch_client=self._get_gitcode_branch(target),
-            comment_sync_mode=self._config.comment_sync_mode,
-        )
+        scanner = self._scanner_for(target)
         cla = GitCodeClaLabelService(self._get_gitcode(target), target)
         cla.maybe_flip_cla_label(gitcode_pr)
 
@@ -520,7 +519,12 @@ class CIResultProcessor:
             github=self._get_github(),
             gitcode_writeback=GitCodeWritebackService(
                 gitcode,
-                reply_poster=make_discussion_reply_poster(gitcode),
+                reply_poster=make_discussion_reply_poster(
+                    gitcode,
+                    max_discussion_pages=(
+                        1 if self._config.max_comments_per_pr > 0 else 0
+                    ),
+                ),
                 issue_index=self._issue_index,
                 pr_index=self._pr_index,
                 bot4_pr_index=self._bot4_pr_index,
@@ -581,15 +585,7 @@ class CIResultProcessor:
         if target is None:
             return []
         sync_key = StateStore.gitcode_pr_key(gitcode_owner, gitcode_repo, gitcode_pr)
-        scanner = GitCodeScanner(
-            self._get_gitcode(target),
-            target,
-            bot1_state_file=self._config.bot1_state_file,
-            bot4_state_file=self._config.bot4_state_file,
-            list_tracked_pr_numbers=self._store.list_tracked_gitcode_pr_numbers,
-            branch_client=self._get_gitcode_branch(target),
-            comment_sync_mode=self._config.comment_sync_mode,
-        )
+        scanner = self._scanner_for(target)
         snapshot = scanner.scan_pr(gitcode_pr)
         github_repo = snapshot.metadata.github_repo if snapshot else ""
         github_pr = snapshot.metadata.github_pr if snapshot else 0
@@ -676,7 +672,12 @@ class CIResultProcessor:
         gitcode = self._get_gitcode(target)
         writeback = GitCodeWritebackService(
             gitcode,
-            reply_poster=make_discussion_reply_poster(gitcode),
+            reply_poster=make_discussion_reply_poster(
+                gitcode,
+                max_discussion_pages=(
+                    1 if self._config.max_comments_per_pr > 0 else 0
+                ),
+            ),
             issue_index=self._issue_index,
             pr_index=self._pr_index,
             bot4_pr_index=self._bot4_pr_index,
@@ -692,6 +693,7 @@ class CIResultProcessor:
             pr_index=self._pr_index,
             bot4_pr_index=self._bot4_pr_index,
             bot4_meta_resolver=self._bot4_meta_resolver,
+            max_comments_per_pr=self._config.max_comments_per_pr,
         )
         return sync.sync_snapshot(snapshot)
 
@@ -702,7 +704,14 @@ class CIResultProcessor:
         gitcode = self._get_gitcode(target)
         from bot2_ci_writeback.sync.resolve import DiscussionResolveSync
 
-        sync = DiscussionResolveSync(self._store, self._get_github(), gitcode)
+        sync = DiscussionResolveSync(
+            self._store,
+            self._get_github(),
+            gitcode,
+            max_discussion_pages=(
+                1 if self._config.max_comments_per_pr > 0 else 0
+            ),
+        )
         sync_key = self._sync_key(snapshot)
         return sync.sync_pr(
             sync_key=sync_key,

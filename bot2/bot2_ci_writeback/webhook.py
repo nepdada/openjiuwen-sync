@@ -481,6 +481,20 @@ class WebhookServer:
             try:
                 while not self._stop.is_set():
                     try:
+                        log(
+                            "bot2",
+                            f"webhook {current.source}: start kind={current.kind}"
+                            + (
+                                f" target={current.gitcode_owner}/{current.gitcode_repo}"
+                                f"!{current.gitcode_pr}"
+                                if current.kind == "gitcode_pr"
+                                else (
+                                    f" target={current.github_repo}#{current.github_pr}"
+                                    if current.kind in {"github_pr", "github_comment"}
+                                    else ""
+                                )
+                            ),
+                        )
                         n = self._execute_work(current)
                         log(
                             "bot2",
@@ -500,11 +514,23 @@ class WebhookServer:
                             return
                         pending = set(self._pending_work)
                         self._pending_work.clear()
-                    # Prefer one full reconcile over many targeted scans when both queued.
+                    # Prefer one full reconcile over many targeted scans when both
+                    # queued — but re-queue everything else so targeted gitcode_pr
+                    # webhooks (e.g. new Bot4 MRs) are not dropped.
                     full_items = [item for item in pending if item.kind == "full"]
                     if full_items:
                         current = full_items[0]
-                        log("bot2", "webhook coalesced: draining full run_once")
+                        leftover = {item for item in pending if item != current}
+                        if leftover:
+                            with self._work_lock:
+                                self._pending_work.update(leftover)
+                            log(
+                                "bot2",
+                                "webhook coalesced: draining full run_once "
+                                f"(re-queued {len(leftover)} targeted item(s))",
+                            )
+                        else:
+                            log("bot2", "webhook coalesced: draining full run_once")
                         continue
                     rest = list(pending)
                     current = rest[0]
@@ -537,6 +563,10 @@ class WebhookServer:
         if interval <= 0:
             return
         log("bot2", f"reconcile loop started interval={interval}s")
+        # Kick one full pass immediately on pod start so operators need not wait
+        # for the first interval (webhook traffic alone may be quiet after restart).
+        status = self._schedule_run_once(source="reconcile")
+        log("bot2", f"reconcile tick status={status}")
         while not self._stop.wait(interval):
             status = self._schedule_run_once(source="reconcile")
             log("bot2", f"reconcile tick status={status}")

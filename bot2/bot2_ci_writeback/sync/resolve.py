@@ -55,10 +55,13 @@ class DiscussionResolveSync:
         store: StateStore,
         github: GitHubWritebackClient,
         gitcode: _GitCodeRequestClient,
+        *,
+        max_discussion_pages: int = 0,
     ) -> None:
         self._store = store
         self._github = github
         self._gitcode = gitcode
+        self._max_discussion_pages = max(0, int(max_discussion_pages))
 
     def _github_comment_for_note(
         self, sync_key: str, note_id: str
@@ -112,6 +115,11 @@ class DiscussionResolveSync:
                     owner=gitcode_owner,
                     repo=gitcode_repo,
                     mr=gitcode_pr,
+                    max_pages=(
+                        self._max_discussion_pages
+                        if self._max_discussion_pages > 0
+                        else None
+                    ),
                 )
             except Exception as exc:
                 log(

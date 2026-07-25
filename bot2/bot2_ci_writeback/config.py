@@ -66,6 +66,9 @@ class Bot2Config:
     github_webhook_secret: str = ""
     github_bot_logins: frozenset[str] = frozenset()
     github_app: Optional[GitHubAppCredentials] = None
+    # Positive: keep only the newest N GitCode/GitHub comments (and reviews)
+    # per PR; also bounds discussion pagination to 1 page. 0: unlimited.
+    max_comments_per_pr: int = 10
 
     @property
     def dedup_file(self) -> Path:
@@ -244,4 +247,5 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
         github_webhook_secret=os.getenv("GITHUB_WEBHOOK_SECRET", "").strip(),
         github_bot_logins=github_bot_logins,
         github_app=github_app,
+        max_comments_per_pr=max(0, int(os.getenv("BOT2_MAX_COMMENTS_PER_PR", "10"))),
     )

@@ -306,44 +306,62 @@ class GitHubWritebackClient:
         response.raise_for_status()
         return int(response.json()["id"])
 
-    def list_issue_comments(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
-        owner, repo = self.split_repo(github_repo)
+    def _list_paginated_comments(
+        self,
+        path: str,
+        *,
+        newest_limit: int = 0,
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         page = 1
+        limit = max(0, int(newest_limit))
         while True:
-            response = self._http.get(
-                f"/repos/{owner}/{repo}/issues/{github_pr}/comments",
-                params={"per_page": 100, "page": page},
-            )
+            params: dict[str, Any] = {"per_page": 100, "page": page}
+            if limit > 0:
+                params["sort"] = "created"
+                params["direction"] = "desc"
+                params["per_page"] = min(100, limit)
+            response = self._http.get(path, params=params)
             response.raise_for_status()
             batch = response.json()
             if not isinstance(batch, list) or not batch:
                 break
             results.extend(item for item in batch if isinstance(item, dict))
-            if len(batch) < 100:
+            if limit > 0:
+                if len(results) >= limit:
+                    return results[:limit]
+                if len(batch) < params["per_page"]:
+                    break
+            elif len(batch) < 100:
                 break
             page += 1
         return results
 
-    def list_review_comments(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
+    def list_issue_comments(
+        self,
+        github_repo: str,
+        github_pr: int,
+        *,
+        newest_limit: int = 0,
+    ) -> list[dict[str, Any]]:
         owner, repo = self.split_repo(github_repo)
-        results: list[dict[str, Any]] = []
-        page = 1
-        while True:
-            response = self._http.get(
-                f"/repos/{owner}/{repo}/pulls/{github_pr}/comments",
-                params={"per_page": 100, "page": page},
-            )
-            response.raise_for_status()
-            batch = response.json()
-            if not isinstance(batch, list) or not batch:
-                break
-            results.extend(item for item in batch if isinstance(item, dict))
-            if len(batch) < 100:
-                break
-            page += 1
-        return results
+        return self._list_paginated_comments(
+            f"/repos/{owner}/{repo}/issues/{github_pr}/comments",
+            newest_limit=newest_limit,
+        )
 
+    def list_review_comments(
+        self,
+        github_repo: str,
+        github_pr: int,
+        *,
+        newest_limit: int = 0,
+    ) -> list[dict[str, Any]]:
+        owner, repo = self.split_repo(github_repo)
+        return self._list_paginated_comments(
+            f"/repos/{owner}/{repo}/pulls/{github_pr}/comments",
+            newest_limit=newest_limit,
+        )
     def list_reviews(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
         owner, repo = self.split_repo(github_repo)
         results: list[dict[str, Any]] = []

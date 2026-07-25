@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -348,6 +349,7 @@ def run_probe(
             gitcode,
             target,
             comment_sync_mode=mode,
+            max_comments_per_pr=int(os.getenv("BOT2_MAX_COMMENTS_PER_PR", "10")),
         )
         snapshot = scanner.scan_pr_for_probe(
             gitcode_mr,

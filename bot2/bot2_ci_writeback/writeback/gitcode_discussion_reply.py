@@ -173,11 +173,21 @@ def list_mr_discussions(
     owner: str,
     repo: str,
     mr: int,
+    max_pages: Optional[int] = None,
 ) -> list[dict[str, Any]]:
+    """List MR discussions.
+
+    When ``max_pages`` is a positive int, stop after that many pages so fat MRs
+    cannot unbounded-paginate during reverse reply / resolve sync.
+    """
     project = quote(f"{owner}/{repo}", safe="")
     path = f"{_host(client)}/api/v4/projects/{project}/merge_requests/{mr}/discussions"
     out: list[dict[str, Any]] = []
     end_id: Optional[str] = None
+    page_limit = int(max_pages) if max_pages is not None else 0
+    if page_limit < 0:
+        page_limit = 0
+    pages = 0
     while True:
         params: dict[str, object] = {"per_page": 100}
         if end_id:
@@ -191,6 +201,9 @@ def list_mr_discussions(
         for item in batch:
             if isinstance(item, dict):
                 out.append(item)
+        pages += 1
+        if page_limit > 0 and pages >= page_limit:
+            break
         next_end = raw.get("end_id")
         if not next_end or next_end == end_id or len(batch) < 100:
             break
@@ -206,12 +219,15 @@ def resolve_discussion_id(
     mr: int,
     note_id: object,
     note_to_discussion: Optional[MutableMapping[str, str]] = None,
+    max_pages: Optional[int] = None,
 ) -> str:
     key = str(note_id).strip()
     if note_to_discussion is not None and key in note_to_discussion:
         return note_to_discussion[key]
 
-    discussions = list_mr_discussions(client, owner=owner, repo=repo, mr=mr)
+    discussions = list_mr_discussions(
+        client, owner=owner, repo=repo, mr=mr, max_pages=max_pages
+    )
     if note_to_discussion is not None:
         for discussion in discussions:
             discussion_id = str(discussion.get("id") or "").strip()
@@ -247,6 +263,7 @@ def post_discussion_reply(
     parent_note_id: str,
     body: str,
     note_to_discussion: Optional[MutableMapping[str, str]] = None,
+    max_pages: Optional[int] = None,
 ) -> str:
     discussion_id = resolve_discussion_id(
         client,
@@ -255,6 +272,7 @@ def post_discussion_reply(
         mr=mr,
         note_id=parent_note_id,
         note_to_discussion=note_to_discussion,
+        max_pages=max_pages,
     )
     path = client._repo_path(
         "pulls",
@@ -273,9 +291,14 @@ def post_discussion_reply(
     return note_id
 
 
-def make_discussion_reply_poster(client: _GitCodeRequestClient) -> ReplyPoster:
+def make_discussion_reply_poster(
+    client: _GitCodeRequestClient,
+    *,
+    max_discussion_pages: int = 0,
+) -> ReplyPoster:
     """Build a ``ReplyPoster`` with per-MR note→discussion cache for one sync pass."""
     caches: dict[tuple[str, str, int], dict[str, str]] = {}
+    page_cap = max(0, int(max_discussion_pages))
 
     def poster(
         owner: str,
@@ -294,6 +317,7 @@ def make_discussion_reply_poster(client: _GitCodeRequestClient) -> ReplyPoster:
             parent_note_id=parent_note_id,
             body=body,
             note_to_discussion=cache,
+            max_pages=page_cap if page_cap > 0 else None,
         )
 
     return poster

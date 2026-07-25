@@ -50,6 +50,10 @@ class GitCodePRSyncState:
     last_synced_labels: list[str] = field(default_factory=list)
     cleaned_up: bool = False
     cleaned_up_at: str = ""
+    # Permanent active-scan skip after GitCode/GitHub terminal state (merged/closed).
+    inactive_skip: bool = False
+    inactive_skip_reason: str = ""
+    inactive_skip_at: str = ""
 
 
 @dataclass
@@ -146,6 +150,9 @@ class StateStore:
                 last_synced_labels=list(value.get("last_synced_labels") or []),
                 cleaned_up=bool(value.get("cleaned_up", False)),
                 cleaned_up_at=str(value.get("cleaned_up_at") or ""),
+                inactive_skip=bool(value.get("inactive_skip", False)),
+                inactive_skip_reason=str(value.get("inactive_skip_reason") or ""),
+                inactive_skip_at=str(value.get("inactive_skip_at") or ""),
             )
             for key, value in (raw.get("gitcode_sync") or {}).items()
         }
@@ -581,6 +588,38 @@ class StateStore:
             state.cleaned_up = True
             state.cleaned_up_at = cleaned_up_at
 
+    def is_inactive_skip(self, gitcode_pr_key: str) -> bool:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            return bool(state and state.inactive_skip)
+
+    def inactive_skip_reason(self, gitcode_pr_key: str) -> str:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            return str(state.inactive_skip_reason) if state else ""
+
+    def mark_inactive_skip(
+        self,
+        gitcode_pr_key: str,
+        *,
+        reason: str,
+        skipped_at: str,
+    ) -> None:
+        with self._lock:
+            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state.inactive_skip = True
+            state.inactive_skip_reason = str(reason or "").strip() or "terminal"
+            state.inactive_skip_at = skipped_at
+
+    def clear_inactive_skip(self, gitcode_pr_key: str) -> None:
+        with self._lock:
+            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            if state is None:
+                return
+            state.inactive_skip = False
+            state.inactive_skip_reason = ""
+            state.inactive_skip_at = ""
+
     def list_tracked_gitcode_pr_numbers(
         self,
         gitcode_owner: str,
@@ -594,6 +633,8 @@ class StateStore:
                 if not key.startswith(prefix):
                     continue
                 if not include_cleaned and state.cleaned_up:
+                    continue
+                if state.inactive_skip:
                     continue
                 try:
                     numbers.append(int(key.rsplit("#", 1)[-1]))

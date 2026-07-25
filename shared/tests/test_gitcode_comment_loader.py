@@ -33,6 +33,67 @@ def test_list_merge_request_comments_skips_issues_when_disabled() -> None:
     client.issues.list_comments.assert_not_called()
 
 
+def test_list_merge_request_comments_keeps_only_newest_when_max_comments_set() -> None:
+    client = MagicMock()
+    client.base_url = "https://api.gitcode.com/api/v5"
+    client.request.return_value = [
+        {"id": 1, "body": "old", "created_at": "2026-01-01T00:00:00Z", "user": {"login": "a"}},
+        {"id": 2, "body": "mid", "created_at": "2026-01-02T00:00:00Z", "user": {"login": "a"}},
+        {"id": 3, "body": "new", "created_at": "2026-01-03T00:00:00Z", "user": {"login": "a"}},
+    ]
+
+    comments = list_merge_request_comments(
+        client,
+        owner="org",
+        repo="mirror",
+        mr_number=1,
+        include_issue_comments=False,
+        max_comments=2,
+    )
+    assert [c.comment_id for c in comments] == ["3", "2"]
+
+
+def test_list_merge_request_comments_limits_discussion_pages_when_max_comments_set() -> None:
+    client = MagicMock()
+    client.base_url = "https://api.gitcode.com/api/v5"
+    discussion_calls = {"n": 0}
+
+    def request(method, path, params=None):  # noqa: ANN001
+        if "discussions" in str(path):
+            discussion_calls["n"] += 1
+            # Would paginate forever if end_id kept advancing without a page cap.
+            return {
+                "data": [
+                    {
+                        "id": "d1",
+                        "notes": [
+                            {
+                                "id": 101,
+                                "body": "note",
+                                "created_at": "2026-01-03T00:00:00Z",
+                                "author": {"username": "alice"},
+                            }
+                        ],
+                    }
+                ],
+                "end_id": "next-page",
+            }
+        return []
+
+    client.request.side_effect = request
+
+    comments = list_merge_request_comments(
+        client,
+        owner="org",
+        repo="mirror",
+        mr_number=1,
+        include_issue_comments=False,
+        max_comments=10,
+    )
+    assert discussion_calls["n"] == 1
+    assert any(c.comment_id == "101" for c in comments)
+
+
 def test_list_merge_request_comments_soft_fails_issue_429() -> None:
     client = MagicMock()
     client.issues.list_comments.side_effect = Exception(
