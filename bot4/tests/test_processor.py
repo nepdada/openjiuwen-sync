@@ -516,6 +516,108 @@ def test_processor_edit_same_sha_updates_title_body(tmp_path: Path) -> None:
     assert store.has_delivery("d-edit") is True
 
 
+def test_processor_update_same_sha_syncs_title_body(tmp_path: Path) -> None:
+    """GitCode description edits often arrive as action=update, not edited."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=77,
+        github_branch="sync/pr-9",
+    )
+    body = f"updated body text\n\n{meta}"
+    store.upsert_mapping(
+        __import__("bot4_pr_sync.state", fromlist=["PrMapping"]).PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=9,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=77,
+            github_branch="sync/pr-9",
+            head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    )
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=body, title="Hello")
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    action = processor.process(
+        _event(
+            action="update",
+            title="Hello",
+            description=body,
+            delivery_id="d-update-body",
+        )
+    )
+    assert action == "updated"
+    github.create_pull_request.assert_not_called()
+    github.update_pull_request.assert_called_once()
+    assert "updated body text" in github.update_pull_request.call_args.kwargs["body"]
+
+
+def test_processor_update_strips_gitcode_fence_preserves_github_fence(
+    tmp_path: Path,
+) -> None:
+    from shared.issue_links import NEUTRAL_FENCE_MARKERS, render_related_issues_block
+
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=77,
+        github_branch="sync/pr-9",
+    )
+    gc_fence = render_related_issues_block(
+        side="gitcode",
+        pairs=[(42, 18)],
+        gitcode_owner="openJiuwen",
+        gitcode_repo="test-sync",
+    )
+    gh_fence = render_related_issues_block(side="github", pairs=[(42, 18)])
+    body = f"human edit\n\n{gc_fence}\n\n{meta}"
+    store.upsert_mapping(
+        __import__("bot4_pr_sync.state", fromlist=["PrMapping"]).PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=9,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=77,
+            github_branch="sync/pr-9",
+            head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    )
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=body, title="Hello")
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    github.get_pull_request.return_value = {
+        "body": f"previous github body\n\n{gh_fence}\n\n{meta}"
+    }
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    action = processor.process(
+        _event(
+            action="update",
+            title="Hello",
+            description=body,
+            delivery_id="d-fence",
+        )
+    )
+    assert action == "updated"
+    out = github.update_pull_request.call_args.kwargs["body"]
+    assert "human edit" in out
+    assert "[#18](https://gitcode.com/openJiuwen/test-sync/issues/18)" not in out
+    assert "Fixes #42" in out
+    assert out.count(NEUTRAL_FENCE_MARKERS.start) == 1
+    assert "bot4-pr-sync-meta" in out
+
+
 def test_processor_create_rewrites_gitcode_issue_links(
     tmp_path: Path, monkeypatch
 ) -> None:

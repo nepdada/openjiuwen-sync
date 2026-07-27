@@ -32,6 +32,9 @@ DEFAULT_BOT3_STATE_FILES = (
     "/data/bot3/bot3-issue-state.json",
     "/data/bot3/state.json",
 )
+DEFAULT_BOT4_STATE_FILES = (
+    "/data/bot4/bot4-pr-state.json",
+)
 DEFAULT_GITHUB_WEBHOOK_SECRET_FILES = (
     "/secrets/github-webhook/secret",
     "/opt/prowx-secrets/github-webhook-secret",
@@ -70,6 +73,8 @@ class Bot1Config:
     github_app: Optional[GitHubAppCredentials] = None
     # Read-only Bot3 issue mapping state (optional; enables MR↔issue link sync).
     bot3_state_file: Optional[Path] = None
+    # Read-only Bot4 PR mapping state (optional; rewrite Bot4-synced PR refs).
+    bot4_state_file: Optional[Path] = None
 
     @property
     def uses_github_app(self) -> bool:
@@ -158,6 +163,14 @@ def _resolve_bot3_state_file() -> Optional[Path]:
     if explicit:
         return Path(explicit)
     found = first_existing_file(DEFAULT_BOT3_STATE_FILES)
+    return Path(found) if found else None
+
+
+def _resolve_bot4_state_file() -> Optional[Path]:
+    explicit = os.getenv("BOT4_STATE_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    found = first_existing_file(DEFAULT_BOT4_STATE_FILES)
     return Path(found) if found else None
 
 
@@ -262,4 +275,5 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         ),
         github_app=github_app,
         bot3_state_file=_resolve_bot3_state_file(),
+        bot4_state_file=_resolve_bot4_state_file(),
     )

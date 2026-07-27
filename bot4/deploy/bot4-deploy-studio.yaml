@@ -154,7 +154,8 @@ spec:
             optional: true
         - name: gitcode-token
           secret:
-            secretName: bot0-gitcode-token
+            # From host file /opt/prowx-secrets/bot4-gitcode-token (not bot0's token).
+            secretName: bot4-gitcode-token
             optional: true
         - name: prow-config
           configMap:

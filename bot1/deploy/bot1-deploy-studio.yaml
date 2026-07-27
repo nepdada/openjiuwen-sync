@@ -37,6 +37,8 @@ spec:
               value: /data/bot1
             - name: BOT3_STATE_FILE
               value: /data/bot3/bot3-issue-state.json
+            - name: BOT4_STATE_FILE
+              value: /data/bot4/bot4-pr-state.json
             - name: GITHUB_TOKEN_FILE
               value: /secrets/github-token/token
             - name: GITCODE_TOKEN_FILE
@@ -86,6 +88,9 @@ spec:
             - name: bot3-state
               mountPath: /data/bot3
               readOnly: true
+            - name: bot4-state
+              mountPath: /data/bot4
+              readOnly: true
             - name: github-token
               mountPath: /secrets/github-token
               readOnly: true
@@ -128,6 +133,9 @@ spec:
         - name: bot3-state
           persistentVolumeClaim:
             claimName: bot3-data
+        - name: bot4-state
+          persistentVolumeClaim:
+            claimName: bot4-data
         - name: github-token
           secret:
             secretName: bot1-github-token

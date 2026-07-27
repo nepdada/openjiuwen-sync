@@ -31,10 +31,13 @@ from bot4_pr_sync.mr_details import GitCodeMrDetails, parse_mr_details, resolve_
 from bot4_pr_sync.state import PrMapping, StateStore
 from shared.config import MirrorTarget
 from shared.github_native_export import prepend_gitcode_pr_source_line
+from shared.issue_links import preserve_related_issues_block, strip_related_issues_block
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
-_TITLE_BODY_EDIT_ACTIONS = frozenset({"edit", "edited"})
+# GitCode fires description/title-only changes as update/updated more often than
+# edit/edited; both must refresh GitHub title/body when the SHA is unchanged.
+_TITLE_BODY_EDIT_ACTIONS = frozenset({"edit", "edited", "update", "updated"})
 
 
 @dataclass(frozen=True)
@@ -211,7 +214,22 @@ class PrSyncProcessor:
             if existing_pr:
                 github_pr = existing_pr
                 meta_fields["github_pr"] = str(github_pr)
-                body = upsert_bot4_meta(visible_body, fields=meta_fields)
+                previous_body = ""
+                try:
+                    previous_body = str(
+                        self._github.get_pull_request(github_repo, github_pr).get("body")
+                        or ""
+                    )
+                except Exception as exc:  # noqa: BLE001 - still sync body without fence
+                    log(
+                        "bot4",
+                        f"fetch github body before update failed "
+                        f"{github_repo}#{github_pr}: {exc}",
+                    )
+                body = upsert_bot4_meta(
+                    preserve_related_issues_block(visible_body, previous_body),
+                    fields=meta_fields,
+                )
                 self._github.update_pull_request(
                     github_repo,
                     github_pr,
@@ -592,8 +610,9 @@ class PrSyncProcessor:
         web_url: str = "",
         gitcode_repo_full: str = "",
     ) -> str:
-        """Strip meta, rewrite links, then prepend visible GitCode source line."""
+        """Strip meta + related-issues fence, rewrite links, prepend source line."""
         visible = strip_bot4_meta(description)
+        visible = strip_related_issues_block(visible)
         rewritten = rewrite_gitcode_mr_body_for_github(
             visible,
             github_repo=github_repo,
@@ -640,7 +659,21 @@ class PrSyncProcessor:
             "github_pr": str(github_pr),
             "github_branch": branch,
         }
-        body = upsert_bot4_meta(visible_body, fields=meta_fields)
+        previous_body = ""
+        try:
+            previous_body = str(
+                self._github.get_pull_request(github_repo, github_pr).get("body") or ""
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot4",
+                f"fetch github body before title/body sync failed "
+                f"{github_repo}#{github_pr}: {exc}",
+            )
+        body = upsert_bot4_meta(
+            preserve_related_issues_block(visible_body, previous_body),
+            fields=meta_fields,
+        )
         try:
             self._github.update_pull_request(
                 github_repo,

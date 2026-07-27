@@ -143,6 +143,19 @@ def test_bot3_state_file_from_env(tmp_path: Path, monkeypatch) -> None:
     assert config.bot3_state_file == state
 
 
+def test_bot4_state_file_from_env(tmp_path: Path, monkeypatch) -> None:
+    state = tmp_path / "bot4-pr-state.json"
+    monkeypatch.setenv("GITHUB_TOKEN", "gh")
+    monkeypatch.setenv("GITCODE_ACCESS_TOKEN", "gc")
+    monkeypatch.setenv("GITCODE_OWNER", "org")
+    monkeypatch.setenv("GITCODE_REPO", "repo")
+    monkeypatch.setenv("BOT4_STATE_FILE", str(state))
+
+    config = load_config(env_dir=tmp_path)
+
+    assert config.bot4_state_file == state
+
+
 def test_load_config_prefers_github_app_over_pat(tmp_path: Path, monkeypatch) -> None:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa

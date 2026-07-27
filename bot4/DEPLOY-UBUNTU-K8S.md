@@ -62,8 +62,19 @@ kubectl -n prow create configmap bot4-studio-env \
 - `bot4-studio-github-app`：`app-id` / `installation-id` / `account` / `private-key.pem`
 - `github-fork-token`：`token`
 - `bot0-webhook`：`secret`（GitCode）
-- `bot0-gitcode-token`：`token`（或等价 GitCode PAT secret）
+- `bot4-gitcode-token`：`token`（主机文件 `/opt/prowx-secrets/bot4-gitcode-token`）
 
+创建 / 更新 GitCode token Secret：
+
+```bash
+# 先把 PAT 写到主机文件（若还没有）
+# sudo nano /opt/prowx-secrets/bot4-gitcode-token
+# sudo chmod 600 /opt/prowx-secrets/bot4-gitcode-token
+
+kubectl -n prow create secret generic bot4-gitcode-token \
+  --from-file=token=/opt/prowx-secrets/bot4-gitcode-token \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
 1. 构建并导入镜像：
 
 ```bash
