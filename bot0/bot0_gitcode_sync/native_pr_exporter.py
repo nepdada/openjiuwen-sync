@@ -28,7 +28,10 @@ from bot0_gitcode_sync.github_fork_repo import (
 from bot0_gitcode_sync.naming import export_pr_title
 from bot0_gitcode_sync.models.events import MergeEvent
 from bot0_gitcode_sync.state.store import NativeExportRecord, StateStore
-from shared.github_native_export import NATIVE_EXPORT_PR_MARKER
+from shared.github_native_export import (
+    NATIVE_EXPORT_PR_MARKER,
+    prepend_gitcode_pr_source_line,
+)
 from shared.config import MirrorTarget
 from shared.logging.console import log
 from shared.retry import is_transient_github_error, retry_call
@@ -240,10 +243,14 @@ def build_github_pr_title(mr: GitCodeMrDetails, *, gitcode_repo: str = "") -> st
 
 
 def build_github_pr_body(mr: GitCodeMrDetails, *, github_fork_repo: str = "") -> str:
-    description = (mr.description or "").strip()
-    if description:
-        return f"{NATIVE_EXPORT_PR_MARKER}\n\n{description}"
-    return NATIVE_EXPORT_PR_MARKER
+    """Build GitHub PR body with native-export marker + visible GitCode source #."""
+    attributed = prepend_gitcode_pr_source_line(
+        mr.description,
+        gitcode_mr=mr.merge_request_id,
+        title=mr.title,
+        web_url=mr.web_url,
+    )
+    return f"{NATIVE_EXPORT_PR_MARKER}\n\n{attributed}"
 
 
 class NativePrExporter:

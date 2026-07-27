@@ -30,6 +30,7 @@ from bot4_pr_sync.mirror import resolve_github_repo
 from bot4_pr_sync.mr_details import GitCodeMrDetails, parse_mr_details, resolve_fetch_spec
 from bot4_pr_sync.state import PrMapping, StateStore
 from shared.config import MirrorTarget
+from shared.github_native_export import prepend_gitcode_pr_source_line
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
@@ -189,7 +190,14 @@ class PrSyncProcessor:
             mr=mr,
         )
 
-        visible_body = self._github_visible_body(mr.description, github_repo=github_repo)
+        visible_body = self._github_visible_body(
+            mr.description,
+            github_repo=github_repo,
+            gitcode_mr=mr.merge_request_id,
+            title=mr.title,
+            web_url=mr.web_url,
+            gitcode_repo_full=event.gitcode_repo_full,
+        )
         meta_fields = {
             "schema_version": "1",
             "source": "gitcode",
@@ -574,14 +582,35 @@ class PrSyncProcessor:
         # Do not reuse closed/merged PRs — create a fresh one instead.
         return None
 
-    def _github_visible_body(self, description: str, *, github_repo: str) -> str:
-        """Strip Bot4 meta, then rewrite/neutralize issue/PR links for GitHub."""
+    def _github_visible_body(
+        self,
+        description: str,
+        *,
+        github_repo: str,
+        gitcode_mr: int,
+        title: str = "",
+        web_url: str = "",
+        gitcode_repo_full: str = "",
+    ) -> str:
+        """Strip meta, rewrite links, then prepend visible GitCode source line."""
         visible = strip_bot4_meta(description)
-        return rewrite_gitcode_mr_body_for_github(
+        rewritten = rewrite_gitcode_mr_body_for_github(
             visible,
             github_repo=github_repo,
             bot3_state_file=self._config.bot3_state_file,
             store=self._store,
+        )
+        source_url = (web_url or "").strip() or (
+            f"https://gitcode.com/{gitcode_repo_full}"
+            f"/merge_requests/{int(gitcode_mr)}"
+            if gitcode_repo_full
+            else ""
+        )
+        return prepend_gitcode_pr_source_line(
+            rewritten,
+            gitcode_mr=gitcode_mr,
+            title=title,
+            web_url=source_url,
         )
 
     def _sync_title_body_only(
@@ -594,7 +623,14 @@ class PrSyncProcessor:
         branch: str,
     ) -> ProcessResult:
         """Same-SHA edit: patch GitHub title/body without pushing commits."""
-        visible_body = self._github_visible_body(mr.description, github_repo=github_repo)
+        visible_body = self._github_visible_body(
+            mr.description,
+            github_repo=github_repo,
+            gitcode_mr=mr.merge_request_id,
+            title=mr.title,
+            web_url=mr.web_url,
+            gitcode_repo_full=event.gitcode_repo_full,
+        )
         meta_fields = {
             "schema_version": "1",
             "source": "gitcode",
