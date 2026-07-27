@@ -66,10 +66,25 @@ class GitHubWritebackService:
     ) -> list[str]:
         if stale or payload.status == CIStatus.UNKNOWN:
             return []
+
+        # Terminal statuses are mutually exclusive on GitHub (and drop ci-running).
+        # Running clears both terminals so a re-triggered pipeline shows in progress.
+        if payload.status == CIStatus.RUNNING:
+            for obsolete in (CIStatus.SUCCESSFUL, CIStatus.FAILED):
+                self._client.remove_label(
+                    payload.github_repo,
+                    payload.github_pr,
+                    obsolete.value,
+                )
+            return self._client.add_labels(
+                payload.github_repo,
+                payload.github_pr,
+                [CIStatus.RUNNING.value],
+            )
+
         if not payload.status.is_terminal:
             return []
 
-        # Terminal statuses are mutually exclusive on GitHub (and drop ci-running).
         opposite = (
             CIStatus.FAILED
             if payload.status == CIStatus.SUCCESSFUL

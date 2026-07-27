@@ -59,6 +59,7 @@ class CIResultProcessor:
         self._github_app_auth: Optional[GitHubAppAuth] = None
         self._gitcode_clients: dict[tuple[str, str], GitCode] = {}
         self._gitcode_branch_clients: dict[tuple[str, str], GitCode] = {}
+        self._gitcode_ci_pipeline_clients: dict[tuple[str, str], GitCode] = {}
         self._owns_gitcode = gitcode_client is None
         self._owns_github = github_client is None
         self._issue_index = Bot3IssueIndex(config.bot3_state_file)
@@ -82,6 +83,9 @@ class CIResultProcessor:
                 client.close()
             self._gitcode_clients.clear()
             self._gitcode_branch_clients.clear()
+        for client in self._gitcode_ci_pipeline_clients.values():
+            client.close()
+        self._gitcode_ci_pipeline_clients.clear()
         if self._gitcode is not None:
             self._gitcode.close()
 
@@ -102,6 +106,37 @@ class CIResultProcessor:
                 repo=target.gitcode_repo,
             )
         return self._gitcode_clients[key]
+
+    def _get_gitcode_ci_pipeline(self, target: MirrorTarget) -> Optional[GitCode]:
+        token = (self._config.ci_pipeline_token or "").strip()
+        if not token:
+            return None
+        key = (target.gitcode_owner, target.gitcode_repo)
+        if key not in self._gitcode_ci_pipeline_clients:
+            self._gitcode_ci_pipeline_clients[key] = GitCode(
+                api_key=token,
+                owner=target.gitcode_owner,
+                repo=target.gitcode_repo,
+            )
+        return self._gitcode_ci_pipeline_clients[key]
+
+    def _gitcode_writeback_for(self, target: MirrorTarget, *, github_repo: str = "") -> GitCodeWritebackService:
+        gitcode = self._get_gitcode(target)
+        return GitCodeWritebackService(
+            gitcode,
+            reply_poster=make_discussion_reply_poster(
+                gitcode,
+                max_discussion_pages=(
+                    1 if self._config.max_comments_per_pr > 0 else 0
+                ),
+            ),
+            issue_index=self._issue_index,
+            pr_index=self._pr_index,
+            bot4_pr_index=self._bot4_pr_index,
+            bot4_meta_resolver=self._bot4_meta_resolver,
+            github_repo=github_repo,
+            ci_pipeline_client=self._get_gitcode_ci_pipeline(target),
+        )
 
     def _get_gitcode_branch(self, target: MirrorTarget) -> GitCode:
         if not target.uses_external_branch_repo:
@@ -639,10 +674,11 @@ class CIResultProcessor:
         for ci in snapshot.ci_results:
             outcomes.append(self._process_ci_result(snapshot, ci, sync_key))
 
-        if not snapshot.ci_results:
-            label_outcome = self._maybe_sync_labels(snapshot, sync_key)
-            if label_outcome is not None:
-                outcomes.append(label_outcome)
+        # Label sync is independent of CI comments: GitCode may flip to
+        # ci-running (or terminal) while comments are already synced.
+        label_outcome = self._maybe_sync_labels(snapshot, sync_key)
+        if label_outcome is not None:
+            outcomes.append(label_outcome)
 
         if self._config.enable_github_comment_sync:
             outcomes.extend(self._reverse_sync_snapshot(snapshot))
@@ -669,20 +705,8 @@ class CIResultProcessor:
 
     def _reverse_sync_snapshot(self, snapshot: MirrorPRSnapshot) -> list[ProcessOutcome]:
         target = self._resolve_target(snapshot)
-        gitcode = self._get_gitcode(target)
-        writeback = GitCodeWritebackService(
-            gitcode,
-            reply_poster=make_discussion_reply_poster(
-                gitcode,
-                max_discussion_pages=(
-                    1 if self._config.max_comments_per_pr > 0 else 0
-                ),
-            ),
-            issue_index=self._issue_index,
-            pr_index=self._pr_index,
-            bot4_pr_index=self._bot4_pr_index,
-            bot4_meta_resolver=self._bot4_meta_resolver,
-            github_repo=snapshot.metadata.github_repo,
+        writeback = self._gitcode_writeback_for(
+            target, github_repo=snapshot.metadata.github_repo
         )
         sync = ReverseCommentSync(
             self._store,
@@ -730,7 +754,10 @@ class CIResultProcessor:
     ) -> Optional[ProcessOutcome]:
         meta = snapshot.metadata
         status = resolve_ci_status(labels=snapshot.labels)
-        if not status.is_terminal:
+        if status == CIStatus.UNKNOWN:
+            return None
+        # Sync terminal results and ci-running (re-triggered pipelines).
+        if not (status.is_terminal or status == CIStatus.RUNNING):
             return None
 
         label_tuple = tuple(
@@ -763,7 +790,8 @@ class CIResultProcessor:
             reason="label_sync",
         )
         if validation.stale:
-            return outcome
+            # Stale head: never flip GitHub CI labels from this pass.
+            return None
 
         svc = GitHubWritebackService(
             self._get_github(),

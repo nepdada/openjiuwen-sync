@@ -52,15 +52,16 @@ def format_github_to_gitcode_comment(
     comments still show the author line and body.
 
     Command-only bodies (``/lgtm``, ``ci-pipeline``, …) are posted **bare** —
-    no attribution line and no reverse marker — so GitCode-side bots can parse
-    them. Forward denylist blocks those same bodies from syncing back to GitHub.
+    no attribution line, no reverse marker, and no trailing newline — so
+    GitCode-side bots can parse them with exact string match. Forward denylist
+    blocks those same bodies from syncing back to GitHub.
 
     Mapped GitHub ``#N`` refs become GitCode links (Bot3 issue first, then
     Bot1/Bot4 PR→MR, then bot4-pr-sync-meta on the PR body); unmapped refs stay
     unchanged.
     """
     if is_command_only_comment(body):
-        return (body or "").rstrip() + "\n"
+        return (body or "").rstrip()
 
     login = (author or "").strip() or "unknown"
     text = rewrite_github_issue_refs(

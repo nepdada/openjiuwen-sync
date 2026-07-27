@@ -69,6 +69,9 @@ class Bot2Config:
     # Positive: keep only the newest N GitCode/GitHub comments (and reviews)
     # per PR; also bounds discussion pagination to 1 page. 0: unlimited.
     max_comments_per_pr: int = 10
+    # Optional token used only when reverse-posting bare ``ci-pipeline`` to GitCode.
+    # Env: ``CI-PIPELINE-TOKEN`` (or ``CI_PIPELINE_TOKEN`` / ``CI_PIPELINE_TOKEN_FILE``).
+    ci_pipeline_token: str = ""
 
     @property
     def dedup_file(self) -> Path:
@@ -220,6 +223,12 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
         part.strip() for part in bot_logins_raw.split(",") if part.strip()
     )
 
+    ci_pipeline_token = (
+        os.getenv("CI-PIPELINE-TOKEN", "").strip()
+        or os.getenv("CI_PIPELINE_TOKEN", "").strip()
+        or read_token_file(os.getenv("CI_PIPELINE_TOKEN_FILE", "").strip())
+    )
+
     return Bot2Config(
         github_token=github_token,
         gitcode_token=gitcode_token,
@@ -248,4 +257,5 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
         github_bot_logins=github_bot_logins,
         github_app=github_app,
         max_comments_per_pr=max(0, int(os.getenv("BOT2_MAX_COMMENTS_PER_PR", "10"))),
+        ci_pipeline_token=ci_pipeline_token,
     )

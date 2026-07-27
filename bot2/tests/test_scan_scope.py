@@ -121,3 +121,26 @@ base_branch: main
 
     assert numbers == [7]
     client.pulls.list.assert_not_called()
+
+
+def test_list_labels_prefers_list_labels_api_over_stale_pull_embed() -> None:
+    """pulls.get often embeds a stale/partial label set; CI flips must use list_labels."""
+    target = MirrorTarget("openJiuwen", "test-sync")
+    client = MagicMock()
+    client.pulls.list_labels.return_value = [
+        {"name": "stat/needs-squash"},
+        {"name": "openJiuwen-cla/yes"},
+        {"name": "ci-running"},
+    ]
+    pull = {
+        "labels": [
+            {"name": "stat/needs-squash"},
+            {"name": "openJiuwen-cla/yes"},
+            {"name": "ci-successful"},
+        ]
+    }
+    scanner = GitCodeScanner(client, target)
+    names = scanner._list_labels(75, pull=pull, fetch_remote=True)  # noqa: SLF001
+    assert "ci-running" in names
+    assert "ci-successful" not in names
+    client.pulls.list_labels.assert_called_once()

@@ -67,3 +67,52 @@ def test_create_pr_comment_supports_in_reply_to() -> None:
         assert post.call_args.kwargs["json"] == {"body": "reply body", "in_reply_to": 12345}
     finally:
         client.close()
+
+
+def test_list_issue_comments_newest_limit_keeps_latest_when_api_is_ascending() -> None:
+    """GitHub issue-comment list ignores sort/direction and returns oldest-first.
+
+    newest_limit must still return the newest N, not the first N of the asc stream.
+    """
+    client = GitHubWritebackClient("token")
+    all_comments = [
+        {"id": i, "created_at": f"2026-01-{i:02d}T00:00:00Z", "body": f"c{i}"}
+        for i in range(1, 15)
+    ]
+
+    def fake_get(path: str, params=None):  # noqa: ANN001
+        assert "issues/83/comments" in path
+        page = int((params or {}).get("page") or 1)
+        per_page = int((params or {}).get("per_page") or 100)
+        start = (page - 1) * per_page
+        batch = all_comments[start : start + per_page]
+        request = httpx.Request("GET", f"https://api.github.com{path}")
+        return httpx.Response(200, json=batch, request=request)
+
+    try:
+        with patch.object(client._http, "get", side_effect=fake_get):
+            got = client.list_issue_comments("acme/demo", 83, newest_limit=10)
+        assert [item["id"] for item in got] == list(range(5, 15))
+    finally:
+        client.close()
+
+
+def test_list_issue_comments_newest_limit_paginates_ascending_pages() -> None:
+    client = GitHubWritebackClient("token")
+    pages = {
+        1: [{"id": i} for i in range(1, 101)],
+        2: [{"id": i} for i in range(101, 106)],
+    }
+
+    def fake_get(path: str, params=None):  # noqa: ANN001
+        page = int((params or {}).get("page") or 1)
+        request = httpx.Request("GET", f"https://api.github.com{path}")
+        return httpx.Response(200, json=pages.get(page, []), request=request)
+
+    try:
+        with patch.object(client._http, "get", side_effect=fake_get) as get:
+            got = client.list_issue_comments("acme/demo", 1, newest_limit=3)
+        assert [item["id"] for item in got] == [103, 104, 105]
+        assert get.call_count == 2
+    finally:
+        client.close()

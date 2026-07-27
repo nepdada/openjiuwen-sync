@@ -13,6 +13,7 @@ from bot2_ci_writeback.writeback.gitcode_discussion_reply import (
     resolve_note_id_for_comment_ref,
 )
 from bot2_ci_writeback.writeback.github_comment_format import format_github_to_gitcode_comment
+from shared.gitcode_comments.rules import is_bare_ci_pipeline_comment
 from shared.logging.console import log
 
 ReplyPoster = Callable[[str, str, int, str, str], str]
@@ -84,14 +85,22 @@ class GitCodeWritebackService:
         bot4_pr_index: Optional[Bot4PrIndex] = None,
         bot4_meta_resolver: Optional[Bot4MetaPrResolver] = None,
         github_repo: str = "",
+        ci_pipeline_client: Optional[GitCodeCommentClient] = None,
     ) -> None:
         self._client = client
+        self._ci_pipeline_client = ci_pipeline_client
         self._reply_poster = reply_poster
         self._issue_index = issue_index
         self._pr_index = pr_index
         self._bot4_pr_index = bot4_pr_index
         self._bot4_meta_resolver = bot4_meta_resolver
         self._github_repo = (github_repo or "").strip()
+
+    def _client_for_body(self, body: str) -> GitCodeCommentClient:
+        if self._ci_pipeline_client is not None and is_bare_ci_pipeline_comment(body):
+            log("bot2", "gitcode create_comment using CI-PIPELINE-TOKEN for bare ci-pipeline")
+            return self._ci_pipeline_client
+        return self._client
 
     def _build_body(
         self,
@@ -147,7 +156,7 @@ class GitCodeWritebackService:
         path: Optional[str] = None,
         position: Optional[int] = None,
     ) -> str:
-        created = self._client.pulls.create_comment(
+        created = self._client_for_body(body).pulls.create_comment(
             number=gitcode_pr,
             body=body,
             owner=gitcode_owner,

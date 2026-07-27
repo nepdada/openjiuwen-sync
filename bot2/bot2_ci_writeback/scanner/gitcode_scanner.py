@@ -495,9 +495,7 @@ class GitCodeScanner:
                 ci_result=None,
             )
 
-        labels = self._list_labels(int(number), pull=pull, fetch_remote=False)
-        if not labels:
-            labels = self._list_labels(int(number), pull=pull, fetch_remote=True)
+        labels = self._list_labels(int(number), pull=pull, fetch_remote=True)
 
         if require_ci_signal and not has_ci_signal(labels):
             return None
@@ -536,6 +534,13 @@ class GitCodeScanner:
         )
 
     def _list_labels(self, pr_number: int, *, pull: object | None = None, fetch_remote: bool = True) -> list[str]:
+        """Return PR labels, preferring ``pulls.list_labels`` when requested.
+
+        ``pulls.get`` often embeds a stale or partial label list (e.g. still
+        showing ``ci-successful`` after CI flipped to ``ci-running``). When
+        ``fetch_remote`` is true we treat the dedicated labels API as source of
+        truth and only fall back to the pull embed if that call fails/empty.
+        """
         names: list[str] = []
         seen: set[str] = set()
 
@@ -548,24 +553,20 @@ class GitCodeScanner:
                     seen.add(name)
                     names.append(name)
 
-        if pull is not None:
+        if fetch_remote:
+            try:
+                pull_labels = self._client.pulls.list_labels(
+                    number=pr_number,
+                    owner=self._target.gitcode_owner,
+                    repo=self._target.gitcode_repo,
+                )
+                add_raw(pull_labels)
+            except Exception as exc:
+                log("bot2", f"gitcode PR #{pr_number} pulls.list_labels failed: {exc}")
+
+        if not names and pull is not None:
             add_raw(labels_from_pull(pull))
             add_raw(getattr(pull, "labels", None))
-
-        if names or not fetch_remote:
-            if names:
-                log("bot2", f"gitcode PR #{pr_number} labels: {names}")
-            return names
-
-        try:
-            pull_labels = self._client.pulls.list_labels(
-                number=pr_number,
-                owner=self._target.gitcode_owner,
-                repo=self._target.gitcode_repo,
-            )
-            add_raw(pull_labels)
-        except Exception as exc:
-            log("bot2", f"gitcode PR #{pr_number} pulls.list_labels failed: {exc}")
 
         if names:
             log("bot2", f"gitcode PR #{pr_number} labels: {names}")

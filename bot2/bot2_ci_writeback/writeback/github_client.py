@@ -312,29 +312,28 @@ class GitHubWritebackClient:
         *,
         newest_limit: int = 0,
     ) -> list[dict[str, Any]]:
+        """List comments with optional newest-N cap.
+
+        GitHub's issue/PR comment list endpoints ignore ``sort`` / ``direction``
+        and always return oldest-first. When ``newest_limit`` is set we paginate
+        the full ascending stream and keep only the trailing (newest) items.
+        """
         results: list[dict[str, Any]] = []
         page = 1
         limit = max(0, int(newest_limit))
         while True:
             params: dict[str, Any] = {"per_page": 100, "page": page}
-            if limit > 0:
-                params["sort"] = "created"
-                params["direction"] = "desc"
-                params["per_page"] = min(100, limit)
             response = self._http.get(path, params=params)
             response.raise_for_status()
             batch = response.json()
             if not isinstance(batch, list) or not batch:
                 break
             results.extend(item for item in batch if isinstance(item, dict))
-            if limit > 0:
-                if len(results) >= limit:
-                    return results[:limit]
-                if len(batch) < params["per_page"]:
-                    break
-            elif len(batch) < 100:
+            if len(batch) < 100:
                 break
             page += 1
+        if limit > 0 and len(results) > limit:
+            return results[-limit:]
         return results
 
     def list_issue_comments(

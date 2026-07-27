@@ -157,6 +157,7 @@ def test_incremental_comment_sync(tmp_path) -> None:
     github.is_pr_open.return_value = True
 
     snap = _snapshot(CIStatus.SUCCESSFUL, comment_id="100")
+    snap.labels = [CIStatus.FAILED.value]
     snap.ci_results.append(
         CIResult(
             status=CIStatus.FAILED,
@@ -171,8 +172,9 @@ def test_incremental_comment_sync(tmp_path) -> None:
         with CIResultProcessor(config, store, github_client=github) as processor:
             outcomes = processor.process_snapshot(snap)
 
-    assert len(outcomes) == 2
-    assert all(item.writeback_ok for item in outcomes)
+    comment_outcomes = [o for o in outcomes if o.reason != "label_sync"]
+    assert len(comment_outcomes) == 2
+    assert all(item.writeback_ok for item in comment_outcomes)
     synced = store.get_synced_comment_ids("org/mirror#10")
     assert synced == {"100", "101"}
 
@@ -475,3 +477,38 @@ def test_deferred_cleanup_marks_cleaned_when_branch_delete_forbidden(tmp_path) -
     gitcode.pulls.update.assert_not_called()
     sync_key = StateStore.gitcode_pr_key("org", "mirror", closed.gitcode_pr_number)
     assert store.is_cleaned_up(sync_key)
+
+
+def test_process_snapshot_syncs_running_label_even_with_synced_ci_comments(tmp_path) -> None:
+    """GitCode ci-running must reach GitHub even when CI comments are already synced."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+    store.mark_comment_synced(sync_key, "99")
+
+    snapshot = _snapshot(CIStatus.RUNNING, comment_id="99")
+    # Labels say running; comment may still carry an older status in fixtures.
+    snapshot.labels = ["ci-running", "stat/needs-squash"]
+    snapshot.ci_results[0] = replace(
+        snapshot.ci_results[0],
+        status=CIStatus.RUNNING,
+        labels=("ci-running",),
+    )
+    snapshot.ci_result = snapshot.ci_results[0]
+
+    github = MagicMock()
+    github.current_head_sha.return_value = snapshot.metadata.head_sha
+    github.is_pr_open.return_value = True
+    github.add_labels.return_value = ["ci-running"]
+
+    with CIResultProcessor(config, store, github_client=github) as processor:
+        outcomes = processor.process_snapshot(snapshot)
+
+    reasons = [o.reason for o in outcomes]
+    assert "label_sync" in reasons
+    assert any(o.reason == "label_sync" and o.writeback_ok for o in outcomes)
+    github.add_labels.assert_called()
+    removed = [c.args[2] for c in github.remove_label.call_args_list]
+    assert CIStatus.SUCCESSFUL.value in removed
+    assert CIStatus.FAILED.value in removed
+    assert store.get_last_synced_labels(sync_key) == ("ci-running",)

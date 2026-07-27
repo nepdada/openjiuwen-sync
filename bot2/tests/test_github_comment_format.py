@@ -31,13 +31,17 @@ def test_format_does_not_look_like_markdown_reference_link() -> None:
 
 def test_format_command_only_is_bare_without_marker() -> None:
     bare = format_github_to_gitcode_comment(author="openjiuwenai", body="ci-pipeline")
-    assert bare == "ci-pipeline\n"
+    assert bare == "ci-pipeline"
     assert "on GitHub:" not in bare
     assert REVERSE_META_START not in bare
 
     slash = format_github_to_gitcode_comment(author="openjiuwenai", body="/lgtm")
-    assert slash == "/lgtm\n"
+    assert slash == "/lgtm"
     assert REVERSE_META_START not in slash
+
+    # Trailing whitespace/newlines from GitHub must not survive.
+    assert format_github_to_gitcode_comment(author="a", body="ci-pipeline\n") == "ci-pipeline"
+    assert format_github_to_gitcode_comment(author="a", body="/approve\n") == "/approve"
 
 
 def test_format_reply_fallback_and_location() -> None:

@@ -562,11 +562,7 @@ class WebhookServer:
         interval = self._reconcile_interval
         if interval <= 0:
             return
-        log("bot2", f"reconcile loop started interval={interval}s")
-        # Kick one full pass immediately on pod start so operators need not wait
-        # for the first interval (webhook traffic alone may be quiet after restart).
-        status = self._schedule_run_once(source="reconcile")
-        log("bot2", f"reconcile tick status={status}")
+        log("bot2", f"reconcile loop started interval={interval}s (wait before first tick)")
         while not self._stop.wait(interval):
             status = self._schedule_run_once(source="reconcile")
             log("bot2", f"reconcile tick status={status}")

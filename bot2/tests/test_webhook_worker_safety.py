@@ -120,7 +120,7 @@ def test_max_webhook_body_constant() -> None:
     assert MAX_WEBHOOK_BODY_BYTES == 2 * 1024 * 1024
 
 
-def test_reconcile_loop_runs_immediately_then_waits() -> None:
+def test_reconcile_loop_waits_before_first_tick() -> None:
     server = WebhookServer(
         processor_factory=MagicMock(),
         host="127.0.0.1",
@@ -128,17 +128,16 @@ def test_reconcile_loop_runs_immediately_then_waits() -> None:
         reconcile_interval_seconds=60,
     )
     ticks: list[str] = []
-    first = threading.Event()
 
     def schedule(*, source: str) -> str:
         ticks.append(source)
-        first.set()
-        server._stop.set()  # noqa: SLF001 — exit loop after immediate tick
         return "started"
 
     server._schedule_run_once = schedule  # noqa: SLF001
     thread = threading.Thread(target=server._run_reconcile_loop, daemon=True)  # noqa: SLF001
     thread.start()
-    assert first.wait(timeout=2), "expected an immediate reconcile tick on startup"
+    assert not server._stop.wait(0.2)  # noqa: SLF001 — still within first interval
+    assert ticks == [], "restart must not reconcile immediately"
+    server._stop.set()  # noqa: SLF001
     thread.join(timeout=2)
-    assert ticks == ["reconcile"]
+    assert ticks == []
