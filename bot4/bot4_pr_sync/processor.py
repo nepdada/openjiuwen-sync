@@ -9,6 +9,7 @@ from typing import Optional
 import httpx
 from gitcode_api import GitCode
 
+from bot4_pr_sync.body_rewrite import rewrite_gitcode_mr_body_for_github
 from bot4_pr_sync.config import Bot4Config
 from bot4_pr_sync.events import OpenPrEvent
 from bot4_pr_sync.filters import evaluate_sync_gate
@@ -30,8 +31,13 @@ from bot4_pr_sync.mr_details import GitCodeMrDetails, parse_mr_details, resolve_
 from bot4_pr_sync.state import PrMapping, StateStore
 from shared.config import MirrorTarget
 from shared.github_native_export import prepend_gitcode_pr_source_line
+from shared.issue_links import preserve_related_issues_block, strip_related_issues_block
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
+
+# GitCode fires description/title-only changes as update/updated more often than
+# edit/edited; both must refresh GitHub title/body when the SHA is unchanged.
+_TITLE_BODY_EDIT_ACTIONS = frozenset({"edit", "edited", "update", "updated"})
 
 
 @dataclass(frozen=True)
@@ -134,6 +140,14 @@ class PrSyncProcessor:
             and existing_meta.github_pr == cached.github_pr
             and existing_meta.github_branch == branch
         ):
+            if event.action in _TITLE_BODY_EDIT_ACTIONS:
+                return self._sync_title_body_only(
+                    event=event,
+                    mr=mr,
+                    github_repo=github_repo,
+                    github_pr=cached.github_pr,
+                    branch=branch,
+                )
             log(
                 "bot4",
                 f"skip {event.state_key}: already synced sha={head_sha[:7]} "
@@ -179,15 +193,13 @@ class PrSyncProcessor:
             mr=mr,
         )
 
-        web_url = (mr.web_url or "").strip() or (
-            f"https://gitcode.com/{event.gitcode_repo_full}"
-            f"/merge_requests/{mr.merge_request_id}"
-        )
-        visible_body = prepend_gitcode_pr_source_line(
-            strip_bot4_meta(mr.description),
+        visible_body = self._github_visible_body(
+            mr.description,
+            github_repo=github_repo,
             gitcode_mr=mr.merge_request_id,
             title=mr.title,
-            web_url=web_url,
+            web_url=mr.web_url,
+            gitcode_repo_full=event.gitcode_repo_full,
         )
         meta_fields = {
             "schema_version": "1",
@@ -202,7 +214,22 @@ class PrSyncProcessor:
             if existing_pr:
                 github_pr = existing_pr
                 meta_fields["github_pr"] = str(github_pr)
-                body = upsert_bot4_meta(visible_body, fields=meta_fields)
+                previous_body = ""
+                try:
+                    previous_body = str(
+                        self._github.get_pull_request(github_repo, github_pr).get("body")
+                        or ""
+                    )
+                except Exception as exc:  # noqa: BLE001 - still sync body without fence
+                    log(
+                        "bot4",
+                        f"fetch github body before update failed "
+                        f"{github_repo}#{github_pr}: {exc}",
+                    )
+                body = upsert_bot4_meta(
+                    preserve_related_issues_block(visible_body, previous_body),
+                    fields=meta_fields,
+                )
                 self._github.update_pull_request(
                     github_repo,
                     github_pr,
@@ -572,6 +599,108 @@ class PrSyncProcessor:
 
         # Do not reuse closed/merged PRs — create a fresh one instead.
         return None
+
+    def _github_visible_body(
+        self,
+        description: str,
+        *,
+        github_repo: str,
+        gitcode_mr: int,
+        title: str = "",
+        web_url: str = "",
+        gitcode_repo_full: str = "",
+    ) -> str:
+        """Strip meta + related-issues fence, rewrite links, prepend source line."""
+        visible = strip_bot4_meta(description)
+        visible = strip_related_issues_block(visible)
+        rewritten = rewrite_gitcode_mr_body_for_github(
+            visible,
+            github_repo=github_repo,
+            bot3_state_file=self._config.bot3_state_file,
+            store=self._store,
+        )
+        source_url = (web_url or "").strip() or (
+            f"https://gitcode.com/{gitcode_repo_full}"
+            f"/merge_requests/{int(gitcode_mr)}"
+            if gitcode_repo_full
+            else ""
+        )
+        return prepend_gitcode_pr_source_line(
+            rewritten,
+            gitcode_mr=gitcode_mr,
+            title=title,
+            web_url=source_url,
+        )
+
+    def _sync_title_body_only(
+        self,
+        *,
+        event: OpenPrEvent,
+        mr: GitCodeMrDetails,
+        github_repo: str,
+        github_pr: int,
+        branch: str,
+    ) -> ProcessResult:
+        """Same-SHA edit: patch GitHub title/body without pushing commits."""
+        visible_body = self._github_visible_body(
+            mr.description,
+            github_repo=github_repo,
+            gitcode_mr=mr.merge_request_id,
+            title=mr.title,
+            web_url=mr.web_url,
+            gitcode_repo_full=event.gitcode_repo_full,
+        )
+        meta_fields = {
+            "schema_version": "1",
+            "source": "gitcode",
+            "gitcode_repo": event.gitcode_repo_full,
+            "gitcode_mr": str(mr.merge_request_id),
+            "github_repo": github_repo,
+            "github_pr": str(github_pr),
+            "github_branch": branch,
+        }
+        previous_body = ""
+        try:
+            previous_body = str(
+                self._github.get_pull_request(github_repo, github_pr).get("body") or ""
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot4",
+                f"fetch github body before title/body sync failed "
+                f"{github_repo}#{github_pr}: {exc}",
+            )
+        body = upsert_bot4_meta(
+            preserve_related_issues_block(visible_body, previous_body),
+            fields=meta_fields,
+        )
+        try:
+            self._github.update_pull_request(
+                github_repo,
+                github_pr,
+                title=mr.title,
+                body=body,
+            )
+        except httpx.HTTPStatusError as exc:
+            log(
+                "bot4",
+                f"title/body sync failed {event.state_key} -> {github_repo}#{github_pr}: "
+                f"{GitHubSyncClient.http_error_detail(exc)}",
+            )
+            return ProcessResult(action="skipped", reason="github_pr_failed")
+
+        try:
+            self._write_gitcode_meta(event=event, mr=mr, fields=meta_fields)
+        except Exception as exc:  # noqa: BLE001
+            log("bot4", f"gitcode meta write failed {event.state_key}: {exc}")
+
+        self._store.mark_delivery(event.delivery_id)
+        log(
+            "bot4",
+            f"updated github PR title/body {github_repo}#{github_pr} "
+            f"from {event.state_key} (edit, no push)",
+        )
+        return ProcessResult(action="updated", github_pr=github_pr)
 
     def _write_gitcode_meta(
         self,

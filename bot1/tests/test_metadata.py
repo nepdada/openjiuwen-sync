@@ -1,4 +1,10 @@
-from bot1_pr_mirror.metadata import build_mirror_body, parse_mirror_body
+from bot1_pr_mirror.metadata import (
+    SOURCE_BODY_END,
+    SOURCE_BODY_START,
+    build_mirror_body,
+    merge_mirror_body_metadata,
+    parse_mirror_body,
+)
 
 
 def test_metadata_roundtrip() -> None:
@@ -47,8 +53,6 @@ def test_metadata_includes_github_user() -> None:
 
 
 def test_merge_mirror_body_metadata_preserves_related_issues_and_author_link() -> None:
-    from bot1_pr_mirror.metadata import merge_mirror_body_metadata
-
     current = """<!-- bot1-mirror-meta -->
 github_pr: 73
 head_repo: openJiuwen-ai/test-sync
@@ -90,6 +94,54 @@ Linked Closing Issues:
     assert "#24" in merged
     # Must not have replaced the markdown author with the plain template form.
     assert "GitHub author: @uvoooooo\n" not in merged
+
+
+def test_build_mirror_body_includes_source_body_fence() -> None:
+    body = build_mirror_body(
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feat",
+        head_sha="abc",
+        base_repo="a/b",
+        base_ref="main",
+        source_body="Fixes #42\n\nMore context.",
+    )
+    assert SOURCE_BODY_START in body
+    assert SOURCE_BODY_END in body
+    assert "Fixes #42" in body
+    assert "More context." in body
+
+
+def test_merge_upserts_source_body_before_related_issues() -> None:
+    current = """<!-- bot1-mirror-meta -->
+github_pr: 1
+head_sha: old
+base_repo: a/b
+base_ref: main
+<!-- /bot1-mirror-meta -->
+
+GitHub author: [@alice](https://gitcode.com/alice)
+
+<!-- bot1-related-issues -->
+Linked Closing Issues:
+- [#24](https://gitcode.com/o/r/issues/24)
+<!-- /bot1-related-issues -->
+"""
+    template = build_mirror_body(
+        github_pr=1,
+        head_repo="a/b",
+        head_ref="feat",
+        head_sha="newsha111111111111111111111111111111111111",
+        base_repo="a/b",
+        base_ref="main",
+        source_body="Updated PR body with Fixes #7",
+    )
+    merged = merge_mirror_body_metadata(current, template)
+    assert "Updated PR body with Fixes #7" in merged
+    assert SOURCE_BODY_START in merged
+    assert "[@alice](https://gitcode.com/alice)" in merged
+    assert "<!-- bot1-related-issues -->" in merged
+    assert merged.index(SOURCE_BODY_START) < merged.index("<!-- bot1-related-issues -->")
 
 
 def test_parse_legacy_metadata_without_explicit_repos() -> None:

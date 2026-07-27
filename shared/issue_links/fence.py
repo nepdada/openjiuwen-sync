@@ -246,3 +246,29 @@ def upsert_related_issues_block(body: str, block: str) -> str:
 def body_has_managed_related_issues_fence(body: str) -> bool:
     """Return True when ``body`` contains a known managed fence block."""
     return bool(_extract_fenced_block_text(body))
+
+
+def strip_related_issues_block(body: Optional[str]) -> str:
+    """Remove managed related-issues fences; leave human-visible body text."""
+    text = body or ""
+    cleaned = _FENCED_BLOCK_RE.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def extract_related_issues_block(body: Optional[str]) -> str:
+    """Return the first managed related-issues fence, or empty string."""
+    return _extract_fenced_block_text(body)
+
+
+def preserve_related_issues_block(new_body: str, previous_body: Optional[str]) -> str:
+    """Keep the managed fence from ``previous_body`` on top of ``new_body``.
+
+    Body sync should not carry or invent related-issues fences; issue-link
+    pollers own those. When replacing a PR body, reattach any fence that was
+    already on the target so a title/body sync does not wipe it.
+    """
+    cleaned = strip_related_issues_block(new_body)
+    fence = extract_related_issues_block(previous_body)
+    if not fence:
+        return cleaned
+    return upsert_related_issues_block(cleaned, fence).strip()

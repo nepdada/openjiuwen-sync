@@ -10,6 +10,7 @@ from gitcode_api._exceptions import GitCodeAPIError
 
 from bot1_pr_mirror.bot0_export_filter import is_bot0_export_event
 from bot1_pr_mirror.bot4_sync_filter import is_bot4_sync_event
+from bot1_pr_mirror.body_rewrite import rewrite_github_pr_body_for_gitcode
 from bot1_pr_mirror.bot3_registry import (
     lookup_gitcode_issue_by_github,
     lookup_github_issue_by_gitcode,
@@ -236,6 +237,16 @@ class PREventHandler:
                 f"(configured: {self._config.mirror_map.mapped_github_repos()})",
             )
         return target
+
+    def _mirror_source_body(self, event: PullRequestEvent) -> str:
+        """GitHub PR body rewritten for the GitCode mirror description."""
+        return rewrite_github_pr_body_for_gitcode(
+            event.pr_body,
+            github_repo=event.github_repo,
+            bot3_state_file=self._config.bot3_state_file,
+            store=self._store,
+            bot4_state_file=self._config.bot4_state_file,
+        )
 
     def _list_github_closing_issues(self, event: PullRequestEvent) -> list[int]:
         owner, repo = _split_github_repo(event.github_repo)
@@ -1174,11 +1185,12 @@ class PREventHandler:
                 github_pr_title=event.pr_title,
                 github_pr_url=event.pr_url,
                 github_user=event.github_user,
+                github_pr_body=self._mirror_source_body(event),
             )
             log(
                 "bot1",
                 f"already synced {event.state_key} @ {head_sha[:7]} on {mirror_branch} "
-                f"— refreshed GitCode MR metadata",
+                f"— refreshed GitCode MR title/body metadata",
             )
             return ProcessResult(
                 action=event.action,
@@ -1257,6 +1269,7 @@ class PREventHandler:
             github_pr_title=event.pr_title,
             github_pr_url=event.pr_url,
             github_user=event.github_user,
+            github_pr_body=self._mirror_source_body(event),
             linked_gitcode_issues=link_plan.gitcode_issue_numbers,
         )
         if existing_pr is not None:
