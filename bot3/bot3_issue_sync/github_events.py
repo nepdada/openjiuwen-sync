@@ -15,7 +15,9 @@ class GitHubIssueEvent:
     html_url: str
     actor_login: str
     delivery_id: str | None
-    labels: tuple[str, ...]
+    # None = payload omitted labels (do not touch GitCode labels);
+    # () = explicit empty set (clear ordinary labels on GitCode).
+    labels: tuple[str, ...] | None
     issue_type: str | None
     state: str
     is_pull_request: bool = False
@@ -211,8 +213,12 @@ def _actor_login(payload: Mapping[str, Any]) -> str:
     return ""
 
 
-def _labels(issue: Mapping[str, Any]) -> tuple[str, ...]:
+def _labels(issue: Mapping[str, Any]) -> tuple[str, ...] | None:
+    if "labels" not in issue:
+        return None
     raw = issue.get("labels")
+    if raw is None:
+        return None
     if not isinstance(raw, (list, tuple)):
         return ()
     names: list[str] = []

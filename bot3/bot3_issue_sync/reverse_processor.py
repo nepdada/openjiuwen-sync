@@ -300,25 +300,29 @@ class ReverseIssueSyncProcessor:
         ):
             return self._finish(event, "skipped", "edit echo")
 
+        raw_labels = list(event.labels) if event.labels is not None else None
         labels, issue_type, priority = gitcode_issue_fields_from_github(
-            labels=list(event.labels), issue_type=event.issue_type
+            labels=raw_labels, issue_type=event.issue_type
         )
         # Documented GitCode Issue PATCH does not reliably accept comma-joined
         # ``labels`` (often 400 with "at least one parameter must be provided").
         # ``update_issue(..., labels=)`` routes labels through PUT .../labels.
-        primary: dict[str, Any] = {
-            "labels": self._ensure_labels(mapping.gitcode_repo, labels),
-        }
+        # ``labels is None`` means leave GitCode labels untouched (e.g. priority-
+        # only snapshots, or webhook omitted the labels field).
+        primary: dict[str, Any] = {}
+        if labels is not None:
+            primary["labels"] = self._ensure_labels(mapping.gitcode_repo, labels)
         if not field_only:
             primary["title"] = event.title
             primary["body"] = self._render_body(
                 event, mapping.gitcode_repo, mapping
             )
-        self._gitcode_client.update_issue(
-            mapping.gitcode_repo,
-            mapping.gitcode_issue_number,
-            **primary,
-        )
+        if primary:
+            self._gitcode_client.update_issue(
+                mapping.gitcode_repo,
+                mapping.gitcode_issue_number,
+                **primary,
+            )
         self._apply_type_priority_best_effort(
             mapping.gitcode_repo,
             mapping.gitcode_issue_number,
@@ -430,8 +434,9 @@ class ReverseIssueSyncProcessor:
     def _create_issue(
         self, event: GitHubIssueEvent, gitcode_repo: str, *, finish: bool = True
     ) -> str:
+        raw_labels = list(event.labels) if event.labels is not None else None
         labels, issue_type, priority = gitcode_issue_fields_from_github(
-            labels=list(event.labels), issue_type=event.issue_type
+            labels=raw_labels, issue_type=event.issue_type
         )
         initial_body = self._render_body(event, gitcode_repo)
         created = self._gitcode_client.create_issue(

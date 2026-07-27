@@ -95,8 +95,20 @@ def test_reverse_priority_labels_map_to_chinese_names() -> None:
         "priority/critical": "致命",
     }
     for label, expected in cases.items():
-        _, _, pname = gitcode_issue_fields_from_github(labels=[label], issue_type=None)
+        labels, _, pname = gitcode_issue_fields_from_github(
+            labels=[label], issue_type=None
+        )
         assert pname == expected, label
+        # Priority-only must not become PUT [] (wipes ordinary GitCode labels).
+        assert labels is None, label
+
+
+def test_reverse_priority_only_mixed_with_ordinary_keeps_ordinary() -> None:
+    labels, _, pname = gitcode_issue_fields_from_github(
+        labels=["sig/jiuwenswarm", "priority/unspecified"], issue_type=None
+    )
+    assert labels == ["sig/jiuwenswarm"]
+    assert pname == "未指定"
 
 
 def test_reverse_passes_github_issue_type_through_unchanged() -> None:

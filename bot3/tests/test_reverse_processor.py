@@ -481,6 +481,63 @@ def test_label_only_event_syncs_fields_even_when_body_hash_matches(
     assert mapping.last_write_source == "gitcode"
 
 
+def test_priority_only_labeled_does_not_clear_ordinary_labels(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Out-of-order ``priority/*`` labeled webhooks must not PUT [] on GitCode.
+
+    Collaboration bots often apply ``priority/unspecified`` in a separate
+    labeled event whose snapshot has no ordinary labels yet (or arrives after
+    a fuller labeled event). Stripping priority left ``[]``, which wiped
+    ``sig/...`` already synced to GitCode.
+    """
+    from bot3_issue_sync.github_events import GitHubIssueLabeled
+
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+    # First: ordinary + priority (as seen when both are present).
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            GitHubIssueLabeled(
+                **{
+                    **opened_event().__dict__,
+                    "labels": ("sig/jiuwenswarm", "priority/unspecified"),
+                    "issue_type": None,
+                }
+            )
+        )
+        == "updated"
+    )
+    assert gitcode.updated[0][2] == {"labels": ["sig/jiuwenswarm"]}
+    assert gitcode.updated[1][2].get("priority") == "未指定"
+    before = len(gitcode.updated)
+
+    # Later/out-of-order: priority-only snapshot must update priority only.
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            GitHubIssueLabeled(
+                **{
+                    **opened_event().__dict__,
+                    "labels": ("priority/unspecified",),
+                    "issue_type": None,
+                    "delivery_id": "gh-delivery-priority-only",
+                }
+            )
+        )
+        == "updated"
+    )
+    label_puts = [
+        kwargs.get("labels")
+        for _, _, kwargs in gitcode.updated[before:]
+        if "labels" in kwargs
+    ]
+    assert label_puts == []
+    assert any(
+        kwargs.get("priority") == "未指定"
+        for _, _, kwargs in gitcode.updated[before:]
+    )
+
+
 def test_typed_event_syncs_issue_type_without_rewriting_body(
     tmp_path: Path, cfg: Bot3Config
 ) -> None:

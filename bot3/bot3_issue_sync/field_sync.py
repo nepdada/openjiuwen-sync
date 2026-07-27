@@ -98,8 +98,9 @@ def gitcode_issue_fields_from_github(
 ) -> tuple[list[str] | None, str | None, str | None]:
     """Return ``(labels, issue_type, priority_name)`` for the GitCode issue.
 
-    ``labels`` is ``None`` when GitHub provided no label data; otherwise it is
-    the replacement set with ``priority/*`` labels removed.
+    ``labels`` is ``None`` when GitHub provided no label data, or when the
+    snapshot is priority-only (do not touch ordinary GitCode labels); otherwise
+    it is the replacement set with ``priority/*`` labels removed.
 
     Known ``priority/<english>`` labels map to GitCode Chinese titles
     (未指定/提示/一般/严重/致命); the label is stripped from the list passed to
@@ -123,6 +124,12 @@ def gitcode_issue_fields_from_github(
                     priority_name = mapped
                     continue
             gitcode_labels.append(label)
+        # GitHub often emits a ``labeled`` webhook for ``priority/*`` alone
+        # (before/after ordinary labels, or out of order). An empty list after
+        # stripping priority would ``PUT []`` and wipe ordinary GitCode labels.
+        # Priority-only snapshots must update priority without touching labels.
+        if not gitcode_labels and priority_name is not None:
+            gitcode_labels = None
 
     native_type = issue_type.strip() if issue_type and issue_type.strip() else None
     return gitcode_labels, native_type, priority_name

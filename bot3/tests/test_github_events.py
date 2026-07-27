@@ -155,6 +155,15 @@ def test_parses_issue_typed() -> None:
     assert event.delivery_id == "gh-delivery-typed"
 
 
+def test_omitted_labels_field_is_none() -> None:
+    """Missing ``issue.labels`` must not be treated as an explicit empty set."""
+    payload = _issue_payload("typed")
+    del payload["issue"]["labels"]  # type: ignore[index]
+    event = parse_github_webhook("issues", payload, headers=_headers())
+    assert isinstance(event, GitHubIssueTyped)
+    assert event.labels is None
+
+
 def test_parses_issue_untyped() -> None:
     payload = _issue_payload("untyped")
     payload["issue"] = {**payload["issue"], "type": None}  # type: ignore[index]
