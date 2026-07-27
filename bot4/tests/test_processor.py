@@ -458,3 +458,97 @@ def test_processor_ignores_closed_github_pr(tmp_path: Path, monkeypatch) -> None
     assert create_body.startswith("body text")
     assert "bot4-pr-sync-meta" in create_body
     github.get_pr_state.assert_called_with("openJiuwen-ai/test-sync", 55)
+
+
+def test_processor_edit_same_sha_updates_title_body(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=77,
+        github_branch="sync/pr-9",
+    )
+    body = f"edited body with #9\n\n{meta}"
+    store.upsert_mapping(
+        __import__("bot4_pr_sync.state", fromlist=["PrMapping"]).PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=9,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=77,
+            github_branch="sync/pr-9",
+            head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    )
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=body, title="Edited title")
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    action = processor.process(
+        _event(
+            action="edited",
+            title="Edited title",
+            description=body,
+            delivery_id="d-edit",
+        )
+    )
+    assert action == "updated"
+    github.create_pull_request.assert_not_called()
+    github.update_pull_request.assert_called_once()
+    kwargs = github.update_pull_request.call_args.kwargs
+    assert kwargs["title"] == "Edited title"
+    assert "#\u200b9" in kwargs["body"]
+    assert "bot4-pr-sync-meta" in kwargs["body"]
+    assert store.has_delivery("d-edit") is True
+
+
+def test_processor_create_rewrites_gitcode_issue_links(
+    tmp_path: Path, monkeypatch
+) -> None:
+    bot3 = tmp_path / "bot3-issue-state.json"
+    bot3.write_text(
+        __import__("json").dumps(
+            {
+                "issues": {
+                    "openJiuwen/test-sync#18": {
+                        "gitcode_repo": "openJiuwen/test-sync",
+                        "gitcode_issue_number": 18,
+                        "github_repo": "openJiuwen-ai/test-sync",
+                        "github_issue_number": 42,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = _config(tmp_path)
+    object.__setattr__(config, "bot3_state_file", bot3)
+    store = StateStore(config.state_file)
+    description = "See [#18](https://gitcode.com/openJiuwen/test-sync/issues/18)"
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=description)
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.repo_exists.return_value = True
+    github_fork.repo_owner_login.return_value = "openjiuwenai"
+    github_fork.wait_for_branch_sha.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.create_pull_request.return_value = 70
+    github.list_issue_labels.return_value = []
+    _patch_git(monkeypatch)
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    action = processor.process(
+        _event(description=description, delivery_id="d-rewrite")
+    )
+    assert action == "created"
+    create_body = github.create_pull_request.call_args.kwargs["body"]
+    assert "#42" in create_body
+    assert "[#18]" not in create_body

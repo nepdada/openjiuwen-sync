@@ -9,10 +9,16 @@ from typing import Optional
 META_START = "<!-- bot1-mirror-meta -->"
 META_END = "<!-- /bot1-mirror-meta -->"
 META_SYNC_COMMENT = "<!-- bot1-mirror-meta-comment -->"
+SOURCE_BODY_START = "<!-- bot1-source-body -->"
+SOURCE_BODY_END = "<!-- /bot1-source-body -->"
 
 _FIELD_RE = re.compile(r"^([a-z_]+):\s*(.+?)\s*$", re.MULTILINE)
 _META_BLOCK_RE = re.compile(
     re.escape(META_START) + r"[\s\S]*?" + re.escape(META_END),
+    re.MULTILINE,
+)
+_SOURCE_BODY_BLOCK_RE = re.compile(
+    re.escape(SOURCE_BODY_START) + r"[\s\S]*?" + re.escape(SOURCE_BODY_END),
     re.MULTILINE,
 )
 
@@ -57,6 +63,24 @@ class MirrorMetadata:
         return "\n".join(lines)
 
 
+def render_source_body_block(source_body: str) -> str:
+    """Wrap the GitHub PR description for the GitCode mirror MR body."""
+    text = (source_body or "").strip()
+    if text:
+        return f"{SOURCE_BODY_START}\n{text}\n{SOURCE_BODY_END}"
+    return f"{SOURCE_BODY_START}\n{SOURCE_BODY_END}"
+
+
+def extract_source_body_block(body: Optional[str]) -> Optional[str]:
+    """Return the fenced bot1-source-body block from ``body``, if present."""
+    if not body:
+        return None
+    match = _SOURCE_BODY_BLOCK_RE.search(body)
+    if not match:
+        return None
+    return match.group(0)
+
+
 def build_mirror_body(
     *,
     github_pr: int,
@@ -68,6 +92,7 @@ def build_mirror_body(
     base_sha: str = "",
     github_user: str = "",
     extra: str = "",
+    source_body: Optional[str] = None,
 ) -> str:
     meta = MirrorMetadata(
         github_pr=github_pr,
@@ -84,6 +109,8 @@ def build_mirror_body(
         parts.append(f"GitHub author: @{github_user.strip()}")
     if extra.strip():
         parts.append(extra.strip())
+    if source_body is not None:
+        parts.append(render_source_body_block(source_body))
     return "\n\n".join(parts)
 
 
@@ -108,29 +135,62 @@ def extract_mirror_meta_block(body: Optional[str]) -> Optional[str]:
     return match.group(0)
 
 
-def merge_mirror_body_metadata(current: str, template: str) -> str:
-    """Update mirror metadata without wiping human/Bot1 content.
+def _upsert_source_body_block(body: str, source_block: str) -> str:
+    """Replace or insert the bot1-source-body fence, keeping related-issues after it."""
+    match = _SOURCE_BODY_BLOCK_RE.search(body)
+    if match:
+        return body[: match.start()] + source_block + body[match.end() :]
 
-    Replaces (or prepends) only the ``bot1-mirror-meta`` fence from ``template``.
-    Preserves the rest of ``current`` — including GitHub author markdown links,
-    free-form description text, and the ``bot1-related-issues`` fence.
+    # Insert before related-issues fences when present; otherwise append.
+    related_markers = (
+        "<!-- bot1-related-issues -->",
+        "<!-- related-issues -->",
+    )
+    lower = body
+    insert_at: Optional[int] = None
+    for marker in related_markers:
+        idx = lower.find(marker)
+        if idx >= 0 and (insert_at is None or idx < insert_at):
+            insert_at = idx
+    if insert_at is not None:
+        before = body[:insert_at].rstrip()
+        after = body[insert_at:].lstrip("\n")
+        if before:
+            return before + "\n\n" + source_block + "\n\n" + after
+        return source_block + "\n\n" + after
+
+    trimmed = (body or "").rstrip()
+    if trimmed:
+        return trimmed + "\n\n" + source_block
+    return source_block
+
+
+def merge_mirror_body_metadata(current: str, template: str) -> str:
+    """Update mirror metadata/source body without wiping Bot1 managed content.
+
+    Replaces (or prepends) the ``bot1-mirror-meta`` fence from ``template``.
+    When ``template`` includes a ``bot1-source-body`` fence, upserts that fence
+    too. Preserves the rest of ``current`` — including GitHub author markdown
+    links, free-form description text, and the related-issues fence.
     When ``current`` is empty, returns ``template`` unchanged.
     """
     new_meta = extract_mirror_meta_block(template)
     if not (current or "").strip():
         return template
-    if not new_meta:
-        return current
 
-    match = _META_BLOCK_RE.search(current)
-    if match:
-        return current[: match.start()] + new_meta + current[match.end() :]
+    merged = current
+    if new_meta:
+        match = _META_BLOCK_RE.search(merged)
+        if match:
+            merged = merged[: match.start()] + new_meta + merged[match.end() :]
+        else:
+            rest = merged.lstrip("\n")
+            merged = new_meta + ("\n\n" + rest if rest else "")
 
-    # Existing body without meta: prepend metadata, keep the rest intact.
-    rest = current.lstrip("\n")
-    if rest:
-        return new_meta + "\n\n" + rest
-    return new_meta
+    source_block = extract_source_body_block(template)
+    if source_block:
+        merged = _upsert_source_body_block(merged, source_block)
+    return merged
 
 
 def parse_mirror_body(body: Optional[str]) -> Optional[MirrorMetadata]:

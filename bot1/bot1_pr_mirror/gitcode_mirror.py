@@ -272,8 +272,10 @@ class GitCodeMirrorService:
         github_pr_title: str,
         github_pr_url: str,
         github_user: str = "",
+        github_pr_body: Optional[str] = None,
         linked_gitcode_issues: Optional[list[int]] = None,
     ) -> tuple[str, str]:
+        del mirror_branch, linked_gitcode_issues  # reserved for call-site compatibility
         extra_parts = [part for part in (github_pr_title, github_pr_url) if part and part.strip()]
         extra = "GitHub PR: " + " — ".join(extra_parts) if extra_parts else ""
         body = build_mirror_body(
@@ -286,6 +288,7 @@ class GitCodeMirrorService:
             base_sha=base_sha,
             github_user=github_user,
             extra=extra,
+            source_body=github_pr_body,
         )
         # Issue links are applied by ensure_issue_links (body markdown sync).
         title = mirror_pr_title(
@@ -323,15 +326,20 @@ class GitCodeMirrorService:
         *,
         body: str,
         head_sha: str,
+        title: Optional[str] = None,
     ) -> bool:
         """Try pulls/issues PATCH; GitCode often no-ops description updates on open MRs."""
+        update_kwargs: dict = {
+            "number": pr_number,
+            "owner": self._mr_owner,
+            "repo": self._mr_repo,
+            "body": body,
+        }
+        if title is not None and title.strip():
+            update_kwargs["title"] = title.strip()
+
         for attempt in range(2):
-            write_client.pulls.update(
-                number=pr_number,
-                owner=self._mr_owner,
-                repo=self._mr_repo,
-                body=body,
-            )
+            write_client.pulls.update(**update_kwargs)
             fetched = self._fetch_mirror_description(write_client, pr_number)
             if self._description_has_head_sha(fetched, head_sha):
                 return True
@@ -339,12 +347,15 @@ class GitCodeMirrorService:
                 time.sleep(0.5)
 
         try:
-            write_client.issues.update(
-                number=pr_number,
-                owner=self._mr_owner,
-                repo=self._mr_repo,
-                body=body,
-            )
+            issue_kwargs = {
+                "number": pr_number,
+                "owner": self._mr_owner,
+                "repo": self._mr_repo,
+                "body": body,
+            }
+            if title is not None and title.strip():
+                issue_kwargs["title"] = title.strip()
+            write_client.issues.update(**issue_kwargs)
         except GitCodeAPIError as exc:
             log(
                 "bot1",
@@ -400,9 +411,10 @@ class GitCodeMirrorService:
         github_pr_title: str,
         github_pr_url: str,
         github_user: str = "",
+        github_pr_body: Optional[str] = None,
         linked_gitcode_issues: Optional[list[int]] = None,
     ) -> bool:
-        _, template = self._mirror_pr_fields(
+        title, template = self._mirror_pr_fields(
             mirror_branch=mirror_branch,
             github_pr=github_pr,
             head_repo=head_repo,
@@ -414,6 +426,7 @@ class GitCodeMirrorService:
             github_pr_title=github_pr_title,
             github_pr_url=github_pr_url,
             github_user=github_user,
+            github_pr_body=github_pr_body,
             linked_gitcode_issues=linked_gitcode_issues,
         )
         write_client = self._mr_write_client()
@@ -433,11 +446,13 @@ class GitCodeMirrorService:
             pr_number,
             body=body,
             head_sha=head_sha,
+            title=title,
         )
         if ok:
             log(
                 "bot1",
-                f"updated mirror PR #{pr_number} description on {mirror_branch} @ {head_sha[:7]}",
+                f"updated mirror PR #{pr_number} title/description on {mirror_branch} "
+                f"@ {head_sha[:7]}",
             )
             return True
 
@@ -730,6 +745,7 @@ class GitCodeMirrorService:
         github_pr_title: str,
         github_pr_url: str,
         github_user: str = "",
+        github_pr_body: Optional[str] = None,
         linked_gitcode_issues: Optional[list[int]] = None,
     ) -> int:
         title, body = self._mirror_pr_fields(
@@ -744,6 +760,7 @@ class GitCodeMirrorService:
             github_pr_title=github_pr_title,
             github_pr_url=github_pr_url,
             github_user=github_user,
+            github_pr_body=github_pr_body,
             linked_gitcode_issues=linked_gitcode_issues,
         )
         head = mirror_branch

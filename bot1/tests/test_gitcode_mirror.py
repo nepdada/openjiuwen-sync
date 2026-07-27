@@ -76,17 +76,21 @@ def test_update_mirror_pr_refreshes_description_only(monkeypatch) -> None:
         base_repo="a/b",
         base_ref="main",
         base_sha="def",
-        github_pr_title="t",
+        github_pr_title="new title",
         github_pr_url="https://github.com/a/b/pull/1",
         github_user="alice",
+        github_pr_body="Source body from GitHub",
     )
 
     assert ok is True
     client.pulls.update.assert_called()
     kwargs = client.pulls.update.call_args.kwargs
     assert kwargs["number"] == 9
+    assert kwargs["title"] == "[mirror] a/b#1: new title"
     assert "head_sha: abc1234567890abcdef1234567890abcdef1234" in kwargs["body"]
     assert "[@alice](https://gitcode.com/alice)" in kwargs["body"]
+    assert "<!-- bot1-source-body -->" in kwargs["body"]
+    assert "Source body from GitHub" in kwargs["body"]
     assert "<!-- bot1-related-issues -->" in kwargs["body"]
     assert "#24" in kwargs["body"]
     client.issues.update.assert_not_called()
