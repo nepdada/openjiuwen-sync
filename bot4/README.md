@@ -21,6 +21,11 @@ mappings on an interval, so edits on either side are picked up without needing a
 Each reconcile runs under the same per-MR queue lane as webhook-triggered PR sync, so the two
 can never race for a given MR.
 
+**PR body link rewrite:** When syncing GitCode MR descriptions to GitHub, Bot4 rewrites
+mapped issue links via Bot3 state and PR/MR links via its own mappings plus read-only
+Bot1 / Bot0 state (`BOT1_STATE_FILE`, `BOT0_STATE_FILE`) so mirrored and native-export
+MRs resolve to GitHub `#N`.
+
 ```bash
 python -m bot4_pr_sync serve
 ```

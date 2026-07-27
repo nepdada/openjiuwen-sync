@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from bot1_pr_mirror.bot3_registry import lookup_gitcode_issue_by_github
 from bot1_pr_mirror.bot4_registry import lookup_gitcode_pr_by_github
 from bot1_pr_mirror.state.base import StateStore
+from shared.bot0_native_export_registry import (
+    lookup_gitcode_pr_by_github as lookup_bot0_pr,
+)
 from shared.bot4_pr_sync import strip_bot4_meta
 from shared.cross_platform_links import (
     MappedGitcodeIssue,
@@ -25,16 +28,35 @@ def rewrite_github_pr_body_for_gitcode(
     bot3_state_file: Optional[Path] = None,
     store: Optional[StateStore] = None,
     bot4_state_file: Optional[Path] = None,
+    bot0_state_files: Optional[Sequence[Path]] = None,
+    bot0_state_file: Optional[Path] = None,
 ) -> str:
     """Map GitHub issue/PR refs to GitCode links; leave unmapped refs unchanged.
 
-    PR lookup order: Bot1 active syncs, then Bot4 ``bot4-pr-state.json`` (RO).
+    PR lookup order: Bot1 active syncs, Bot4 mappings, then Bot0 native exports
+    (production and/or studio state files, first match wins).
     Related-issues fences and Bot4 meta are stripped so body sync does not
     carry managed blocks into ``bot1-source-body`` (issue-link poller owns them).
     """
     text = strip_related_issues_block(strip_bot4_meta(body))
     if not text:
         return ""
+
+    bot0_paths: list[Path] = []
+    for path in bot0_state_files or ():
+        if path is not None:
+            bot0_paths.append(Path(path))
+    if bot0_state_file is not None:
+        bot0_paths.append(Path(bot0_state_file))
+    # Preserve order, drop duplicates.
+    seen: set[str] = set()
+    deduped_bot0: list[Path] = []
+    for path in bot0_paths:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped_bot0.append(path)
 
     def issue_lookup(repo: str, number: int) -> Optional[MappedGitcodeIssue]:
         if bot3_state_file is None:
@@ -86,9 +108,34 @@ def rewrite_github_pr_body_for_gitcode(
             gitcode_pr_number=mapped.gitcode_mr,
         )
 
+    def _bot0_lookup_one(path: Path, repo: str, number: int) -> Optional[MappedGitcodePr]:
+        mapped = lookup_bot0_pr(
+            path,
+            github_repo=repo,
+            github_pr=number,
+            log_tag="bot1",
+        )
+        if mapped is None:
+            return None
+        owner, _, name = mapped.gitcode_repo.partition("/")
+        if not owner or not name:
+            return None
+        return MappedGitcodePr(
+            gitcode_owner=owner,
+            gitcode_repo=name,
+            gitcode_pr_number=mapped.gitcode_mr,
+        )
+
+    bot0_lookups = [
+        (lambda repo, number, p=path: _bot0_lookup_one(p, repo, number))
+        for path in deduped_bot0
+    ]
+
     return prepare_github_to_gitcode_body(
         text,
         github_repo=github_repo,
         lookup=issue_lookup,
-        pr_lookup=compose_github_pr_lookups(bot1_pr_lookup, bot4_pr_lookup),
+        pr_lookup=compose_github_pr_lookups(
+            bot1_pr_lookup, bot4_pr_lookup, *bot0_lookups
+        ),
     )

@@ -90,7 +90,7 @@ class IssueLinkPoller:
                 )
             return 0
         count = 0
-        for mapping in list(self._store.iter_mappings()):
+        for mapping in list(self._store.iter_active_mappings()):
             gitcode_repo = mapping.gitcode_repo
             gitcode_mr = mapping.gitcode_mr
             key = mapping_key(gitcode_repo, gitcode_mr)
@@ -106,9 +106,9 @@ class IssueLinkPoller:
 
         ``poll_once`` snapshots mappings before queueing work; by the time this
         runs, a concurrent webhook-triggered close/cleanup on the same lane may
-        have already removed the mapping. Reconciling (and upserting) the stale
-        snapshot would resurrect a mapping that was intentionally deleted, so we
-        re-check against the store first and skip entirely if it's gone.
+        have already removed or tombstoned the mapping. Reconciling (and
+        upserting) a stale active snapshot would resurrect work that should
+        stop, so we re-check against the store first.
         """
         current = self._store.get_mapping(gitcode_repo, gitcode_mr)
         if current is None:
@@ -116,6 +116,13 @@ class IssueLinkPoller:
                 "bot4",
                 f"issue-link poller: mapping for {gitcode_repo}!{gitcode_mr} "
                 "removed before reconcile ran; skipping",
+            )
+            return
+        if not current.is_active:
+            log(
+                "bot4",
+                f"issue-link poller: mapping for {gitcode_repo}!{gitcode_mr} "
+                "already tombstoned; skipping",
             )
             return
         self._reconciler.reconcile(current)

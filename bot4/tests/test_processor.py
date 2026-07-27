@@ -374,7 +374,7 @@ def test_processor_cleanup_skips_when_no_mapping(tmp_path: Path) -> None:
 
 
 def test_processor_merge_drops_mapping_without_touching_github(tmp_path: Path) -> None:
-    """Merged events clear Bot4 state only; Bot0 still owns GitHub merge cleanup."""
+    """Merged events tombstone Bot4 state only; Bot0 still owns GitHub merge cleanup."""
     config = _config(tmp_path)
     store = StateStore(config.state_file)
     store.upsert_mapping(
@@ -401,7 +401,10 @@ def test_processor_merge_drops_mapping_without_touching_github(tmp_path: Path) -
         _event(action="merge", state="merged", delivery_id="d-merge", labels=())
     )
     assert action == "mapping_dropped"
-    assert store.get_mapping("openJiuwen/test-sync", 9) is None
+    kept = store.get_mapping("openJiuwen/test-sync", 9)
+    assert kept is not None
+    assert kept.status == "merged"
+    assert kept.github_pr == 77
     assert store.has_delivery("d-merge") is True
     github.close_pull_request.assert_not_called()
     github_fork.delete_branch.assert_not_called()

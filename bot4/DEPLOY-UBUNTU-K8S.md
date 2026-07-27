@@ -106,7 +106,7 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 
 ## 更新代码（与 Bot0 / Bot1 / Bot2 类似）
 
-`kubectl set image` **只换镜像**，不会更新 Deployment 里的 `env` / `containerPort` / volume（例如 `BOT4_PORT`、`bot3-data` 挂载、`BOT3_STATE_FILE`）。代码或 deploy yaml 有变更时，务必 **重新 apply** `bot4-deploy-studio.yaml`。
+`kubectl set image` **只换镜像**，不会更新 Deployment 里的 `env` / `containerPort` / volume（例如 `BOT4_PORT`、`bot3-data` / `bot1-data` 挂载、`BOT3_STATE_FILE` / `BOT1_STATE_FILE`）。代码或 deploy yaml 有变更时，务必 **重新 apply** `bot4-deploy-studio.yaml`。
 
 在**开发机**重新打包并上传最新 Bot4（必须含 `shared/`，issue-link 依赖 `shared/issue_links`）：
 
@@ -158,8 +158,8 @@ kubectl -n prow rollout restart deployment/bot4-pr-sync-studio
 kubectl -n prow rollout status deployment/bot4-pr-sync-studio
 
 # 4) 冒烟：端口 / Bot3 挂载 / healthz
-kubectl -n prow get deploy bot4-pr-sync-studio -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="BOT4_PORT")].value}{"\n"}{.spec.template.spec.containers[0].env[?(@.name=="BOT3_STATE_FILE")].value}{"\n"}'
-kubectl -n prow exec deploy/bot4-pr-sync-studio -- printenv BOT4_PORT BOT3_STATE_FILE BOT4_ENABLE_ISSUE_LINK_SYNC
+kubectl -n prow get deploy bot4-pr-sync-studio -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="BOT4_PORT")].value}{"\n"}{.spec.template.spec.containers[0].env[?(@.name=="BOT3_STATE_FILE")].value}{"\n"}{.spec.template.spec.containers[0].env[?(@.name=="BOT1_STATE_FILE")].value}{"\n"}'
+kubectl -n prow exec deploy/bot4-pr-sync-studio -- printenv BOT4_PORT BOT3_STATE_FILE BOT1_STATE_FILE BOT4_ENABLE_ISSUE_LINK_SYNC
 kubectl -n prow exec deploy/bot4-pr-sync-studio -- ls -la /data/bot3/ || true
 kubectl -n prow exec deploy/bot4-pr-sync-studio -- \
   python -c "import os,urllib.request; print(urllib.request.urlopen('http://127.0.0.1:'+os.environ['BOT4_PORT']+'/healthz').read().decode())"
@@ -202,6 +202,13 @@ webhook 触发的同步互相竞态。
 - 跨平台 issue 映射依赖只读挂载的 Bot3 状态文件：`BOT3_STATE_FILE`
 （`/data/bot3/bot3-issue-state.json`，与 Bot1/Bot2 studio 共用同一个
 `bot3-data` PVC，部署前请在集群上确认真实 PVC 名）。
+- Bot1 搬走的 GitCode MR 链接改写依赖只读挂载：`BOT1_STATE_FILE`
+（`/data/bot1/bot1-state.json`，PVC `bot1-data`）。
+- Bot0 native export 的 MR 链接改写依赖只读挂载：`BOT0_STATE_FILE`
+（studio：`/data/bot0-studio/bot0-state.json`，PVC `bot0-studio-data`；
+生产 Bot0 则是 `/data/bot0/bot0-state.json` / `bot0-data`）。
+- **仅 apply yaml 不够**：必须重新 build/push Bot4 镜像，否则镜像里没有
+`bot0_native_export_registry` / `bot1_registry` 改写代码。
 - 开关关闭或 `BOT3_STATE_FILE` 未挂载/不存在时，poller 只打一条日志后
 no-op，不会导致 serve 启动失败。
 

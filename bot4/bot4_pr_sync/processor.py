@@ -303,18 +303,21 @@ class PrSyncProcessor:
         return ProcessResult(action=action, github_pr=github_pr)
 
     def _handle_mapping_drop(self, event: OpenPrEvent) -> ProcessResult:
-        """Clear Bot4 mapping after GitCode merge. Does not touch GitHub (Bot0)."""
-        removed = self._store.remove_mapping(
+        """Tombstone Bot4 mapping after GitCode merge. Does not touch GitHub (Bot0).
+
+        Keeps ``github_pr`` so later body rewrite can still resolve the MR link.
+        """
+        tombstoned = self._store.tombstone_mapping(
             event.gitcode_repo_full, event.merge_request_id
         )
         self._store.mark_delivery(event.delivery_id)
-        if removed:
-            log("bot4", f"mapping dropped after merge {event.state_key}")
+        if tombstoned:
+            log("bot4", f"mapping tombstoned after merge {event.state_key}")
         else:
             log("bot4", f"mapping drop noop {event.state_key}: no bot4 mapping")
         return ProcessResult(
-            action="mapping_dropped" if removed else "skipped",
-            reason="merged" if removed else "no_mapping",
+            action="mapping_dropped" if tombstoned else "skipped",
+            reason="merged" if tombstoned else "no_mapping",
         )
 
     def _handle_cleanup(self, event: OpenPrEvent) -> ProcessResult:
@@ -617,6 +620,8 @@ class PrSyncProcessor:
             visible,
             github_repo=github_repo,
             bot3_state_file=self._config.bot3_state_file,
+            bot1_state_file=self._config.bot1_state_file,
+            bot0_state_file=self._config.bot0_state_file,
             store=self._store,
         )
         source_url = (web_url or "").strip() or (

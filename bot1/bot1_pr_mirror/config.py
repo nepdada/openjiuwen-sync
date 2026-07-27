@@ -35,6 +35,10 @@ DEFAULT_BOT3_STATE_FILES = (
 DEFAULT_BOT4_STATE_FILES = (
     "/data/bot4/bot4-pr-state.json",
 )
+DEFAULT_BOT0_STATE_FILES = (
+    "/data/bot0/bot0-state.json",
+    "/data/bot0-studio/bot0-state.json",
+)
 DEFAULT_GITHUB_WEBHOOK_SECRET_FILES = (
     "/secrets/github-webhook/secret",
     "/opt/prowx-secrets/github-webhook-secret",
@@ -75,6 +79,13 @@ class Bot1Config:
     bot3_state_file: Optional[Path] = None
     # Read-only Bot4 PR mapping state (optional; rewrite Bot4-synced PR refs).
     bot4_state_file: Optional[Path] = None
+    # Read-only Bot0 native-export state files (prod + studio, tried in order).
+    bot0_state_files: tuple[Path, ...] = ()
+
+    @property
+    def bot0_state_file(self) -> Optional[Path]:
+        """First Bot0 state path (compat); prefer ``bot0_state_files``."""
+        return self.bot0_state_files[0] if self.bot0_state_files else None
 
     @property
     def uses_github_app(self) -> bool:
@@ -172,6 +183,34 @@ def _resolve_bot4_state_file() -> Optional[Path]:
         return Path(explicit)
     found = first_existing_file(DEFAULT_BOT4_STATE_FILES)
     return Path(found) if found else None
+
+
+def _parse_path_list(raw: str) -> tuple[Path, ...]:
+    """Split ``a:b,c`` style path lists (Unix ``:`` / comma / semicolon)."""
+    text = (raw or "").strip()
+    if not text:
+        return ()
+    parts: list[Path] = []
+    for chunk in text.replace(";", ":").replace(",", ":").split(":"):
+        chunk = chunk.strip()
+        if chunk:
+            parts.append(Path(chunk))
+    return tuple(parts)
+
+
+def _resolve_bot0_state_files() -> tuple[Path, ...]:
+    """Resolve Bot0 state paths: ``BOT0_STATE_FILES``, else ``BOT0_STATE_FILE``, else defaults.
+
+    Defaults include both production and studio so one Bot1 can rewrite either.
+    Missing files are skipped at lookup time.
+    """
+    multi = _parse_path_list(os.getenv("BOT0_STATE_FILES", ""))
+    if multi:
+        return multi
+    single = os.getenv("BOT0_STATE_FILE", "").strip()
+    if single:
+        return (Path(single),)
+    return tuple(Path(p) for p in DEFAULT_BOT0_STATE_FILES)
 
 
 def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
@@ -276,4 +315,5 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         github_app=github_app,
         bot3_state_file=_resolve_bot3_state_file(),
         bot4_state_file=_resolve_bot4_state_file(),
+        bot0_state_files=_resolve_bot0_state_files(),
     )

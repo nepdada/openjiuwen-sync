@@ -119,8 +119,11 @@ class IssueLinkReconciler:
     def reconcile(self, mapping: PrMapping) -> PrMapping:
         if not mapping.github_repo or mapping.github_pr <= 0 or not mapping.gitcode_repo:
             return mapping
+        if not mapping.is_active:
+            return mapping
         try:
-            # Stale mappings after merge/close: drop state so poller stops queueing.
+            # Stale open mappings after GH merge/close: tombstone (keep github_pr
+            # for body rewrite) so the poller stops queueing them.
             try:
                 pr_state = self._github.get_pr_state(
                     mapping.github_repo, mapping.github_pr
@@ -129,13 +132,13 @@ class IssueLinkReconciler:
                 pr_state = None
             state = str(pr_state or "").strip().lower()
             if state in {"closed", "merged"}:
-                removed = self._store.remove_mapping(
+                tombstoned = self._store.tombstone_mapping(
                     mapping.gitcode_repo, mapping.gitcode_mr
                 )
-                if removed:
+                if tombstoned:
                     log(
                         "bot4",
-                        f"issue-link: dropped mapping {mapping.gitcode_repo}#"
+                        f"issue-link: tombstoned mapping {mapping.gitcode_repo}#"
                         f"{mapping.gitcode_mr} github={mapping.github_repo}#"
                         f"{mapping.github_pr} state={state}",
                     )

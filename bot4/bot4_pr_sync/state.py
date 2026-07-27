@@ -85,12 +85,19 @@ class PrMapping:
     github_fork_repo: str = ""
     head_sha: str = ""
     updated_at: str = ""
+    # ``active`` while Bot4 syncs the open MR; ``merged`` after GitCode merge
+    # (tombstone kept for body-rewrite PR lookup; issue-link poller skips these).
+    status: str = "active"
     known_pairs: list[tuple[int, int]] = field(default_factory=list)
     tombstones: list[dict[str, Any]] = field(default_factory=list)
     pending_issue_links: list[dict[str, Any]] = field(default_factory=list)
     github_managed_block_hash: str = ""
     gitcode_managed_block_hash: str = ""
     last_github_native_issues: list[int] = field(default_factory=list)
+
+    @property
+    def is_active(self) -> bool:
+        return (self.status or "active").strip().lower() != "merged"
 
 
 @dataclass
@@ -173,6 +180,7 @@ def _pr_mapping_to_dict(mapping: PrMapping) -> dict[str, Any]:
         "github_fork_repo": mapping.github_fork_repo,
         "head_sha": mapping.head_sha,
         "updated_at": mapping.updated_at,
+        "status": mapping.status or "active",
         "known_pairs": [
             [github_issue, gitcode_issue]
             for github_issue, gitcode_issue in mapping.known_pairs
@@ -186,6 +194,9 @@ def _pr_mapping_to_dict(mapping: PrMapping) -> dict[str, Any]:
 
 
 def _pr_mapping_from_dict(item: dict[str, Any]) -> PrMapping:
+    status = str(item.get("status") or "active").strip().lower() or "active"
+    if status not in {"active", "merged"}:
+        status = "active"
     return PrMapping(
         gitcode_repo=str(item.get("gitcode_repo") or ""),
         gitcode_mr=int(item.get("gitcode_mr") or 0),
@@ -195,6 +206,7 @@ def _pr_mapping_from_dict(item: dict[str, Any]) -> PrMapping:
         github_fork_repo=str(item.get("github_fork_repo") or ""),
         head_sha=str(item.get("head_sha") or ""),
         updated_at=str(item.get("updated_at") or ""),
+        status=status,
         known_pairs=_parse_known_pairs(item.get("known_pairs")),
         tombstones=_parse_tombstones(item.get("tombstones")),
         pending_issue_links=_parse_pending_issue_links(item.get("pending_issue_links")),
@@ -287,15 +299,41 @@ class StateStore:
                 self._load()
                 return list(self._state.mappings.values())
 
+    def iter_active_mappings(self) -> list[PrMapping]:
+        """Mappings still under open-PR sync (excludes merge tombstones)."""
+        return [m for m in self.iter_mappings() if m.is_active]
+
     def upsert_mapping(self, mapping: PrMapping) -> PrMapping:
         with self._lock:
             with self._flock():
                 self._load()
                 key = mapping_key(mapping.gitcode_repo, mapping.gitcode_mr)
                 mapping.updated_at = mapping.updated_at or _utc_now()
+                if not (mapping.status or "").strip():
+                    mapping.status = "active"
                 self._state.mappings[key] = mapping
                 self._write_unlocked()
                 return mapping
+
+    def tombstone_mapping(self, gitcode_repo: str, gitcode_mr: int) -> bool:
+        """Mark a mapping merged but keep ``github_pr`` for body-rewrite lookups.
+
+        Returns True when a row was updated (or already a merge tombstone).
+        """
+        with self._lock:
+            with self._flock():
+                self._load()
+                key = mapping_key(gitcode_repo, gitcode_mr)
+                mapping = self._state.mappings.get(key)
+                if mapping is None:
+                    return False
+                if mapping.status == "merged":
+                    return True
+                mapping.status = "merged"
+                mapping.updated_at = _utc_now()
+                self._state.mappings[key] = mapping
+                self._write_unlocked()
+                return True
 
     def remove_mapping(self, gitcode_repo: str, gitcode_mr: int) -> bool:
         """Remove a PR mapping after cleanup. Returns True when a row was deleted."""

@@ -216,7 +216,10 @@ def test_reconcile_drops_mapping_when_github_pr_merged(tmp_path: Path) -> None:
     )
     reconciler.reconcile(mapping)
 
-    assert store.get_mapping("openJiuwen/test-sync", 67) is None
+    kept = store.get_mapping("openJiuwen/test-sync", 67)
+    assert kept is not None
+    assert kept.status == "merged"
+    assert kept.github_pr == 75
     github.get_pull_request.assert_not_called()
     gitcode.pulls.get.assert_not_called()
 

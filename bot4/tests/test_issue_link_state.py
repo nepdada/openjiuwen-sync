@@ -102,3 +102,48 @@ def test_remove_mapping_deletes_issue_link_substate(tmp_path: Path) -> None:
     )
     assert store.remove_mapping("openJiuwen/test-sync", 69) is True
     assert store.get_mapping("openJiuwen/test-sync", 69) is None
+
+
+def test_tombstone_mapping_keeps_github_pr_for_rewrite(tmp_path: Path) -> None:
+    """After GitCode merge, keep the row so body rewrite can still resolve #MR."""
+    store = StateStore(tmp_path / "bot4-pr-state.json")
+    store.upsert_mapping(
+        PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=74,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=120,
+            github_branch="sync/pr-74",
+        )
+    )
+    assert store.tombstone_mapping("openJiuwen/test-sync", 74) is True
+    kept = store.get_mapping("openJiuwen/test-sync", 74)
+    assert kept is not None
+    assert kept.status == "merged"
+    assert kept.github_pr == 120
+    assert store.iter_active_mappings() == []
+    assert len(store.iter_mappings()) == 1
+
+
+def test_old_mapping_defaults_to_active_status(tmp_path: Path) -> None:
+    path = tmp_path / "bot4-pr-state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mappings": {
+                    "openJiuwen/test-sync#69": {
+                        "gitcode_repo": "openJiuwen/test-sync",
+                        "gitcode_mr": 69,
+                        "github_repo": "openJiuwen-ai/test-sync",
+                        "github_pr": 80,
+                        "github_branch": "sync/pr-69",
+                    }
+                },
+                "processed_deliveries": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m = StateStore(path).get_mapping("openJiuwen/test-sync", 69)
+    assert m is not None
+    assert m.status == "active"

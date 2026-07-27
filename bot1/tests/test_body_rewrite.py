@@ -85,6 +85,62 @@ def test_rewrite_maps_bot4_pr(tmp_path: Path) -> None:
     assert out == "See [!70](https://gitcode.com/openJiuwen/test-sync/merge_requests/70)"
 
 
+def test_rewrite_maps_bot0_native_export_pr(tmp_path: Path) -> None:
+    bot0 = tmp_path / "bot0-state.json"
+    bot0.write_text(
+        json.dumps(
+            {
+                "native_exports": {
+                    "openJiuwen/test-sync#46:abc": {
+                        "gitcode_repo": "openJiuwen/test-sync",
+                        "merge_request_id": 46,
+                        "merge_commit_sha": "abc",
+                        "github_repo": "openJiuwen-ai/test-sync",
+                        "github_pr_number": 120,
+                        "export_status": "merged",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = rewrite_github_pr_body_for_gitcode(
+        "See [#120](https://github.com/openJiuwen-ai/test-sync/pull/120)",
+        github_repo="openJiuwen-ai/test-sync",
+        bot0_state_files=(bot0,),
+    )
+    assert out == "See [!46](https://gitcode.com/openJiuwen/test-sync/merge_requests/46)"
+
+
+def test_rewrite_maps_bot0_from_studio_when_prod_misses(tmp_path: Path) -> None:
+    prod = tmp_path / "bot0-prod.json"
+    studio = tmp_path / "bot0-studio.json"
+    prod.write_text(json.dumps({"native_exports": {}}), encoding="utf-8")
+    studio.write_text(
+        json.dumps(
+            {
+                "native_exports": {
+                    "openJiuwen/test-sync#74:abc": {
+                        "gitcode_repo": "openJiuwen/test-sync",
+                        "merge_request_id": 74,
+                        "merge_commit_sha": "abc",
+                        "github_repo": "openJiuwen-ai/test-sync",
+                        "github_pr_number": 200,
+                        "export_status": "merged",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = rewrite_github_pr_body_for_gitcode(
+        "See #200",
+        github_repo="openJiuwen-ai/test-sync",
+        bot0_state_files=(prod, studio),
+    )
+    assert out == "See [!74](https://gitcode.com/openJiuwen/test-sync/merge_requests/74)"
+
+
 def test_rewrite_prefers_bot1_store_over_bot4(tmp_path: Path) -> None:
     from bot1_pr_mirror.models.state import MirrorSyncRecord
     from bot1_pr_mirror.state import JsonFileStateStore

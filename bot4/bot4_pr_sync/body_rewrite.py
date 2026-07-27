@@ -5,11 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from bot4_pr_sync.bot1_registry import lookup_github_pr_by_gitcode as lookup_bot1_pr
 from bot4_pr_sync.bot3_registry import lookup_github_issue_by_gitcode
 from bot4_pr_sync.state import StateStore
+from shared.bot0_native_export_registry import (
+    lookup_github_pr_by_gitcode as lookup_bot0_pr,
+)
 from shared.cross_platform_links import (
     MappedGithubIssue,
     MappedGithubPr,
+    compose_gitcode_pr_lookups,
     prepare_gitcode_to_github_body,
 )
 
@@ -19,9 +24,14 @@ def rewrite_gitcode_mr_body_for_github(
     *,
     github_repo: str,
     bot3_state_file: Optional[Path] = None,
+    bot1_state_file: Optional[Path] = None,
+    bot0_state_file: Optional[Path] = None,
     store: Optional[StateStore] = None,
 ) -> str:
-    """Neutralize bare ``#N``, then map GitCode issue/PR links to GitHub refs."""
+    """Neutralize bare ``#N``, then map GitCode issue/PR links to GitHub refs.
+
+    PR lookup order: Bot4 own mappings, Bot1 mirrors, then Bot0 native exports.
+    """
     text = (body or "").strip()
     if not text:
         return ""
@@ -41,7 +51,7 @@ def rewrite_gitcode_mr_body_for_github(
             github_issue_number=mapped.github_issue_number,
         )
 
-    def pr_lookup(repo: str, number: int) -> Optional[MappedGithubPr]:
+    def bot4_pr_lookup(repo: str, number: int) -> Optional[MappedGithubPr]:
         if store is None:
             return None
         mapping = store.get_mapping((repo or "").strip(), int(number))
@@ -56,9 +66,42 @@ def rewrite_gitcode_mr_body_for_github(
             github_pr=int(mapping.github_pr),
         )
 
+    def bot1_pr_lookup(repo: str, number: int) -> Optional[MappedGithubPr]:
+        if bot1_state_file is None:
+            return None
+        mapped = lookup_bot1_pr(
+            bot1_state_file,
+            gitcode_repo=repo,
+            gitcode_mr=number,
+        )
+        if mapped is None:
+            return None
+        return MappedGithubPr(
+            github_repo=mapped.github_repo,
+            github_pr=mapped.github_pr,
+        )
+
+    def bot0_pr_lookup(repo: str, number: int) -> Optional[MappedGithubPr]:
+        if bot0_state_file is None:
+            return None
+        mapped = lookup_bot0_pr(
+            bot0_state_file,
+            gitcode_repo=repo,
+            gitcode_mr=number,
+            log_tag="bot4",
+        )
+        if mapped is None:
+            return None
+        return MappedGithubPr(
+            github_repo=mapped.github_repo,
+            github_pr=mapped.github_pr,
+        )
+
     return prepare_gitcode_to_github_body(
         text,
         github_repo=github_repo,
         lookup=issue_lookup,
-        pr_lookup=pr_lookup,
+        pr_lookup=compose_gitcode_pr_lookups(
+            bot4_pr_lookup, bot1_pr_lookup, bot0_pr_lookup
+        ),
     )

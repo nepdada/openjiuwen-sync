@@ -198,6 +198,24 @@ def test_poll_once_skips_reconcile_when_mapping_removed_before_lane_runs(
     assert store.get_mapping(mapping.gitcode_repo, mapping.gitcode_mr) is None
 
 
+def test_poll_once_skips_tombstoned_mappings(tmp_path: Path) -> None:
+    bot3_path = tmp_path / "bot3.json"
+    bot3_path.write_text("{}", encoding="utf-8")
+    config = make_bot4_config(tmp_path, enable_issue_link_sync=True, bot3_state_file=bot3_path)
+    store = StateStore(tmp_path / "state.json")
+    store.upsert_mapping(_mapping())
+    assert store.tombstone_mapping("openJiuwen/test-sync", 69) is True
+    reconciler = MagicMock()
+    queue = _FakeQueue()
+
+    poller = IssueLinkPoller(config, store, reconciler, queue)
+    count = poller.poll_once()
+
+    assert count == 0
+    reconciler.reconcile.assert_not_called()
+    assert queue.keys == []
+
+
 def test_poll_once_skips_when_no_mappings(tmp_path: Path) -> None:
     bot3_path = tmp_path / "bot3.json"
     bot3_path.write_text("{}", encoding="utf-8")

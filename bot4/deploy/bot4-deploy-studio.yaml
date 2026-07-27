@@ -7,7 +7,10 @@
 # Bidirectional issue-link sync: read-only mounts the `bot3-data` PVC
 #   (same claim name Bot1/Bot2 studio already use on this cluster) at
 #   /data/bot3 so the poller can cross-map GitHub<->GitCode issue numbers.
-#   Confirm the real PVC name on cluster before applying.
+# PR body rewrite also mounts `bot1-data` and `bot0-studio-data` RO so
+#   Bot1-mirrored / Bot0 native-export GitCode MRs resolve to GitHub #N.
+#   Studio Bot0 writes to PVC `bot0-studio-data` (not production `bot0-data`).
+#   Confirm the real PVC names on cluster before applying.
 #
 #   export BOT4_IMAGE=bot4-pr-sync-studio:TAG
 #   sed "s|REPLACE_ME_IMAGE|${BOT4_IMAGE}|g" bot4/deploy/bot4-deploy-studio.yaml | kubectl apply -f -
@@ -62,6 +65,10 @@ spec:
               value: "60"
             - name: BOT3_STATE_FILE
               value: /data/bot3/bot3-issue-state.json
+            - name: BOT1_STATE_FILE
+              value: /data/bot1/bot1-state.json
+            - name: BOT0_STATE_FILE
+              value: /data/bot0-studio/bot0-state.json
             - name: PROW_CONFIG
               value: /config/config.yaml
             - name: GITHUB_APP_ID
@@ -103,6 +110,12 @@ spec:
             - name: bot3-data
               mountPath: /data/bot3
               readOnly: true
+            - name: bot1-data
+              mountPath: /data/bot1
+              readOnly: true
+            - name: bot0-studio-data
+              mountPath: /data/bot0-studio
+              readOnly: true
             - name: github-app
               mountPath: /secrets/github-app
               readOnly: true
@@ -141,6 +154,16 @@ spec:
           persistentVolumeClaim:
             # Same PVC name Bot1/Bot2 studio already use on this cluster.
             claimName: bot3-data
+            readOnly: true
+        - name: bot1-data
+          persistentVolumeClaim:
+            # Same PVC Bot1/Bot2 already use; Bot4 only reads for PR link rewrite.
+            claimName: bot1-data
+            readOnly: true
+        - name: bot0-studio-data
+          persistentVolumeClaim:
+            # Studio Bot0 PVC (native_exports for test-sync). Not production bot0-data.
+            claimName: bot0-studio-data
             readOnly: true
         - name: github-app
           secret:

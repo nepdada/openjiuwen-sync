@@ -37,6 +37,8 @@ K8s namespace: prow
   ├── PVC bot1-data  → /data/bot1  (state + git 缓存)
   ├── PVC bot3-data  → /data/bot3  (只读；Bot3 Issue 映射，镜像 MR 关联 Issue)
   ├── PVC bot4-data  → /data/bot4  (只读；Bot4 PR 映射，正文里 Bot4 同步 PR 链接改写)
+  ├── PVC bot0-data  → /data/bot0  (只读；Bot0 native export)
+  ├── PVC bot0-studio-data → /data/bot0-studio  (只读；Bot0 studio native export)
   ├── Secret github-token, gitcode-token, bot1-webhook
   └── ConfigMap config (prow-config), bot1-env (可选)
 ```
@@ -45,6 +47,9 @@ K8s namespace: prow
 - 与 Bot 0 / Bot 2 **共用** `prow` 命名空间与 `github-token` / `gitcode-token` Secret 即可（路径见下文）。
 - 镜像 MR 关联 GitCode Issue 时，Deployment 会只读挂载 `bot3-data`（`BOT3_STATE_FILE=/data/bot3/bot3-issue-state.json`），与 Bot2 读 `bot1-data` 同模式。
 - 改写 Bot4 同步出的 GitHub PR 链接时，只读挂载 `bot4-data`（`BOT4_STATE_FILE=/data/bot4/bot4-pr-state.json`）。
+- 改写 Bot0 native export 的 GitHub PR 链接时，只读挂载 `bot0-data` 与
+  `bot0-studio-data`（`BOT0_STATE_FILES=/data/bot0/bot0-state.json:/data/bot0-studio/bot0-state.json`，
+  按顺序查找，先命中先用）。
 
 ---
 

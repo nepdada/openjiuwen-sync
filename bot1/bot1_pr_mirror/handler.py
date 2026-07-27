@@ -246,6 +246,7 @@ class PREventHandler:
             bot3_state_file=self._config.bot3_state_file,
             store=self._store,
             bot4_state_file=self._config.bot4_state_file,
+            bot0_state_files=self._config.bot0_state_files,
         )
 
     def _list_github_closing_issues(self, event: PullRequestEvent) -> list[int]:
