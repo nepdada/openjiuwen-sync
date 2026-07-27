@@ -205,9 +205,16 @@ def test_processor_creates_github_pr_with_meta_marker_for_bot1_skip(
     # Marker must be present on create so Bot1 opened webhook skips the PR.
     assert "bot4-pr-sync-meta" in create_body
     assert "github_branch: sync/pr-9" in create_body
+    assert create_body.startswith(
+        "GitCode PR: #9 — Hello — https://gitcode.com/openJiuwen/test-sync/merge_requests/9"
+    )
+    assert "body text" in create_body
     update_body = github.update_pull_request.call_args.kwargs["body"]
     assert "github_pr: 77" in update_body
     assert "github_pr: 0" not in update_body
+    assert update_body.startswith(
+        "GitCode PR: #9 — Hello — https://gitcode.com/openJiuwen/test-sync/merge_requests/9"
+    )
     assert store.has_delivery("d-create") is True
     mapping = store.get_mapping("openJiuwen/test-sync", 9)
     assert mapping is not None
@@ -455,6 +462,9 @@ def test_processor_ignores_closed_github_pr(tmp_path: Path, monkeypatch) -> None
     assert action == "created"
     github.create_pull_request.assert_called_once()
     create_body = github.create_pull_request.call_args.kwargs["body"]
-    assert create_body.startswith("body text")
+    assert create_body.startswith(
+        "GitCode PR: #9 — Hello — https://gitcode.com/openJiuwen/test-sync/merge_requests/9"
+    )
+    assert "body text" in create_body
     assert "bot4-pr-sync-meta" in create_body
     github.get_pr_state.assert_called_with("openJiuwen-ai/test-sync", 55)

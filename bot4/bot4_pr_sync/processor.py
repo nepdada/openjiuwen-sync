@@ -29,6 +29,7 @@ from bot4_pr_sync.mirror import resolve_github_repo
 from bot4_pr_sync.mr_details import GitCodeMrDetails, parse_mr_details, resolve_fetch_spec
 from bot4_pr_sync.state import PrMapping, StateStore
 from shared.config import MirrorTarget
+from shared.github_native_export import prepend_gitcode_pr_source_line
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
@@ -178,7 +179,16 @@ class PrSyncProcessor:
             mr=mr,
         )
 
-        visible_body = strip_bot4_meta(mr.description)
+        web_url = (mr.web_url or "").strip() or (
+            f"https://gitcode.com/{event.gitcode_repo_full}"
+            f"/merge_requests/{mr.merge_request_id}"
+        )
+        visible_body = prepend_gitcode_pr_source_line(
+            strip_bot4_meta(mr.description),
+            gitcode_mr=mr.merge_request_id,
+            title=mr.title,
+            web_url=web_url,
+        )
         meta_fields = {
             "schema_version": "1",
             "source": "gitcode",

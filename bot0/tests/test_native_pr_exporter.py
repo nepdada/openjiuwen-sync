@@ -153,6 +153,7 @@ def test_build_github_pr_title_and_body() -> None:
     )
     body = build_github_pr_body(mr)
     assert body.startswith("<!-- bot0-gitcode-native-export -->")
+    assert "GitCode PR: #123 — Add feature — https://gitcode.com/openJiuwen/test-sync/merge_requests/123" in body
     assert "Native GitCode PR body" in body
     assert "**Source branch:**" not in body
 
@@ -173,7 +174,10 @@ def test_parse_mr_details_uses_head_ref_when_source_branch_missing() -> None:
     )
     mr = parse_mr_details(pull, fallback=event)
     assert mr.source_branch == "develop"
-    assert build_github_pr_body(mr) == "<!-- bot0-gitcode-native-export -->"
+    body = build_github_pr_body(mr)
+    assert body.startswith("<!-- bot0-gitcode-native-export -->")
+    assert "GitCode PR: #48 — test — " in body
+    assert "/merge_requests/48" in body
 
 
 def test_exporter_creates_branch_pr_and_merges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
