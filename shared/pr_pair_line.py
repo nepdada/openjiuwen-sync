@@ -107,12 +107,19 @@ def format_pr_pair_line(
 
 
 def strip_pr_pair_line(body: str | None) -> str:
-    """Remove managed pairing / legacy source attribution lines from ``body``."""
+    """Remove managed pairing / legacy source attribution lines from ``body``.
+
+    Does not trim the whole body: callers that round-trip GitCode/GitHub
+    descriptions must not PATCH solely because a trailing space was dropped.
+    Excess blank lines left by removals are still collapsed.
+    """
     cleaned = body or ""
     cleaned = _PAIR_LINE_RE.sub("", cleaned)
     cleaned = _GITCODE_SOURCE_LINE_RE.sub("", cleaned)
     cleaned = _GITHUB_SOURCE_LINE_RE.sub("", cleaned)
-    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    # Collapse blank runs and drop leading newlines left by removing a top
+    # Paired/source line — but never trim trailing spaces on the last line.
+    return re.sub(r"\n{3,}", "\n\n", cleaned).lstrip("\n")
 
 
 def upsert_pr_pair_line(
@@ -148,6 +155,17 @@ def upsert_pr_pair_line(
         github_url=github_url,
         gitcode_url=gitcode_url,
     )
+    text_body = body or ""
+    # Exact canonical line already present: do not rebuild (avoids no-op PATCHes
+    # from strip/reinsert whitespace churn around related-issues fences).
+    if (
+        re.search(rf"^{re.escape(line)}$", text_body, re.MULTILINE)
+        and not _GITCODE_SOURCE_LINE_RE.search(text_body)
+        and not _GITHUB_SOURCE_LINE_RE.search(text_body)
+        and len(_PAIR_LINE_RE.findall(text_body)) <= 1
+    ):
+        return text_body
+
     text = strip_pr_pair_line(body)
 
     idx = text.find(_BOT1_META_END)
@@ -160,5 +178,5 @@ def upsert_pr_pair_line(
         return f"{before}\n\n{line}"
 
     if text:
-        return f"{line}\n\n{text}"
+        return f"{line}\n\n{text.lstrip('\n')}"
     return line

@@ -157,6 +157,38 @@ def test_strip_pr_pair_line_plain_and_markdown() -> None:
     assert strip_pr_pair_line(md) == "Visible"
 
 
+def test_strip_pr_pair_line_preserves_trailing_whitespace() -> None:
+    body = (
+        "<!-- bot1-related-issues -->\n"
+        "Linked Closing Issues:\n"
+        "- [#2755](https://gitcode.com/openJiuwen/jiuwenswarm/issues/2755)\n"
+        "<!-- /bot1-related-issues --> "
+    )
+    assert strip_pr_pair_line(body) == body
+    assert strip_pr_pair_line(body).endswith(" ")
+
+
+def test_upsert_preserves_trailing_whitespace_when_pair_unchanged() -> None:
+    body = (
+        "Paired: [GitHub #1](https://github.com/a/b/pull/1) "
+        "↔ [GitCode !2](https://gitcode.com/o/r/merge_requests/2)\n\n"
+        "<!-- bot1-related-issues -->\n"
+        "Linked Closing Issues:\n"
+        "- [#9](https://gitcode.com/o/r/issues/9)\n"
+        "<!-- /bot1-related-issues --> "
+    )
+    out = upsert_pr_pair_line(
+        body,
+        github_pr=1,
+        gitcode_mr=2,
+        github_repo="a/b",
+        gitcode_owner="o",
+        gitcode_repo="r",
+    )
+    assert out.endswith(" ")
+    assert out == body
+
+
 def test_strip_legacy_source_attribution_lines() -> None:
     body = (
         "GitCode PR: #9 — Hello — https://gitcode.com/o/r/merge_requests/9\n\n"
