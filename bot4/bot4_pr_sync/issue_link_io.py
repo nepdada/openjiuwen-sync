@@ -30,14 +30,17 @@ from shared.issue_links import (
     upsert_related_issues_block,
 )
 from shared.logging.console import log
+from shared.pr_pair_line import format_pr_pair_line, upsert_pr_pair_line
 
 __all__ = [
     "read_github_pr_body",
     "read_github_native_closing_issues",
     "ensure_github_related_issues_block",
+    "ensure_github_pr_pair_line",
     "list_gitcode_linked_issue_numbers",
     "read_gitcode_mr_body",
     "ensure_gitcode_related_issues_block",
+    "ensure_gitcode_pr_pair_line",
 ]
 
 
@@ -129,6 +132,46 @@ def ensure_github_related_issues_block(
             )
             return None
     return wanted_pairs, block_hash
+
+
+def ensure_github_pr_pair_line(
+    github: GitHubSyncClient,
+    *,
+    github_repo: str,
+    github_pr: int,
+    gitcode_mr: int,
+) -> bool:
+    """Ensure visible ``Paired: GitHub #N ↔ GitCode !M`` on the GitHub PR body."""
+    if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
+        return False
+    try:
+        current = read_github_pr_body(github, github_repo, github_pr)
+    except httpx.HTTPError as exc:
+        log(
+            "bot4",
+            f"fetch GitHub PR {github_repo}#{github_pr} for pair line failed: {exc}",
+        )
+        return False
+    updated = upsert_pr_pair_line(
+        current, github_pr=github_pr, gitcode_mr=gitcode_mr
+    )
+    needle = format_pr_pair_line(github_pr=github_pr, gitcode_mr=gitcode_mr)
+    if updated == current and needle in current:
+        return True
+    try:
+        github.update_pull_request(github_repo, github_pr, body=updated)
+    except httpx.HTTPError as exc:
+        log(
+            "bot4",
+            f"pair line update failed on GitHub PR {github_repo}#{github_pr}: {exc}",
+        )
+        return False
+    log(
+        "bot4",
+        f"wrote pair line on GitHub PR {github_repo}#{github_pr} "
+        f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+    )
+    return True
 
 
 # --- GitCode (mirror MR repo) --------------------------------------------
@@ -228,3 +271,49 @@ def ensure_gitcode_related_issues_block(
             )
             return None
     return wanted_pairs, block_hash
+
+
+def ensure_gitcode_pr_pair_line(
+    gitcode: GitCode,
+    *,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    github_pr: int,
+    gitcode_mr: int,
+) -> bool:
+    """Ensure visible ``Paired: GitHub #N ↔ GitCode !M`` on the GitCode MR body."""
+    if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
+        return False
+    try:
+        current = read_gitcode_mr_body(
+            gitcode, owner=owner, repo=repo, pr_number=pr_number
+        )
+    except GitCodeAPIError as exc:
+        log(
+            "bot4",
+            f"fetch GitCode MR {owner}/{repo}!{pr_number} for pair line failed: {exc}",
+        )
+        return False
+    updated = upsert_pr_pair_line(
+        current, github_pr=github_pr, gitcode_mr=gitcode_mr
+    )
+    needle = format_pr_pair_line(github_pr=github_pr, gitcode_mr=gitcode_mr)
+    if updated == current and needle in current:
+        return True
+    try:
+        gitcode.pulls.update(
+            number=pr_number, owner=owner, repo=repo, body=updated
+        )
+    except GitCodeAPIError as exc:
+        log(
+            "bot4",
+            f"pair line update failed on GitCode MR {owner}/{repo}!{pr_number}: {exc}",
+        )
+        return False
+    log(
+        "bot4",
+        f"wrote pair line on GitCode MR {owner}/{repo}!{pr_number} "
+        f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+    )
+    return True

@@ -93,6 +93,7 @@ def test_update_mirror_pr_refreshes_description_only(monkeypatch) -> None:
     assert "Source body from GitHub" in kwargs["body"]
     assert "<!-- bot1-related-issues -->" in kwargs["body"]
     assert "#24" in kwargs["body"]
+    assert "Paired: GitHub #1 ↔ GitCode !9" in kwargs["body"]
     client.issues.update.assert_not_called()
 
 

@@ -34,6 +34,37 @@ def _write_bot3_state(path: Path) -> None:
     )
 
 
+def _bind_mutable_github(github: MagicMock, initial: str = "") -> dict[str, str]:
+    """Keep get/update PR body in sync so pair-line follow-up writes preserve fences."""
+    state = {"body": initial}
+
+    def _get(*_a, **_k):
+        return {"body": state["body"]}
+
+    def _update(*_a, **kwargs):
+        if "body" in kwargs:
+            state["body"] = str(kwargs["body"])
+
+    github.get_pull_request.side_effect = _get
+    github.update_pull_request.side_effect = _update
+    return state
+
+
+def _bind_mutable_gitcode(gitcode: MagicMock, initial: str = "") -> dict[str, str]:
+    state = {"body": initial}
+
+    def _get(**_k):
+        return SimpleNamespace(body=state["body"])
+
+    def _update(**kwargs):
+        if "body" in kwargs:
+            state["body"] = str(kwargs["body"])
+
+    gitcode.pulls.get.side_effect = _get
+    gitcode.pulls.update.side_effect = _update
+    return state
+
+
 def test_ensure_github_removes_legacy_related_issue_line() -> None:
     github = MagicMock()
     github.get_pull_request.return_value = {
@@ -100,12 +131,12 @@ def test_reconcile_adds_mapped_pair_to_both_bodies(tmp_path: Path) -> None:
 
     github = MagicMock()
     github.get_pr_state.return_value = "open"
-    github.get_pull_request.return_value = {"body": ""}
     github.fetch_closing_issue_numbers_graphql.return_value = []
+    gh_body = _bind_mutable_github(github)
 
     gitcode = MagicMock()
     gitcode.pulls.list_issues.return_value = [SimpleNamespace(number=20)]
-    gitcode.pulls.get.return_value = SimpleNamespace(body="")
+    gc_body = _bind_mutable_gitcode(gitcode)
 
     reconciler = IssueLinkReconciler(
         github=github,
@@ -118,13 +149,13 @@ def test_reconcile_adds_mapped_pair_to_both_bodies(tmp_path: Path) -> None:
 
     assert updated.known_pairs == [(10, 20)]
 
-    written_github_body = github.update_pull_request.call_args.kwargs["body"]
-    assert NEUTRAL_FENCE_MARKERS.start in written_github_body
-    assert "Fixes #10" in written_github_body
+    assert NEUTRAL_FENCE_MARKERS.start in gh_body["body"]
+    assert "Fixes #10" in gh_body["body"]
+    assert "Paired: GitHub #80 ↔ GitCode !69" in gh_body["body"]
 
-    written_gitcode_body = gitcode.pulls.update.call_args.kwargs["body"]
-    assert NEUTRAL_FENCE_MARKERS.start in written_gitcode_body
-    assert "[#20]" in written_gitcode_body
+    assert NEUTRAL_FENCE_MARKERS.start in gc_body["body"]
+    assert "[#20]" in gc_body["body"]
+    assert "Paired: GitHub #80 ↔ GitCode !69" in gc_body["body"]
 
     persisted = store.get_mapping("openJiuwen/test-sync", 69)
     assert persisted is not None
@@ -157,14 +188,14 @@ def test_reconcile_tombstones_gitcode_unlink(tmp_path: Path) -> None:
 
     github = MagicMock()
     github.get_pr_state.return_value = "open"
-    github.get_pull_request.return_value = {"body": github_body}
     # GitHub still has this closing issue natively/managed.
     github.fetch_closing_issue_numbers_graphql.return_value = [10]
+    gh_body = _bind_mutable_github(github, github_body)
 
     gitcode = MagicMock()
     # GitCode has neither native nor managed association for issue 20.
     gitcode.pulls.list_issues.return_value = []
-    gitcode.pulls.get.return_value = SimpleNamespace(body="")
+    gc_body = _bind_mutable_gitcode(gitcode)
 
     reconciler = IssueLinkReconciler(
         github=github,
@@ -182,11 +213,12 @@ def test_reconcile_tombstones_gitcode_unlink(tmp_path: Path) -> None:
     assert tombstone["gitcode_issue"] == 20
     assert tombstone["removed_by"] == "gitcode"
 
-    written_github_body = github.update_pull_request.call_args.kwargs["body"]
-    assert "Fixes #10" not in written_github_body
+    assert "Fixes #10" not in gh_body["body"]
+    assert "Paired: GitHub #80 ↔ GitCode !69" in gh_body["body"]
 
-    # GitCode body had no fence and desired pairs are empty — no write needed.
-    gitcode.pulls.update.assert_not_called()
+    # Related-issues fence stays empty; poller still backfills the Paired line.
+    assert "Paired: GitHub #80 ↔ GitCode !69" in gc_body["body"]
+    assert NEUTRAL_FENCE_MARKERS.start not in gc_body["body"]
 
     persisted = store.get_mapping("openJiuwen/test-sync", 69)
     assert persisted is not None

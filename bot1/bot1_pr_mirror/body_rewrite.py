@@ -19,6 +19,7 @@ from shared.cross_platform_links import (
     prepare_github_to_gitcode_body,
 )
 from shared.issue_links import strip_related_issues_block
+from shared.pr_pair_line import strip_pr_pair_line
 
 
 def rewrite_github_pr_body_for_gitcode(
@@ -35,10 +36,10 @@ def rewrite_github_pr_body_for_gitcode(
 
     PR lookup order: Bot1 active syncs, Bot4 mappings, then Bot0 native exports
     (production and/or studio state files, first match wins).
-    Related-issues fences and Bot4 meta are stripped so body sync does not
-    carry managed blocks into ``bot1-source-body`` (issue-link poller owns them).
+    Related-issues fences, Bot4 meta, and the Paired line are stripped so body
+    sync does not carry managed blocks into ``bot1-source-body``.
     """
-    text = strip_related_issues_block(strip_bot4_meta(body))
+    text = strip_pr_pair_line(strip_related_issues_block(strip_bot4_meta(body)))
     if not text:
         return ""
 

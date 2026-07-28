@@ -32,6 +32,7 @@ from bot4_pr_sync.state import PrMapping, StateStore
 from shared.config import MirrorTarget
 from shared.github_native_export import prepend_gitcode_pr_source_line
 from shared.issue_links import preserve_related_issues_block, strip_related_issues_block
+from shared.pr_pair_line import strip_pr_pair_line, upsert_pr_pair_line
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
@@ -193,14 +194,6 @@ class PrSyncProcessor:
             mr=mr,
         )
 
-        visible_body = self._github_visible_body(
-            mr.description,
-            github_repo=github_repo,
-            gitcode_mr=mr.merge_request_id,
-            title=mr.title,
-            web_url=mr.web_url,
-            gitcode_repo_full=event.gitcode_repo_full,
-        )
         meta_fields = {
             "schema_version": "1",
             "source": "gitcode",
@@ -214,6 +207,15 @@ class PrSyncProcessor:
             if existing_pr:
                 github_pr = existing_pr
                 meta_fields["github_pr"] = str(github_pr)
+                visible_body = self._github_visible_body(
+                    mr.description,
+                    github_repo=github_repo,
+                    gitcode_mr=mr.merge_request_id,
+                    github_pr=github_pr,
+                    title=mr.title,
+                    web_url=mr.web_url,
+                    gitcode_repo_full=event.gitcode_repo_full,
+                )
                 previous_body = ""
                 try:
                     previous_body = str(
@@ -240,6 +242,15 @@ class PrSyncProcessor:
             else:
                 # Include bot4-pr-sync-meta on create so Bot1's opened webhook can skip
                 # before the follow-up update fills in github_pr.
+                visible_body = self._github_visible_body(
+                    mr.description,
+                    github_repo=github_repo,
+                    gitcode_mr=mr.merge_request_id,
+                    github_pr=0,
+                    title=mr.title,
+                    web_url=mr.web_url,
+                    gitcode_repo_full=event.gitcode_repo_full,
+                )
                 create_fields = {**meta_fields, "github_pr": "0"}
                 create_body = upsert_bot4_meta(visible_body, fields=create_fields)
                 github_pr = self._github.create_pull_request(
@@ -251,6 +262,15 @@ class PrSyncProcessor:
                     maintainer_can_modify=False,
                 )
                 meta_fields["github_pr"] = str(github_pr)
+                visible_body = self._github_visible_body(
+                    mr.description,
+                    github_repo=github_repo,
+                    gitcode_mr=mr.merge_request_id,
+                    github_pr=github_pr,
+                    title=mr.title,
+                    web_url=mr.web_url,
+                    gitcode_repo_full=event.gitcode_repo_full,
+                )
                 body = upsert_bot4_meta(visible_body, fields=meta_fields)
                 self._github.update_pull_request(github_repo, github_pr, body=body)
                 action = "created"
@@ -609,12 +629,13 @@ class PrSyncProcessor:
         *,
         github_repo: str,
         gitcode_mr: int,
+        github_pr: int = 0,
         title: str = "",
         web_url: str = "",
         gitcode_repo_full: str = "",
     ) -> str:
-        """Strip meta + related-issues fence, rewrite links, prepend source line."""
-        visible = strip_bot4_meta(description)
+        """Strip managed blocks, rewrite links, prepend Paired + source lines."""
+        visible = strip_pr_pair_line(strip_bot4_meta(description))
         visible = strip_related_issues_block(visible)
         rewritten = rewrite_gitcode_mr_body_for_github(
             visible,
@@ -630,12 +651,17 @@ class PrSyncProcessor:
             if gitcode_repo_full
             else ""
         )
-        return prepend_gitcode_pr_source_line(
+        out = prepend_gitcode_pr_source_line(
             rewritten,
             gitcode_mr=gitcode_mr,
             title=title,
             web_url=source_url,
         )
+        if int(github_pr) > 0 and int(gitcode_mr) > 0:
+            out = upsert_pr_pair_line(
+                out, github_pr=int(github_pr), gitcode_mr=int(gitcode_mr)
+            )
+        return out
 
     def _sync_title_body_only(
         self,
@@ -651,6 +677,7 @@ class PrSyncProcessor:
             mr.description,
             github_repo=github_repo,
             gitcode_mr=mr.merge_request_id,
+            github_pr=github_pr,
             title=mr.title,
             web_url=mr.web_url,
             gitcode_repo_full=event.gitcode_repo_full,
@@ -714,7 +741,17 @@ class PrSyncProcessor:
         mr: GitCodeMrDetails,
         fields: dict[str, str],
     ) -> None:
-        body = upsert_bot4_meta(strip_bot4_meta(mr.description), fields=fields)
+        visible = strip_bot4_meta(mr.description)
+        try:
+            github_pr = int(str(fields.get("github_pr") or "0"))
+        except ValueError:
+            github_pr = 0
+        gitcode_mr = mr.merge_request_id
+        if github_pr > 0 and gitcode_mr > 0:
+            visible = upsert_pr_pair_line(
+                visible, github_pr=github_pr, gitcode_mr=gitcode_mr
+            )
+        body = upsert_bot4_meta(visible, fields=fields)
         # Avoid noop writes that can retrigger webhooks.
         if body.strip() == (mr.description or "").strip():
             return

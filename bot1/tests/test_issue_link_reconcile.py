@@ -191,6 +191,13 @@ def test_reconcile_uses_graphql_only_for_github_native_and_tracks_snapshot(
     assert captured["prev_github_native_issues"] == [9]
     assert captured["github_native_observation_ok"] is True
     assert updated.last_github_native_issues == []
+    # Issue-link poller also backfills the visible Paired line.
+    mirror.ensure_pr_pair_line.assert_called_once_with(
+        42, github_pr=123, gitcode_mr=42
+    )
+    github.ensure_pr_pair_line.assert_called_once_with(
+        "acme", "demo", 123, github_pr=123, gitcode_mr=42
+    )
 
 
 def test_reconcile_skips_native_snapshot_update_when_graphql_fails(
