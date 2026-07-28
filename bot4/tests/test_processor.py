@@ -214,7 +214,7 @@ def test_processor_creates_github_pr_with_meta_marker_for_bot1_skip(
     assert "github_pr: 0" not in update_body
     assert update_body.startswith(
         "Paired: [GitHub #77](https://github.com/openJiuwen-ai/test-sync/pull/77) "
-        "↔ [GitCode !9](https://gitcode.com/openJiuwen/test-sync/pull/9)"
+        "↔ [GitCode !9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)"
     )
     assert "GitCode PR:" not in update_body
     assert store.has_delivery("d-create") is True
@@ -517,7 +517,7 @@ def test_processor_edit_same_sha_updates_title_body(tmp_path: Path) -> None:
     assert kwargs["title"] == "Edited title"
     assert kwargs["body"].startswith(
         "Paired: [GitHub #77](https://github.com/openJiuwen-ai/test-sync/pull/77) "
-        "↔ [GitCode !9](https://gitcode.com/openJiuwen/test-sync/pull/9)"
+        "↔ [GitCode !9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)"
     )
     assert "#\u200b9" in kwargs["body"]
     assert "bot4-pr-sync-meta" in kwargs["body"]
@@ -527,7 +527,7 @@ def test_processor_edit_same_sha_updates_title_body(tmp_path: Path) -> None:
     gc_body = gitcode.pulls.update.call_args.kwargs["body"]
     assert (
         "Paired: [GitHub #77](https://github.com/openJiuwen-ai/test-sync/pull/77) "
-        "↔ [GitCode !9](https://gitcode.com/openJiuwen/test-sync/pull/9)"
+        "↔ [GitCode !9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)"
     ) in gc_body
 
 

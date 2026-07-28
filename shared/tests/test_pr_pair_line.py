@@ -1,6 +1,7 @@
 """Tests for visible cross-platform PR pairing lines."""
 
 from shared.pr_pair_line import (
+    canonicalize_gitcode_mr_url,
     format_pr_pair_line,
     strip_pr_pair_line,
     upsert_pr_pair_line,
@@ -18,12 +19,12 @@ def test_format_pr_pair_line_with_markdown_urls() -> None:
         )
         == (
             "Paired: [GitHub #42](https://github.com/org/gh/pull/42) "
-            "↔ [GitCode !18](https://gitcode.com/openJiuwen/test-sync/pull/18)"
+            "↔ [GitCode !18](https://gitcode.com/openJiuwen/test-sync/merge_requests/18)"
         )
     )
 
 
-def test_format_uses_explicit_urls_when_provided() -> None:
+def test_format_canonicalizes_explicit_gitcode_pull_url() -> None:
     assert (
         format_pr_pair_line(
             github_pr=1,
@@ -33,9 +34,66 @@ def test_format_uses_explicit_urls_when_provided() -> None:
         )
         == (
             "Paired: [GitHub #1](https://github.com/a/b/pull/1) "
-            "↔ [GitCode !2](https://gitcode.com/c/d/pull/2)"
+            "↔ [GitCode !2](https://gitcode.com/c/d/merge_requests/2)"
         )
     )
+
+
+def test_canonicalize_gitcode_mr_url_pull_and_merge_requests() -> None:
+    assert (
+        canonicalize_gitcode_mr_url(
+            "https://gitcode.com/openJiuwen/jiuwenswarm/pull/4232"
+        )
+        == "https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/4232"
+    )
+    assert (
+        canonicalize_gitcode_mr_url(
+            "https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/4232"
+        )
+        == "https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/4232"
+    )
+    assert (
+        canonicalize_gitcode_mr_url(
+            "",
+            owner="openJiuwen",
+            repo="jiuwenswarm",
+            number=4232,
+        )
+        == "https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/4232"
+    )
+
+
+def test_upsert_idempotent_across_pull_and_merge_requests_forms() -> None:
+    """Bot1 /pull/ vs Bot4 web_url /merge_requests/ must not thrash."""
+    with_pull = (
+        "Paired: [GitHub #1693](https://github.com/openJiuwen-ai/jiuwenswarm/pull/1693) "
+        "↔ [GitCode !4232](https://gitcode.com/openJiuwen/jiuwenswarm/pull/4232)\n\n"
+        "body"
+    )
+    with_mr = upsert_pr_pair_line(
+        with_pull,
+        github_pr=1693,
+        gitcode_mr=4232,
+        github_repo="openJiuwen-ai/jiuwenswarm",
+        gitcode_owner="openJiuwen",
+        gitcode_repo="jiuwenswarm",
+        gitcode_url="https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/4232",
+    )
+    assert (
+        "[GitCode !4232](https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/4232)"
+        in with_mr
+    )
+    assert "/pull/4232" not in with_mr
+
+    again = upsert_pr_pair_line(
+        with_mr,
+        github_pr=1693,
+        gitcode_mr=4232,
+        github_repo="openJiuwen-ai/jiuwenswarm",
+        gitcode_owner="openJiuwen",
+        gitcode_repo="jiuwenswarm",
+    )
+    assert again == with_mr
 
 
 def test_upsert_prepends_and_replaces() -> None:
@@ -49,7 +107,7 @@ def test_upsert_prepends_and_replaces() -> None:
     )
     assert body.startswith(
         "Paired: [GitHub #1](https://github.com/o/r/pull/1) "
-        "↔ [GitCode !2](https://gitcode.com/gc/mirror/pull/2)"
+        "↔ [GitCode !2](https://gitcode.com/gc/mirror/merge_requests/2)"
     )
     assert "hello" in body
 
@@ -85,7 +143,7 @@ def test_upsert_after_bot1_meta() -> None:
     assert out.index("<!-- /bot1-mirror-meta -->") < out.index("Paired:")
     assert out.index("Paired:") < out.index("GitHub PR mirror")
     assert "https://github.com/acme/demo/pull/3" in out
-    assert "https://gitcode.com/org/mirror/pull/11" in out
+    assert "https://gitcode.com/org/mirror/merge_requests/11" in out
 
 
 def test_strip_pr_pair_line_plain_and_markdown() -> None:
@@ -94,7 +152,7 @@ def test_strip_pr_pair_line_plain_and_markdown() -> None:
 
     md = (
         "Paired: [GitHub #3](https://github.com/a/b/pull/3) "
-        "↔ [GitCode !11](https://gitcode.com/c/d/pull/11)\n\nVisible"
+        "↔ [GitCode !11](https://gitcode.com/c/d/merge_requests/11)\n\nVisible"
     )
     assert strip_pr_pair_line(md) == "Visible"
 
@@ -124,6 +182,7 @@ def test_upsert_strips_legacy_source_lines() -> None:
     assert "GitCode PR:" not in out
     assert out.startswith("Paired:")
     assert "body text" in out
+    assert "merge_requests/9" in out
 
 
 def test_upsert_noop_for_invalid_numbers() -> None:

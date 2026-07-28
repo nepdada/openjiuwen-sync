@@ -2,7 +2,11 @@
 
 Format (human-visible, outside hidden meta)::
 
-    Paired: [GitHub #42](https://github.com/org/repo/pull/42) ↔ [GitCode !18](https://gitcode.com/org/repo/pull/18)
+    Paired: [GitHub #42](https://github.com/org/repo/pull/42) ↔ [GitCode !18](https://gitcode.com/org/repo/merge_requests/18)
+
+GitCode MR links are always canonicalized to ``/merge_requests/N`` (GitCode API
+``web_url`` form). Callers that previously synthesized ``/pull/N`` or passed a
+``/pull/N`` ``web_url`` no longer fight each other on body rewrites.
 """
 
 from __future__ import annotations
@@ -26,6 +30,12 @@ _GITHUB_SOURCE_LINE_RE = re.compile(
     re.MULTILINE,
 )
 _BOT1_META_END = "<!-- /bot1-mirror-meta -->"
+# Accept /pull/, /pulls/, /merge_requests/ and rewrite to merge_requests.
+_GITCODE_MR_URL_RE = re.compile(
+    r"^(https?://gitcode\.com/[^/\s]+/[^/\s]+)/(?:pulls?|merge_requests)/(\d+)/?"
+    r"(?:\?[^#\s]*)?(?:#[^\s]*)?$",
+    re.IGNORECASE,
+)
 
 
 def github_pull_url(github_repo: str, number: int) -> str:
@@ -34,12 +44,38 @@ def github_pull_url(github_repo: str, number: int) -> str:
     return f"https://github.com/{repo}/pull/{int(number)}"
 
 
-def gitcode_pull_url(owner: str, repo: str, number: int) -> str:
-    """Synthesize a GitCode PR URL (``/pull/N`` form)."""
+def gitcode_mr_url(owner: str, repo: str, number: int) -> str:
+    """Synthesize a GitCode MR URL (canonical ``/merge_requests/N`` form)."""
     return (
         f"https://gitcode.com/{(owner or '').strip()}/{(repo or '').strip()}"
-        f"/pull/{int(number)}"
+        f"/merge_requests/{int(number)}"
     )
+
+
+def gitcode_pull_url(owner: str, repo: str, number: int) -> str:
+    """Alias for :func:`gitcode_mr_url` (kept for callers/tests)."""
+    return gitcode_mr_url(owner, repo, number)
+
+
+def canonicalize_gitcode_mr_url(
+    url: str,
+    *,
+    owner: str = "",
+    repo: str = "",
+    number: int = 0,
+) -> str:
+    """Normalize a GitCode MR URL to ``https://gitcode.com/{owner}/{repo}/merge_requests/{n}``.
+
+    ``/pull/N`` and ``/pulls/N`` are rewritten to ``/merge_requests/N``. When ``url``
+    is empty or unrecognized, synthesize from ``owner`` / ``repo`` / ``number``.
+    """
+    text = (url or "").strip()
+    matched = _GITCODE_MR_URL_RE.match(text)
+    if matched:
+        return f"{matched.group(1)}/merge_requests/{int(matched.group(2))}"
+    if (owner or "").strip() and (repo or "").strip() and int(number) > 0:
+        return gitcode_mr_url(owner, repo, int(number))
+    return text
 
 
 def format_pr_pair_line(
@@ -58,9 +94,12 @@ def format_pr_pair_line(
     gh_url = (github_url or "").strip()
     if not gh_url and (github_repo or "").strip():
         gh_url = github_pull_url(github_repo, gh_n)
-    gc_url = (gitcode_url or "").strip()
-    if not gc_url and (gitcode_owner or "").strip() and (gitcode_repo or "").strip():
-        gc_url = gitcode_pull_url(gitcode_owner, gitcode_repo, gc_n)
+    gc_url = canonicalize_gitcode_mr_url(
+        gitcode_url,
+        owner=gitcode_owner,
+        repo=gitcode_repo,
+        number=gc_n,
+    )
 
     gh = f"[GitHub #{gh_n}]({gh_url})" if gh_url else f"GitHub #{gh_n}"
     gc = f"[GitCode !{gc_n}]({gc_url})" if gc_url else f"GitCode !{gc_n}"
