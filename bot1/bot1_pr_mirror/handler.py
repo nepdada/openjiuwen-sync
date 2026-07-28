@@ -1136,6 +1136,14 @@ class PREventHandler:
 
         now = _utc_now()
         existing = self._store.get_pending_pr(event.state_key)
+        blocked_sha = ""
+        block_reason = ""
+        if existing is not None:
+            blocked_sha = str(existing.blocked_head_sha or "")
+            block_reason = str(existing.mirror_block_reason or "")
+            if blocked_sha and normalize_sha(head_sha) != normalize_sha(blocked_sha):
+                blocked_sha = ""
+                block_reason = ""
         pending = PendingPR(
             state_key=event.state_key,
             github_repo=event.github_repo,
@@ -1153,6 +1161,10 @@ class PREventHandler:
             last_action=event.action,
             queued_at=existing.queued_at if existing else now,
             updated_at=now,
+            cla_guidance_posted=bool(existing.cla_guidance_posted) if existing else False,
+            lfs_warning_posted=bool(existing.lfs_warning_posted) if existing else False,
+            mirror_block_reason=block_reason,
+            blocked_head_sha=blocked_sha,
         )
         self._store.add_pending_pr(pending)
         log(

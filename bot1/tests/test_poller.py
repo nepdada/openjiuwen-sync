@@ -120,6 +120,201 @@ def _mock_open_gate(mock_gate_cls) -> MagicMock:
     return gate
 
 
+def test_run_once_continues_after_mirror_sync_error(tmp_path: Path) -> None:
+    """One LFS/push failure must not abort the rest of the pending cycle."""
+    from bot1_pr_mirror.git_sync import GitSyncError
+
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    first = _pending_from_opened()
+    second = replace(
+        first,
+        state_key="acme/demo#456",
+        github_pr=456,
+        pr_url="https://github.com/acme/demo/pull/456",
+    )
+    store.add_pending_pr(first)
+    store.add_pending_pr(second)
+
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    def _execute_sync(event):
+        if event.github_pr == 123:
+            raise GitSyncError(
+                "git push --force gitcode FETCH_HEAD:refs/heads/github-pr-123 failed: "
+                "LFS objects are missing"
+            )
+        return ProcessResult(
+            action=event.action,
+            state_key=event.state_key,
+            skipped=False,
+            reason="synced",
+            head_sha=event.head_sha,
+            mirror_branch=f"github-pr-{event.github_pr}",
+            gitcode_pr_number=99,
+        )
+
+    handler.execute_sync.side_effect = _execute_sync
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.GitHubPRClient"
+    ) as mock_client_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ):
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {"ready": True, "reason": "ready"}
+        mock_client_cls.return_value.__enter__.return_value.create_issue_comment.return_value = {
+            "id": 1
+        }
+        outcomes = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).run_once(log_waiting=False)
+
+    by_key = {item.state_key: item for item in outcomes}
+    assert by_key["acme/demo#123"].status == "waiting"
+    assert by_key["acme/demo#123"].reason == "lfs_objects_missing"
+    assert by_key["acme/demo#456"].status == "mirrored"
+    assert by_key["acme/demo#456"].reason == "synced"
+    blocked = store.get_pending_pr("acme/demo#123")
+    assert blocked is not None
+    assert blocked.mirror_block_reason == "lfs_objects_missing"
+    assert blocked.blocked_head_sha == first.head_sha
+    assert blocked.lfs_warning_posted is True
+    assert store.get_pending_pr("acme/demo#456") is None
+
+
+def test_lfs_block_skips_same_sha_without_reposting_warning(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    pending = replace(
+        _pending_from_opened(),
+        mirror_block_reason="lfs_objects_missing",
+        blocked_head_sha="abc123def4567890abcdef1234567890abcdef12",
+        head_sha="abc123def4567890abcdef1234567890abcdef12",
+        lfs_warning_posted=True,
+    )
+    store.add_pending_pr(pending)
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.GitHubPRClient"
+    ) as mock_client_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ):
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.get_pr.return_value = {
+            "state": "open",
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "head": {"sha": "abc123def4567890abcdef1234567890abcdef12"},
+            "user": {"login": "octocat"},
+        }
+        gate.is_ready_for_mirror.return_value = {"ready": True, "reason": "ready"}
+        client = mock_client_cls.return_value.__enter__.return_value
+        outcome = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).process_state_key("acme/demo#123")
+
+    assert outcome is not None
+    assert outcome.status == "waiting"
+    assert outcome.reason == "lfs_objects_missing"
+    handler.execute_sync.assert_not_called()
+    client.create_issue_comment.assert_not_called()
+
+
+def test_lfs_block_clears_when_head_sha_changes(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    pending = replace(
+        _pending_from_opened(),
+        mirror_block_reason="lfs_objects_missing",
+        blocked_head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        lfs_warning_posted=True,
+    )
+    store.add_pending_pr(pending)
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    handler.execute_sync.return_value = ProcessResult(
+        action="synchronize",
+        state_key="acme/demo#123",
+        skipped=False,
+        reason="synced",
+        head_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        mirror_branch="github-pr-123",
+        gitcode_pr_number=42,
+    )
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ):
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.get_pr.return_value = {
+            "state": "open",
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "head": {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            "user": {"login": "octocat"},
+        }
+        gate.is_ready_for_mirror.return_value = {"ready": True, "reason": "ready"}
+        outcome = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).process_state_key("acme/demo#123")
+
+    assert outcome is not None
+    assert outcome.status == "mirrored"
+    handler.execute_sync.assert_called_once()
+    assert store.get_pending_pr("acme/demo#123") is None
+
+
+def test_process_state_key_isolates_mirror_sync_error(tmp_path: Path) -> None:
+    from bot1_pr_mirror.git_sync import GitSyncError
+
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    handler.execute_sync.side_effect = GitSyncError("network reset")
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {"ready": True, "reason": "ready"}
+        outcome = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).process_state_key("acme/demo#123")
+
+    assert outcome is not None
+    assert outcome.status == "waiting"
+    assert outcome.reason == "mirror_sync_error"
+    assert store.get_pending_pr("acme/demo#123") is not None
+
+
 def test_process_state_key_runs_gate_for_one_pending(tmp_path: Path) -> None:
     config = _config(tmp_path)
     store = JsonFileStateStore(config.state_file)
