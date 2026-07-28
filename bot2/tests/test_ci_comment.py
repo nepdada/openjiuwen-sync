@@ -137,8 +137,14 @@ def test_denylist_blocks_review_feedback_and_notification() -> None:
 def test_denylist_blocks_cla_messages() -> None:
     success = "CLA 签署成功\n\nKevinLLLove, 感谢您的代码贡献。"
     guide = "CLA 签署引导\n\n@lairuofei , 感谢您的代码贡献。"
+    handbook = (
+        "CLA 签署指导手册\n"
+        "\n"
+        "添加 CLA 标签失败，请通过评论 /check-cla 再次检查。 🙏"
+    )
     assert is_denylisted_comment(success) is True
     assert is_denylisted_comment(guide) is True
+    assert is_denylisted_comment(handbook) is True
 
 
 def test_denylist_blocks_reverse_sync_marker() -> None:

@@ -77,6 +77,8 @@ DENYLIST_SNIPPETS = (
     "removes the following label",
     "cla 签署成功",
     "cla 签署引导",
+    "cla 签署指导手册",
+    "添加 cla 标签失败",
     "pr merge failed",
     "the pipeline(pipeline number:",
 )
