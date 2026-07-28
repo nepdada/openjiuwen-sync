@@ -91,6 +91,33 @@ def test_rewrite_maps_bot4_merged_tombstone(tmp_path: Path) -> None:
     assert out == "See #120"
 
 
+def test_rewrite_ignores_bot4_mappings_outside_mirror_map(tmp_path: Path) -> None:
+    from shared.config.mirror_map import MirrorMap, MirrorTarget
+
+    store = StateStore(tmp_path / "bot4-pr-state.json")
+    store.upsert_mapping(
+        PrMapping(
+            gitcode_repo="openJiuwen/jiuwenswarm",
+            gitcode_mr=3563,
+            github_repo="openJiuwen-ai/jiuwenswarm",
+            github_pr=999,
+            github_branch="sync/pr-3563",
+        )
+    )
+    mirror = MirrorMap(
+        entries={"openJiuwen-ai/agent-core": MirrorTarget("openJiuwen", "agent-core")},
+    )
+    body = "See [!3563](https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/3563)"
+    out = rewrite_gitcode_mr_body_for_github(
+        body,
+        github_repo="openJiuwen-ai/agent-core",
+        store=store,
+        mirror_map=mirror,
+    )
+    assert "#999" not in out
+    assert "3563" in out
+
+
 def test_rewrite_maps_bot0_native_export_pr(tmp_path: Path) -> None:
     bot0 = tmp_path / "bot0-state.json"
     bot0.write_text(

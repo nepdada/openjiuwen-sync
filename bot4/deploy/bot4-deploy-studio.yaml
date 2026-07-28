@@ -1,9 +1,9 @@
 # Bot 4 studio: GitCode open PR → GitHub PR sync for test-sync.
-# GitHub App: dedicated sync bot Secret `bot4-studio-github-app`
-#   (Contents/PRs/Issues write). Do NOT reuse Bot2 collaboration App.
-# GitCode webhook secret: same as Bot0 — `bot0-webhook`.
-# Fork push token: `github-fork-token` (GITHUB_FORK_TOKEN).
+# GitHub App / tokens: shared with production — `bot4-studio-github-app`,
+#   `github-fork-token`, `bot0-webhook`, `bot4-gitcode-token`.
+#   Do NOT reuse Bot2 collaboration App.
 # Scope repos via bot4-studio-env; do NOT overlap main bot4-env.
+# State: shares PVC `bot4-data` with production (flock-protected JSON).
 # Bidirectional issue-link sync: read-only mounts the `bot3-data` PVC
 #   (same claim name Bot1/Bot2 studio already use on this cluster) at
 #   /data/bot3 so the poller can cross-map GitHub<->GitCode issue numbers.

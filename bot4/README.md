@@ -31,6 +31,7 @@ MRs resolve to GitHub `#N`.
 python -m bot4_pr_sync serve
 ```
 
-Configure from [`bot4-studio.env.example`](./bot4-studio.env.example) for test-sync.
+Configure from [`bot4.env.example`](./bot4.env.example) (生产) or
+[`bot4-studio.env.example`](./bot4-studio.env.example) (test-sync).
 
-**Studio K8s deploy**见 **[DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md)**.
+**K8s 部署**（生产 + studio）见 **[DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md)**。

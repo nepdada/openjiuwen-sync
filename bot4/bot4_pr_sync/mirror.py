@@ -50,3 +50,8 @@ def resolve_github_repo(mirror_map: MirrorMap, gitcode_repo: str) -> ReverseMapR
             # Legacy single-target mode: caller must supply default github repo via env.
             return ReverseMapResult(status="unmapped")
     return ReverseMapResult(status="unmapped")
+
+
+def is_mapped_gitcode_repo(mirror_map: MirrorMap, gitcode_repo: str) -> bool:
+    """True when ``gitcode_repo`` (``owner/repo``) is uniquely in ``BOT_MIRROR_MAP``."""
+    return resolve_github_repo(mirror_map, gitcode_repo).status == "ok"

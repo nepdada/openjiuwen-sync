@@ -353,6 +353,16 @@ class PrSyncProcessor:
 
         Keeps ``github_pr`` so later body rewrite can still resolve the MR link.
         """
+        mapped = resolve_github_repo(self._config.mirror_map, event.gitcode_repo_full)
+        if mapped.status != "ok":
+            log(
+                "bot4",
+                f"mapping drop skip unmapped gitcode repo {event.gitcode_repo_full} "
+                f"status={mapped.status}",
+            )
+            self._store.mark_delivery(event.delivery_id)
+            return ProcessResult(action="skipped", reason=f"repo_{mapped.status}")
+
         tombstoned = self._store.tombstone_mapping(
             event.gitcode_repo_full, event.merge_request_id
         )
@@ -671,6 +681,7 @@ class PrSyncProcessor:
             bot1_state_file=self._config.bot1_state_file,
             bot0_state_file=self._config.bot0_state_file,
             store=self._store,
+            mirror_map=self._config.mirror_map,
         )
         if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
             return rewritten

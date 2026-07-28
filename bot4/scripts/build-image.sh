@@ -7,7 +7,7 @@ BUILD_ID="${BUILD_ID:-$(date +%Y%m%d-%H%M%S)}"
 IMAGE_NAME="${IMAGE_NAME:-bot4-pr-sync}"
 DEPLOYMENT_NAME="${DEPLOYMENT_NAME:-bot4-pr-sync}"
 CONTAINER_NAME="${CONTAINER_NAME:-bot4}"
-LISTEN_PORT="${LISTEN_PORT:-8088}"
+LISTEN_PORT="${LISTEN_PORT:-8089}"
 TAG="${IMAGE_NAME}:${BUILD_ID}"
 
 echo "==> build context: ${ROOT}"
@@ -36,7 +36,11 @@ echo "Import into k3s:"
 echo "  docker save ${TAG} | sudo k3s ctr images import -"
 echo ""
 echo "Rollout (apply full yaml — do NOT only set image):"
-echo "  sed \"s|REPLACE_ME_IMAGE|${TAG}|g\" bot4/deploy/bot4-deploy-studio.yaml | kubectl apply -f -"
+if [[ "${DEPLOYMENT_NAME}" == *studio* ]]; then
+  echo "  sed \"s|REPLACE_ME_IMAGE|${TAG}|g\" bot4/deploy/bot4-deploy-studio.yaml | kubectl apply -f -"
+else
+  echo "  sed \"s|REPLACE_ME_IMAGE|${TAG}|g\" bot4/deploy/bot4-deploy.yaml | kubectl apply -f -"
+fi
 echo "  kubectl -n prow rollout status deployment/${DEPLOYMENT_NAME}"
 echo ""
 echo "Verify healthz:"

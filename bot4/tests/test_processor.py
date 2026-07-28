@@ -488,6 +488,46 @@ def test_processor_merge_drops_mapping_without_touching_github(tmp_path: Path) -
     github.get_pr_state.assert_not_called()
 
 
+def test_processor_merge_skips_foreign_repo_without_tombstoning(tmp_path: Path) -> None:
+    """Shared state may hold studio mappings; merge webhooks for other repos must not mutate them."""
+    from bot4_pr_sync.state import PrMapping
+
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    store.upsert_mapping(
+        PrMapping(
+            gitcode_repo="openJiuwen/jiuwenswarm",
+            gitcode_mr=3563,
+            github_repo="openJiuwen-ai/jiuwenswarm",
+            github_pr=100,
+            github_branch="sync/pr-3563",
+        )
+    )
+    processor = PrSyncProcessor(
+        config,
+        store,
+        gitcode=MagicMock(),
+        github=MagicMock(),
+        github_fork=MagicMock(),
+    )
+    action = processor.process(
+        _event(
+            action="merge",
+            state="merged",
+            delivery_id="d-foreign-merge",
+            labels=(),
+            gitcode_owner="openJiuwen",
+            gitcode_repo="jiuwenswarm",
+            merge_request_id=3563,
+        )
+    )
+    assert action == "skipped"
+    kept = store.get_mapping("openJiuwen/jiuwenswarm", 3563)
+    assert kept is not None
+    assert kept.status == "active"
+    assert store.has_delivery("d-foreign-merge") is True
+
+
 def test_processor_ignores_closed_github_pr(tmp_path: Path, monkeypatch) -> None:
     config = _config(tmp_path)
     store = StateStore(config.state_file)

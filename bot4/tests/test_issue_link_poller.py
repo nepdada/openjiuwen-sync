@@ -162,6 +162,35 @@ def test_poll_once_runs_reconcile_under_queue(tmp_path: Path) -> None:
     assert called_mapping.gitcode_mr == 69
 
 
+def test_poll_once_skips_repos_outside_bot_mirror_map(tmp_path: Path) -> None:
+    """Shared PVC may contain studio mappings; poller must only touch BOT_MIRROR_MAP repos."""
+    bot3_path = tmp_path / "bot3.json"
+    bot3_path.write_text("{}", encoding="utf-8")
+    config = make_bot4_config(tmp_path, enable_issue_link_sync=True, bot3_state_file=bot3_path)
+    store = StateStore(tmp_path / "state.json")
+    store.upsert_mapping(_mapping(69))
+    store.upsert_mapping(
+        PrMapping(
+            gitcode_repo="openJiuwen/jiuwenswarm",
+            gitcode_mr=3563,
+            github_repo="openJiuwen-ai/jiuwenswarm",
+            github_pr=100,
+            github_branch="sync/pr-3563",
+        )
+    )
+    reconciler = MagicMock()
+    reconciler.reconcile.side_effect = lambda m: m
+    queue = _FakeQueue()
+
+    poller = IssueLinkPoller(config, store, reconciler, queue)
+    count = poller.poll_once()
+
+    assert count == 1
+    assert queue.keys == ["openJiuwen/test-sync#69"]
+    reconciler.reconcile.assert_called_once()
+    assert reconciler.reconcile.call_args.args[0].gitcode_repo == "openJiuwen/test-sync"
+
+
 def test_poll_once_skips_reconcile_when_mapping_removed_before_lane_runs(
     tmp_path: Path,
 ) -> None:

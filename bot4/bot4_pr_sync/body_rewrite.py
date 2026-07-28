@@ -7,10 +7,12 @@ from typing import Optional
 
 from bot4_pr_sync.bot1_registry import lookup_github_pr_by_gitcode as lookup_bot1_pr
 from bot4_pr_sync.bot3_registry import lookup_github_issue_by_gitcode
+from bot4_pr_sync.mirror import is_mapped_gitcode_repo
 from bot4_pr_sync.state import StateStore
 from shared.bot0_native_export_registry import (
     lookup_github_pr_by_gitcode as lookup_bot0_pr,
 )
+from shared.config.mirror_map import MirrorMap
 from shared.cross_platform_links import (
     MappedGithubIssue,
     MappedGithubPr,
@@ -27,10 +29,12 @@ def rewrite_gitcode_mr_body_for_github(
     bot1_state_file: Optional[Path] = None,
     bot0_state_file: Optional[Path] = None,
     store: Optional[StateStore] = None,
+    mirror_map: Optional[MirrorMap] = None,
 ) -> str:
     """Neutralize bare ``#N``, then map GitCode issue/PR links to GitHub refs.
 
     PR lookup order: Bot4 own mappings, Bot1 mirrors, then Bot0 native exports.
+    When ``mirror_map`` is set, Bot4 store lookups only use repos in that map.
     """
     text = (body or "").strip()
     if not text:
@@ -54,7 +58,10 @@ def rewrite_gitcode_mr_body_for_github(
     def bot4_pr_lookup(repo: str, number: int) -> Optional[MappedGithubPr]:
         if store is None:
             return None
-        mapping = store.get_mapping((repo or "").strip(), int(number))
+        cleaned = (repo or "").strip()
+        if mirror_map is not None and not is_mapped_gitcode_repo(mirror_map, cleaned):
+            return None
+        mapping = store.get_mapping(cleaned, int(number))
         if (
             mapping is None
             or not mapping.github_repo

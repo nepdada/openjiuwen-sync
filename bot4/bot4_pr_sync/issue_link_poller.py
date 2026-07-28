@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from bot4_pr_sync.issue_link_io import is_gitcode_rate_limited
+from bot4_pr_sync.mirror import is_mapped_gitcode_repo
 from bot4_pr_sync.state import StateStore, mapping_key
 from shared.logging.console import log
 
@@ -110,7 +111,11 @@ class IssueLinkPoller:
             return 0
 
         mappings = sorted(
-            list(self._store.iter_active_mappings()),
+            (
+                item
+                for item in self._store.iter_active_mappings()
+                if is_mapped_gitcode_repo(self._config.mirror_map, item.gitcode_repo)
+            ),
             key=lambda item: mapping_key(item.gitcode_repo, item.gitcode_mr),
         )
         if not mappings:
@@ -179,6 +184,13 @@ class IssueLinkPoller:
                 "bot4",
                 f"issue-link poller: mapping for {gitcode_repo}!{gitcode_mr} "
                 "removed before reconcile ran; skipping",
+            )
+            return
+        if not is_mapped_gitcode_repo(self._config.mirror_map, current.gitcode_repo):
+            log(
+                "bot4",
+                f"issue-link poller: mapping for {gitcode_repo}!{gitcode_mr} "
+                "outside BOT_MIRROR_MAP; skipping",
             )
             return
         if not current.is_active:

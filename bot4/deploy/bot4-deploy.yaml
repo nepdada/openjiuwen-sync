@@ -1,0 +1,199 @@
+# Bot 4 production: GitCode open PR → GitHub PR sync (agent-core etc.).
+# Secrets: reuse studio — `bot4-studio-github-app`, `github-fork-token`,
+#   `bot0-webhook`, `bot4-gitcode-token`. Do NOT reuse Bot2 collaboration App.
+# Scope repos via ConfigMap bot4-env; do NOT overlap bot4-studio-env.
+# State: shares PVC `bot4-data` with studio (flock-protected JSON).
+# Bidirectional issue-link sync: RO mount `bot3-data` at /data/bot3.
+# PR body rewrite: RO mounts `bot1-data` + production `bot0-data`
+#   (not bot0-studio-data). Confirm PVC names on cluster before applying.
+#
+#   export BOT4_IMAGE=bot4-pr-sync:TAG
+#   sed "s|REPLACE_ME_IMAGE|${BOT4_IMAGE}|g" bot4/deploy/bot4-deploy.yaml | kubectl apply -f -
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bot4-data
+  namespace: prow
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bot4-pr-sync
+  namespace: prow
+  labels:
+    app: bot4-pr-sync
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bot4-pr-sync
+  template:
+    metadata:
+      labels:
+        app: bot4-pr-sync
+    spec:
+      containers:
+        - name: bot4
+          image: REPLACE_ME_IMAGE
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "bot4_pr_sync", "serve"]
+          ports:
+            - name: http
+              containerPort: 8089
+          env:
+            - name: BOT4_DATA_DIR
+              value: /data/bot4
+            - name: BOT4_HOST
+              value: "0.0.0.0"
+            - name: BOT4_PORT
+              value: "8089"
+            - name: BOT4_ENABLE_ISSUE_LINK_SYNC
+              value: "true"
+            - name: BOT4_ISSUE_LINK_POLL_SECONDS
+              value: "600"
+            - name: BOT4_ISSUE_LINK_RECONCILE_BATCH_SIZE
+              value: "20"
+            - name: BOT4_ISSUE_LINK_RECONCILE_429_BACKOFF_SECONDS
+              value: "3600"
+            - name: BOT3_STATE_FILE
+              value: /data/bot3/bot3-issue-state.json
+            - name: BOT1_STATE_FILE
+              value: /data/bot1/bot1-state.json
+            - name: BOT0_STATE_FILE
+              value: /data/bot0/bot0-state.json
+            - name: PROW_CONFIG
+              value: /config/config.yaml
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot4-studio-github-app
+                  key: app-id
+            - name: GITHUB_APP_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bot4-studio-github-app
+                  key: installation-id
+                  optional: true
+            - name: GITHUB_APP_ACCOUNT
+              valueFrom:
+                secretKeyRef:
+                  name: bot4-studio-github-app
+                  key: account
+                  optional: true
+            - name: GITHUB_APP_PRIVATE_KEY_FILE
+              value: /secrets/github-app/private-key.pem
+            - name: GITHUB_FORK_TOKEN_FILE
+              value: /secrets/github-fork-token/token
+            - name: GITCODE_TOKEN_FILE
+              value: /secrets/gitcode-token/token
+            - name: BOT4_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bot0-webhook
+                  key: secret
+                  optional: true
+          envFrom:
+            - configMapRef:
+                name: bot4-env
+                optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data/bot4
+            - name: bot3-data
+              mountPath: /data/bot3
+              readOnly: true
+            - name: bot1-data
+              mountPath: /data/bot1
+              readOnly: true
+            - name: bot0-data
+              mountPath: /data/bot0
+              readOnly: true
+            - name: github-app
+              mountPath: /secrets/github-app
+              readOnly: true
+            - name: github-fork-token
+              mountPath: /secrets/github-fork-token
+              readOnly: true
+            - name: gitcode-token
+              mountPath: /secrets/gitcode-token
+              readOnly: true
+            - name: prow-config
+              mountPath: /config
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: bot4-data
+        - name: bot3-data
+          persistentVolumeClaim:
+            claimName: bot3-data
+            readOnly: true
+        - name: bot1-data
+          persistentVolumeClaim:
+            claimName: bot1-data
+            readOnly: true
+        - name: bot0-data
+          persistentVolumeClaim:
+            # Production Bot0 PVC (native_exports for agent-core etc.).
+            claimName: bot0-data
+            readOnly: true
+        - name: github-app
+          secret:
+            # Same sync App as studio (Contents/PRs/Issues write).
+            secretName: bot4-studio-github-app
+            items:
+              - key: private-key.pem
+                path: private-key.pem
+        - name: github-fork-token
+          secret:
+            secretName: github-fork-token
+            optional: true
+        - name: gitcode-token
+          secret:
+            secretName: bot4-gitcode-token
+            optional: true
+        - name: prow-config
+          configMap:
+            name: config
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bot4-pr-sync
+  namespace: prow
+  labels:
+    app: bot4-pr-sync
+spec:
+  type: ClusterIP
+  selector:
+    app: bot4-pr-sync
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -1,7 +1,18 @@
-# Bot 4 — Ubuntu + Kubernetes（studio 优先）
+# Bot 4 — Ubuntu + Kubernetes（生产 + studio）
 
 Bot4 把满足 CLA 条件的 **GitCode open PR** 搬到 GitHub（fork branch `sync/pr-{n}`）。
 不做历史 backfill / 全仓 poll。
+
+| 资源 | 生产 | Studio |
+| --- | --- | --- |
+| Deployment / Service | `bot4-pr-sync` | `bot4-pr-sync-studio` |
+| ConfigMap | `bot4-env`（`bot4.env`） | `bot4-studio-env` |
+| 容器端口 `BOT4_PORT` | **8089** | **8088** |
+| Ingress path | `/bot4/...` | `/bot4-studio/...` |
+| PVC | **共用** `bot4-data` | **共用** `bot4-data` |
+| Bot0 state 挂载 | `bot0-data` → `/data/bot0` | `bot0-studio-data` → `/data/bot0-studio` |
+| Secrets | 共用 `bot4-studio-github-app` / `github-fork-token` / `bot0-webhook` / `bot4-gitcode-token` | 同左 |
+| `BOT_MIRROR_MAP` | 生产仓（如 agent-core） | 仅 test-sync；**不得重叠** |
 
 ## 前置
 
@@ -184,11 +195,129 @@ kubectl -n prow logs -f deployment/bot4-pr-sync-studio
 
 
 
+## 生产快速部署
+
+与 Studio 能力一致：`serve` + Ingress + 共用 Secret。差异只有 Deployment / ConfigMap / Ingress 路径，以及 `BOT0_STATE_FILE` 挂生产 `bot0-data`。`BOT_MIRROR_MAP` 不得与 studio 重叠。
+
+### 1. env（ConfigMap）
+
+```bash
+sudo cp bot4/bot4.env.example /opt/prowx-deploy/bot4.env
+sudo nano /opt/prowx-deploy/bot4.env
+```
+
+生产仓示例（**不要**写 test-sync；fork 仓按实际填写）：
+
+```bash
+BOT_MIRROR_MAP=openJiuwen-ai/agent-core@openjiuwenai/agent-core:openJiuwen/agent-core
+BOT4_ENABLE_ISSUE_LINK_SYNC=true
+BOT4_ISSUE_LINK_POLL_SECONDS=600
+```
+
+```bash
+kubectl -n prow create configmap bot4-env \
+  --from-env-file=/opt/prowx-deploy/bot4.env \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+### 2. Secrets（与 Studio **共用**，跳过已存在的）
+
+若 studio 已创建，**直接复用**，无需再建：
+
+- `bot4-studio-github-app`
+- `github-fork-token`
+- `bot0-webhook`
+- `bot4-gitcode-token`
+
+缺 GitCode token 时：
+
+```bash
+kubectl -n prow create secret generic bot4-gitcode-token \
+  --from-file=token=/opt/prowx-secrets/bot4-gitcode-token \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+### 3. 构建镜像并 apply Deployment
+
+```bash
+cd /opt/github-gitcode-pr-src
+bash bot4/scripts/build-image.sh
+# 脚本结束会打印：export BOT4_IMAGE=bot4-pr-sync:<BUILD_ID>
+# 复制执行该行
+
+docker save "${BOT4_IMAGE}" | sudo k3s ctr images import -
+sed "s|REPLACE_ME_IMAGE|${BOT4_IMAGE}|g" bot4/deploy/bot4-deploy.yaml | kubectl apply -f -
+kubectl -n prow rollout status deployment/bot4-pr-sync
+
+kubectl -n prow exec deploy/bot4-pr-sync -- \
+  python -c "import os,urllib.request; print(urllib.request.urlopen('http://127.0.0.1:'+os.environ['BOT4_PORT']+'/healthz').read().decode())"
+kubectl -n prow exec deploy/bot4-pr-sync -- printenv BOT_MIRROR_MAP BOT0_STATE_FILE BOT3_STATE_FILE
+```
+
+### 4. Ingress（与 Studio **分开**）
+
+```bash
+export PUBLIC_IP=111.119.247.215   # 换成公网 IP
+export NIPIO_HOST="${PUBLIC_IP}.nip.io"
+export INGRESS_CLASS=traefik
+export CLUSTER_ISSUER=letsencrypt-prod
+
+sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+    bot4/deploy/nipio/ingress-bot4-shared-path.yaml | kubectl apply -f -
+
+curl -sS "https://${NIPIO_HOST}/bot4/healthz"
+```
+
+| | 生产 | Studio |
+| --- | --- | --- |
+| 共用 Host path | `/bot4/...` | `/bot4-studio/...` |
+| Webhook URL | `https://${NIPIO_HOST}/bot4/gitcode/webhook` | `.../bot4-studio/gitcode/webhook` |
+
+### 5. 平台侧 webhook（只绑**生产仓**）
+
+Secret 值与 Studio 相同，**URL 用生产 Ingress**。
+
+**GitCode**（如 `openJiuwen/agent-core`）：
+
+| 项 | 值 |
+| --- | --- |
+| URL | `https://<IP>.nip.io/bot4/gitcode/webhook` |
+| Secret | 与 `bot0-webhook` / studio 相同 |
+| 事件 | Merge Request / Pull Request |
+
+测试仓 webhook **继续指向 studio**，不要改成生产 URL。
+
+### 6. 更新生产代码
+
+```bash
+cd /opt/github-gitcode-pr-src
+
+# 若改过 env：
+kubectl -n prow create configmap bot4-env \
+  --from-env-file=/opt/prowx-deploy/bot4.env \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+bash bot4/scripts/build-image.sh
+# export BOT4_IMAGE=bot4-pr-sync:<BUILD_ID>
+docker save "${BOT4_IMAGE}" | sudo k3s ctr images import -
+sed "s|REPLACE_ME_IMAGE|${BOT4_IMAGE}|g" bot4/deploy/bot4-deploy.yaml | kubectl apply -f -
+kubectl -n prow rollout restart deployment/bot4-pr-sync
+kubectl -n prow rollout status deployment/bot4-pr-sync
+```
+
+`kubectl set image` **只换镜像**，不会更新 env / volume；代码或 deploy yaml 有变更时务必 **重新 apply** `bot4-deploy.yaml`。
+
 ## 联调注意
 
 - Bot1 必须已部署含 `bot4_sync_filter` 的版本，否则会镜像 Bot4 创建的 GitHub PR。
 - Bot0 必须已识别 `bot4-pr-sync-meta`，合入时走收尾而不是 native export。
 - Bot2 通过只读挂载 `bot4-data`（`BOT4_STATE_FILE`）发现 Bot4 同步的 GitCode MR；也可通过 webhook / PR body meta 反查。
+- 生产与 studio 的 `BOT_MIRROR_MAP` **不得**映射同一仓，否则会重复建 GitHub PR。
+- 生产与 studio 可共用 PVC `bot4-data`：webhook / merge tombstone / issue-link poller /
+  Bot4 store body-rewrite **都会按本实例 `BOT_MIRROR_MAP` 过滤**，不会处理或改写
+  map 外仓库（如 studio 的 jiuwenswarm 映射对生产不可见）。
 
 
 
