@@ -141,6 +141,30 @@ def strip_bot4_meta(body: Optional[str]) -> str:
     return cleaned.strip()
 
 
+def bot4_managed_body_equivalent(left: Optional[str], right: Optional[str]) -> bool:
+    """True when two bodies match aside from managed-block ordering/whitespace.
+
+    Used to skip no-op PATCHes when ``upsert_bot4_meta`` only moves
+    ``related-issues`` / ``Paired`` relative to the meta fence.
+    """
+    # Local imports keep shared.bot4_pr_sync free of import cycles at module load.
+    from shared.issue_links.fence import (
+        extract_related_issues_block,
+        strip_related_issues_block,
+    )
+
+    def _fingerprint(body: Optional[str]) -> tuple[str, str, tuple[tuple[str, str], ...]]:
+        text = body or ""
+        meta_items = tuple(sorted((_parse_bot4_fields(text) or {}).items()))
+        related = extract_related_issues_block(text).strip()
+        # Human text + Paired line (meta and related-issues fences removed).
+        core = strip_related_issues_block(strip_bot4_meta(text))
+        core_norm = re.sub(r"\n{3,}", "\n\n", core).strip()
+        return (core_norm, related, meta_items)
+
+    return _fingerprint(left) == _fingerprint(right)
+
+
 def _parse_bot4_fields(body: Optional[str]) -> Optional[dict[str, str]]:
     if not body or BOT4_META_START not in body:
         return None

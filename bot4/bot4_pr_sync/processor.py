@@ -22,6 +22,7 @@ from bot4_pr_sync.github_fork_repo import (
 )
 from bot4_pr_sync.metadata import (
     bot4_branch_name,
+    bot4_managed_body_equivalent,
     parse_bot4_meta,
     strip_bot4_meta,
     upsert_bot4_meta,
@@ -253,11 +254,14 @@ class PrSyncProcessor:
                     preserve_related_issues_block(visible_body, previous_body),
                     fields=meta_fields,
                 )
+                # Skip body when only managed-block order differs (e.g. related vs meta).
+                update_kwargs: dict[str, str] = {"title": mr.title}
+                if not bot4_managed_body_equivalent(body, previous_body):
+                    update_kwargs["body"] = body
                 self._github.update_pull_request(
                     github_repo,
                     github_pr,
-                    title=mr.title,
-                    body=body,
+                    **update_kwargs,
                 )
                 action = "updated"
             else:
@@ -727,12 +731,14 @@ class PrSyncProcessor:
             preserve_related_issues_block(visible_body, previous_body),
             fields=meta_fields,
         )
+        update_kwargs: dict[str, str] = {"title": mr.title}
+        if not bot4_managed_body_equivalent(body, previous_body):
+            update_kwargs["body"] = body
         try:
             self._github.update_pull_request(
                 github_repo,
                 github_pr,
-                title=mr.title,
-                body=body,
+                **update_kwargs,
             )
         except httpx.HTTPStatusError as exc:
             log(
@@ -780,8 +786,9 @@ class PrSyncProcessor:
                 gitcode_url=(mr.web_url or "").strip(),
             )
         body = upsert_bot4_meta(visible, fields=fields)
-        # Avoid noop writes that can retrigger webhooks.
-        if body.strip() == (mr.description or "").strip():
+        # Avoid noop writes that can retrigger webhooks (including reorder-only
+        # moves of related-issues vs bot4-pr-sync-meta).
+        if bot4_managed_body_equivalent(body, mr.description):
             return
         self._gitcode.pulls.update(
             number=mr.merge_request_id,

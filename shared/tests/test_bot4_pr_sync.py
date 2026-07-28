@@ -85,6 +85,31 @@ def test_strip_bot4_meta() -> None:
     assert strip_bot4_meta(body) == "Visible text"
 
 
+def test_bot4_managed_body_equivalent_ignores_block_order() -> None:
+    from shared.bot4_pr_sync import bot4_managed_body_equivalent
+
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/jiuwenswarm",
+        gitcode_mr=4236,
+        github_repo="openJiuwen-ai/jiuwenswarm",
+        github_pr=1718,
+        github_branch="sync/pr-4236",
+    )
+    related = (
+        "<!-- related-issues -->\n"
+        "Linked Closing Issues:\n"
+        "- [#2651](https://gitcode.com/openJiuwen/jiuwenswarm/issues/2651)\n"
+        "<!-- /related-issues -->"
+    )
+    human = "MR description"
+    meta_then_related = f"{human}\n\n{meta}\n\n{related}"
+    related_then_meta = f"{human}\n\n{related}\n\n{meta}"
+    assert bot4_managed_body_equivalent(meta_then_related, related_then_meta) is True
+    assert bot4_managed_body_equivalent(meta_then_related, meta_then_related) is True
+    changed = related_then_meta.replace("#2651", "#9999")
+    assert bot4_managed_body_equivalent(meta_then_related, changed) is False
+
+
 def test_parse_incomplete_meta_returns_none() -> None:
     incomplete = f"{BOT4_META_START}\nschema_version: 1\ngitcode_mr: 1\n-->"
     assert parse_bot4_meta(incomplete) is None

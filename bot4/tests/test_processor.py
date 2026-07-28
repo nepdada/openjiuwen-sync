@@ -754,3 +754,60 @@ def test_processor_create_rewrites_gitcode_issue_links(
     create_body = github.create_pull_request.call_args.kwargs["body"]
     assert "#42" in create_body
     assert "[#18]" not in create_body
+
+
+def test_write_gitcode_meta_skips_when_only_block_order_differs(tmp_path: Path) -> None:
+    """Related-issues above/below meta must not trigger a GitCode body PATCH."""
+    from bot4_pr_sync.mr_details import GitCodeMrDetails
+
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=77,
+        github_branch="sync/pr-9",
+    )
+    related = (
+        "<!-- related-issues -->\n"
+        "Linked Closing Issues:\n"
+        "- [#1](https://gitcode.com/openJiuwen/test-sync/issues/1)\n"
+        "<!-- /related-issues -->"
+    )
+    paired = (
+        "Paired: [GitHub #77](https://github.com/openJiuwen-ai/test-sync/pull/77) "
+        "↔ [GitCode !9](https://gitcode.com/openJiuwen/test-sync/merge_requests/9)"
+    )
+    # related above meta — upsert_bot4_meta would move meta to the end
+    description = f"{paired}\n\nMR text\n\n{related}\n\n{meta}"
+    gitcode = MagicMock()
+    github = MagicMock()
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    mr = GitCodeMrDetails(
+        merge_request_id=9,
+        title="Hello",
+        description=description,
+        source_branch="feat/x",
+        target_branch="main",
+        head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        state="opened",
+        labels=("openJiuwen-cla/yes",),
+        web_url="https://gitcode.com/openJiuwen/test-sync/merge_requests/9",
+    )
+    processor._write_gitcode_meta(
+        event=_event(),
+        mr=mr,
+        fields={
+            "schema_version": "1",
+            "source": "gitcode",
+            "gitcode_repo": "openJiuwen/test-sync",
+            "gitcode_mr": "9",
+            "github_repo": "openJiuwen-ai/test-sync",
+            "github_pr": "77",
+            "github_branch": "sync/pr-9",
+        },
+    )
+    gitcode.pulls.update.assert_not_called()
