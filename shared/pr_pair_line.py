@@ -29,7 +29,6 @@ _GITHUB_SOURCE_LINE_RE = re.compile(
     r"^GitHub PR:\s*.+$",
     re.MULTILINE,
 )
-_BOT1_META_END = "<!-- /bot1-mirror-meta -->"
 # Accept /pull/, /pulls/, /merge_requests/ and rewrite to merge_requests.
 _GITCODE_MR_URL_RE = re.compile(
     r"^(https?://gitcode\.com/[^/\s]+/[^/\s]+)/(?:pulls?|merge_requests)/(\d+)/?"
@@ -135,11 +134,8 @@ def upsert_pr_pair_line(
 ) -> str:
     """Insert or replace the pairing line in a PR/MR body.
 
-    When a Bot1 mirror-meta fence is present, the line is placed immediately
-    after that fence so it stays visible above free-form description text.
-    Otherwise the line is prepended.
-
-    Also strips legacy ``GitCode PR:`` / ``GitHub PR:`` attribution lines.
+    Always prepends the line so it stays at the top (consistent across Bot0 /
+    Bot1 / Bot4). Also strips legacy ``GitCode PR:`` / ``GitHub PR:`` lines.
     """
     gh = int(github_pr)
     gc = int(gitcode_mr)
@@ -167,16 +163,6 @@ def upsert_pr_pair_line(
         return text_body
 
     text = strip_pr_pair_line(body)
-
-    idx = text.find(_BOT1_META_END)
-    if idx >= 0:
-        insert_at = idx + len(_BOT1_META_END)
-        before = text[:insert_at].rstrip()
-        after = text[insert_at:].lstrip("\n")
-        if after:
-            return f"{before}\n\n{line}\n\n{after}"
-        return f"{before}\n\n{line}"
-
     if text:
         return f"{line}\n\n{text.lstrip('\n')}"
     return line

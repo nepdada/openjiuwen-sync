@@ -104,9 +104,8 @@ def build_mirror_body(
         base_sha=base_sha,
         github_user=github_user,
     )
+    # Author stays in meta as github_user only (no visible "GitHub author:" line).
     parts = [meta.to_block(), "GitHub PR mirror for CodeArts CI."]
-    if github_user.strip():
-        parts.append(f"GitHub author: @{github_user.strip()}")
     if extra.strip():
         parts.append(extra.strip())
     if source_body is not None:

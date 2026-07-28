@@ -125,7 +125,7 @@ def test_upsert_prepends_and_replaces() -> None:
     assert updated.count("Paired:") == 1
 
 
-def test_upsert_after_bot1_meta() -> None:
+def test_upsert_prepends_before_bot1_meta() -> None:
     current = (
         "<!-- bot1-mirror-meta -->\n"
         "github_pr: 3\n"
@@ -140,8 +140,8 @@ def test_upsert_after_bot1_meta() -> None:
         gitcode_owner="org",
         gitcode_repo="mirror",
     )
-    assert out.index("<!-- /bot1-mirror-meta -->") < out.index("Paired:")
-    assert out.index("Paired:") < out.index("GitHub PR mirror")
+    assert out.startswith("Paired:")
+    assert out.index("Paired:") < out.index("<!-- bot1-mirror-meta -->")
     assert "https://github.com/acme/demo/pull/3" in out
     assert "https://gitcode.com/org/mirror/merge_requests/11" in out
 

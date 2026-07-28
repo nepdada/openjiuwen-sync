@@ -253,7 +253,7 @@ def test_create_mirror_pr_applies_github_mirror_label() -> None:
     assert client.pulls.create.call_args.kwargs["labels"] == ["github-mirror"]
     body = client.pulls.create.call_args.kwargs["body"]
     assert "github_user: alice" in body
-    assert "GitHub author: @alice" in body
+    assert "GitHub author:" not in body
 
 
 def test_mark_github_mirror_label() -> None:

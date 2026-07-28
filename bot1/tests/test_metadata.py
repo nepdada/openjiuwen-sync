@@ -49,7 +49,7 @@ def test_metadata_includes_github_user() -> None:
     assert meta is not None
     assert meta.github_user == "alice"
     assert "github_user: alice" in body
-    assert "GitHub author: @alice" in body
+    assert "GitHub author:" not in body
 
 
 def test_merge_mirror_body_metadata_preserves_related_issues_and_author_link() -> None:

@@ -27,10 +27,10 @@ def test_gitcode_ensure_pr_pair_line_writes_body(monkeypatch) -> None:
     }
     after = {
         "description": (
+            f"{_PAIR}\n\n"
             "<!-- bot1-mirror-meta -->\n"
             "github_pr: 5\n"
             "<!-- /bot1-mirror-meta -->\n\n"
-            f"{_PAIR}\n\n"
             "GitHub PR mirror for CodeArts CI.\n"
         )
     }
@@ -53,8 +53,8 @@ def test_gitcode_ensure_pr_pair_line_writes_body(monkeypatch) -> None:
     )
     client.pulls.update.assert_called_once()
     body = client.pulls.update.call_args.kwargs["body"]
-    assert _PAIR in body
-    assert body.index("<!-- /bot1-mirror-meta -->") < body.index("Paired:")
+    assert body.startswith(_PAIR)
+    assert body.index("Paired:") < body.index("<!-- bot1-mirror-meta -->")
     client.issues.update.assert_not_called()
 
 
@@ -70,10 +70,10 @@ def test_gitcode_ensure_pr_pair_line_falls_back_to_issues_update(monkeypatch) ->
     }
     after = {
         "description": (
+            f"{_PAIR}\n\n"
             "<!-- bot1-mirror-meta -->\n"
             "github_pr: 5\n"
             "<!-- /bot1-mirror-meta -->\n\n"
-            f"{_PAIR}\n\n"
             "hello\n"
         )
     }
