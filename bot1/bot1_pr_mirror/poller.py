@@ -18,12 +18,18 @@ from bot1_pr_mirror.github_pr_gate import GitHubPRGate
 from bot1_pr_mirror.github_retry import call_github_with_retry
 from bot1_pr_mirror.github_scanner import GitHubPRScanner
 from bot1_pr_mirror.handler import PREventHandler
+from bot1_pr_mirror.lfs_guidance import (
+    LFS_BLOCK_REASON,
+    build_lfs_guidance_comment,
+    is_lfs_objects_missing_error,
+)
 from bot1_pr_mirror.models.state import MirrorSyncRecord, PendingPR, ProcessResult
 from bot1_pr_mirror.poll_outcome import PendingPollOutcome
 from bot1_pr_mirror.state import JsonFileStateStore
 from bot1_pr_mirror.state.base import StateStore
 from bot1_pr_mirror.state_prune import prune_bot1_state
 from shared.logging.console import log
+from shared.utils.sha import normalize_sha
 
 _split_github_repo = GitHubPRClient.split_repo
 _MIRROR_DONE_REASONS = frozenset({"synced", "already_synced"})
@@ -369,6 +375,20 @@ class PendingMirrorPoller:
                     reason="pr_not_open",
                 )
 
+            pending = self._refresh_pending_head_from_pr(pending, store, pr)
+            if self._is_lfs_soft_blocked(pending):
+                if log_waiting:
+                    log(
+                        "bot1",
+                        f"{log_prefix} {pending.state_key} waiting: {LFS_BLOCK_REASON}",
+                    )
+                return PendingPollOutcome(
+                    state_key=pending.state_key,
+                    github_pr=pending.github_pr,
+                    status="waiting",
+                    reason=LFS_BLOCK_REASON,
+                )
+
             self._sync_conflicted_label_safe(pending.github_repo, pending.github_pr, pr)
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code if exc.response is not None else 0
@@ -416,7 +436,37 @@ class PendingMirrorPoller:
                 reason=reason,
             )
 
-        result = handler.execute_sync(pending.to_event())
+        try:
+            result = handler.execute_sync(pending.to_event())
+        except Exception as exc:
+            # Keep the PR queued and continue the pending cycle (e.g. Git LFS
+            # push rejected must not abort mirroring of later PRs in this pass).
+            if is_lfs_objects_missing_error(exc):
+                self._handle_lfs_mirror_failure(
+                    pending,
+                    store,
+                    pr=pr,
+                    log_prefix=log_prefix,
+                    exc=exc,
+                )
+                return PendingPollOutcome(
+                    state_key=pending.state_key,
+                    github_pr=pending.github_pr,
+                    status="waiting",
+                    reason=LFS_BLOCK_REASON,
+                )
+            log(
+                "bot1",
+                f"{log_prefix} {pending.state_key} mirror sync error "
+                f"(left pending): {exc}",
+            )
+            return PendingPollOutcome(
+                state_key=pending.state_key,
+                github_pr=pending.github_pr,
+                status="waiting",
+                reason="mirror_sync_error",
+            )
+
         if result.reason in _MIRROR_DONE_REASONS:
             store.remove_pending_pr(pending.state_key)
             return PendingPollOutcome(
@@ -427,6 +477,103 @@ class PendingMirrorPoller:
             )
 
         return self._outcome_from_result(pending, result)
+
+    def _refresh_pending_head_from_pr(
+        self,
+        pending: PendingPR,
+        store: StateStore,
+        pr: dict,
+    ) -> PendingPR:
+        live_sha = normalize_sha(str((pr.get("head") or {}).get("sha") or ""))
+        if not live_sha:
+            return pending
+        changed = False
+        if live_sha != normalize_sha(pending.head_sha):
+            pending.head_sha = live_sha
+            changed = True
+        if (
+            pending.mirror_block_reason == LFS_BLOCK_REASON
+            and pending.blocked_head_sha
+            and normalize_sha(pending.blocked_head_sha) != live_sha
+        ):
+            pending.mirror_block_reason = ""
+            pending.blocked_head_sha = ""
+            changed = True
+        if changed:
+            store.add_pending_pr(pending)
+        return pending
+
+    @staticmethod
+    def _is_lfs_soft_blocked(pending: PendingPR) -> bool:
+        if pending.mirror_block_reason != LFS_BLOCK_REASON:
+            return False
+        if not pending.blocked_head_sha:
+            return False
+        return normalize_sha(pending.blocked_head_sha) == normalize_sha(pending.head_sha)
+
+    def _handle_lfs_mirror_failure(
+        self,
+        pending: PendingPR,
+        store: StateStore,
+        *,
+        pr: dict,
+        log_prefix: str,
+        exc: Exception,
+    ) -> None:
+        head_sha = normalize_sha(pending.head_sha) or normalize_sha(
+            str((pr.get("head") or {}).get("sha") or "")
+        )
+        pending.mirror_block_reason = LFS_BLOCK_REASON
+        pending.blocked_head_sha = head_sha
+        log(
+            "bot1",
+            f"{log_prefix} {pending.state_key} mirror sync error "
+            f"({LFS_BLOCK_REASON}, soft-blocked sha={head_sha[:7] or '?'}): {exc}",
+        )
+        self._maybe_post_lfs_guidance(pending, store, pr=pr)
+        store.add_pending_pr(pending)
+
+    def _maybe_post_lfs_guidance(
+        self,
+        pending: PendingPR,
+        store: StateStore,
+        *,
+        pr: dict,
+    ) -> None:
+        if pending.lfs_warning_posted:
+            return
+
+        author = (pending.github_user or "").strip()
+        if not author:
+            author = str((pr.get("user") or {}).get("login") or "").strip()
+        body = build_lfs_guidance_comment(author)
+
+        try:
+            def _run(token: str) -> dict:
+                with GitHubPRClient(
+                    token,
+                    timeout=self._config.github_api_timeout_seconds,
+                ) as client:
+                    return client.create_issue_comment(
+                        pending.github_repo,
+                        pending.github_pr,
+                        body=body,
+                    )
+
+            call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"lfs guidance {pending.state_key}",
+                github_repo=pending.github_repo,
+            )
+        except Exception as post_exc:
+            log("bot1", f"lfs guidance comment warning for {pending.state_key}: {post_exc}")
+            return
+
+        pending.lfs_warning_posted = True
+        if not pending.github_user and author:
+            pending.github_user = author
+        log("bot1", f"posted lfs guidance on {pending.state_key}")
 
     def _maybe_post_cla_guidance(
         self,
