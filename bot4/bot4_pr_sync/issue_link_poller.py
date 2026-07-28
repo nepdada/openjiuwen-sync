@@ -2,9 +2,10 @@
 
 Bot4's webhook flow does not reconcile issue links at all — that only happens
 here. Since issue-link edits can happen on either GitHub or GitCode without
-touching the PR/MR itself, this poller sweeps all known mappings on an interval
-and reconciles each one under the same per-MR ``mr_queue`` lane used by
-webhook handling, so a reconcile can never race a concurrent webhook update.
+touching the PR/MR itself, this poller sweeps known mappings on an interval
+(round-robin batches) and reconciles each one under the same per-MR
+``mr_queue`` lane used by webhook handling, so a reconcile can never race a
+concurrent webhook update.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from bot4_pr_sync.issue_link_io import is_gitcode_rate_limited
 from bot4_pr_sync.state import StateStore, mapping_key
 from shared.logging.console import log
 
@@ -34,6 +36,8 @@ class IssueLinkPoller:
         self._reconciler = reconciler
         self._mr_queue = mr_queue
         self._thread: threading.Thread | None = None
+        self._reconcile_cursor = 0
+        self._reconcile_backoff_until = 0.0
 
     def _bot3_state_file_ready(self) -> bool:
         bot3_path = getattr(self._config, "bot3_state_file", None)
@@ -57,26 +61,37 @@ class IssueLinkPoller:
                 "BOT3_STATE_FILE not found); no-op",
             )
             return
-        interval = getattr(self._config, "issue_link_poll_seconds", 60)
+        interval = getattr(self._config, "issue_link_poll_seconds", 600)
+        batch = getattr(self._config, "issue_link_reconcile_batch_size", 20)
         self._thread = threading.Thread(
             target=self._run,
             name="bot4-issue-link-poller",
             daemon=True,
         )
         self._thread.start()
-        log("bot4", f"issue-link poller started interval={interval}s")
+        log(
+            "bot4",
+            f"issue-link poller started interval={interval}s batch={batch}",
+        )
 
     def _run(self) -> None:
-        interval = getattr(self._config, "issue_link_poll_seconds", 60)
+        interval = max(1, int(getattr(self._config, "issue_link_poll_seconds", 600)))
         while True:
             try:
                 self.poll_once()
             except Exception:
                 log("bot4", f"issue-link poller cycle failed\n{traceback.format_exc()}")
-            time.sleep(interval)
+            now = time.time()
+            sleep_for = float(interval)
+            if now < self._reconcile_backoff_until:
+                sleep_for = max(sleep_for, self._reconcile_backoff_until - now)
+            time.sleep(sleep_for)
 
     def poll_once(self) -> int:
-        """Reconcile every known mapping once, serialized per MR. Returns count run."""
+        """Reconcile up to ``batch_size`` active mappings (round-robin).
+
+        Returns the number of mappings attempted this cycle.
+        """
         if not self._enabled():
             if not getattr(self._config, "enable_issue_link_sync", False):
                 log(
@@ -89,16 +104,64 @@ class IssueLinkPoller:
                     "issue-link poller: BOT3_STATE_FILE missing or not found; skipping poll cycle",
                 )
             return 0
+
+        now = time.time()
+        if now < self._reconcile_backoff_until:
+            return 0
+
+        mappings = sorted(
+            list(self._store.iter_active_mappings()),
+            key=lambda item: mapping_key(item.gitcode_repo, item.gitcode_mr),
+        )
+        if not mappings:
+            return 0
+
+        batch_size = max(1, int(getattr(self._config, "issue_link_reconcile_batch_size", 20)))
+        total = len(mappings)
+        start = self._reconcile_cursor % total
+        selected = [
+            mappings[(start + offset) % total] for offset in range(min(batch_size, total))
+        ]
+
         count = 0
-        for mapping in list(self._store.iter_active_mappings()):
+        for mapping in selected:
             gitcode_repo = mapping.gitcode_repo
             gitcode_mr = mapping.gitcode_mr
             key = mapping_key(gitcode_repo, gitcode_mr)
-            self._mr_queue.run(
-                key,
-                lambda repo=gitcode_repo, mr=gitcode_mr: self._reconcile_current(repo, mr),
-            )
+            try:
+                self._mr_queue.run(
+                    key,
+                    lambda repo=gitcode_repo, mr=gitcode_mr: self._reconcile_current(
+                        repo, mr
+                    ),
+                )
+            except Exception as exc:
+                if is_gitcode_rate_limited(exc):
+                    backoff = max(
+                        1,
+                        int(
+                            getattr(
+                                self._config,
+                                "issue_link_reconcile_429_backoff_seconds",
+                                3600,
+                            )
+                        ),
+                    )
+                    self._reconcile_backoff_until = now + backoff
+                    log(
+                        "bot4",
+                        f"issue-link reconcile rate-limited on {key}; "
+                        f"backing off {backoff}s",
+                    )
+                    count += 1
+                    break
+                log(
+                    "bot4",
+                    f"issue-link reconcile warning for {key}: {exc}",
+                )
             count += 1
+
+        self._reconcile_cursor = (start + count) % total
         return count
 
     def _reconcile_current(self, gitcode_repo: str, gitcode_mr: int) -> None:

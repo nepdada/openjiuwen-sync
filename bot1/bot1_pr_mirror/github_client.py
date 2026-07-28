@@ -205,6 +205,8 @@ class GitHubPRClient:
         *,
         github_pr: int,
         gitcode_mr: int,
+        gitcode_owner: str,
+        gitcode_repo: str,
     ) -> bool:
         """Ensure the visible GitHub↔GitCode pairing line is on the GitHub PR body."""
         if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
@@ -215,15 +217,16 @@ class GitHubPRClient:
             log("bot1", f"fetch GitHub PR #{number} for pair line failed: {exc}")
             return False
         current = str(pr.get("body") or "")
+        github_repo = f"{owner}/{repo}"
         updated = upsert_pr_pair_line(
-            current, github_pr=github_pr, gitcode_mr=gitcode_mr
+            current,
+            github_pr=github_pr,
+            gitcode_mr=gitcode_mr,
+            github_repo=github_repo,
+            gitcode_owner=gitcode_owner,
+            gitcode_repo=gitcode_repo,
         )
         if updated == current:
-            log(
-                "bot1",
-                f"pair line already present on GitHub PR #{number} "
-                f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
-            )
             return True
         try:
             self.update_pull_request_body(owner, repo, number, body=updated)

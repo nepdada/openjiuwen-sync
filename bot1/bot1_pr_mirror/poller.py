@@ -10,7 +10,9 @@ import httpx
 
 from bot1_pr_mirror.bot0_export_filter import purge_bot0_export_pending
 from bot1_pr_mirror.bot4_sync_filter import purge_bot4_sync_pending
+from bot1_pr_mirror.branch_repo import is_gitcode_rate_limited
 from bot1_pr_mirror.cla_guidance import build_cla_guidance_comment
+from bot1_pr_mirror.config import Bot1Config
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
 from bot1_pr_mirror.github_retry import call_github_with_retry
@@ -53,6 +55,9 @@ class PendingMirrorPoller:
             lambda: PREventHandler(config, self._store_factory())
         )
         self._scanner = scanner if scanner is not None else GitHubPRScanner(config)
+        self._issue_link_reconcile_cursor = 0
+        self._issue_link_reconcile_last_at = 0.0
+        self._issue_link_reconcile_backoff_until = 0.0
 
     def _loop_interval_seconds(self) -> int:
         if self._github_scan:
@@ -115,10 +120,9 @@ class PendingMirrorPoller:
             with self._handler_factory() as handler:
                 outcomes.extend(self._scanner.discover(store, handler))
 
+        # Process pending mirrors first so new PRs are not starved by
+        # issue-link reconcile / maintenance over the full active set.
         pending_list = store.list_pending_prs()
-        self._sync_conflicted_labels_for_synced_prs(store, pending_list)
-        self._reconcile_issue_links_for_active_syncs(store, pending_list)
-
         if pending_list:
             with self._handler_factory() as handler:
                 for pending in pending_list:
@@ -130,6 +134,10 @@ class PendingMirrorPoller:
                             log_waiting=log_waiting,
                         )
                     )
+
+        pending_after = store.list_pending_prs()
+        self._sync_conflicted_labels_for_synced_prs(store, pending_after)
+        self._reconcile_issue_links_for_active_syncs(store, pending_after)
 
         if not pending_list and not outcomes:
             self._prune_state(store)
@@ -211,26 +219,65 @@ class PendingMirrorPoller:
         store: StateStore,
         pending_list: list[PendingPR],
     ) -> None:
-        """Run the single symmetric issue-link reconcile for active mirror MRs."""
+        """Reconcile issue links on a slower cadence than the main pending poll.
+
+        Main poll keeps processing new PRs; this path only runs when the
+        reconcile interval elapses, processes at most ``batch_size`` active
+        mirrors (round-robin), and backs off on GitCode 429.
+        """
+        now = time.time()
+        if now < self._issue_link_reconcile_backoff_until:
+            return
+        interval = self._config.issue_link_reconcile_interval_seconds
+        if interval > 0 and (now - self._issue_link_reconcile_last_at) < interval:
+            return
+
         pending_keys = {item.state_key for item in pending_list}
-        records = [
-            record
-            for record in store.list_active_syncs()
-            if record.state_key not in pending_keys
-            and record.gitcode_pr_number is not None
-            and self._config.resolve_mirror(record.github_repo) is not None
-        ]
+        records = sorted(
+            (
+                record
+                for record in store.list_active_syncs()
+                if record.state_key not in pending_keys
+                and record.gitcode_pr_number is not None
+                and self._config.resolve_mirror(record.github_repo) is not None
+            ),
+            key=lambda item: item.state_key,
+        )
         if not records:
             return
+
+        batch_size = max(1, self._config.issue_link_reconcile_batch_size)
+        total = len(records)
+        start = self._issue_link_reconcile_cursor % total
+        selected = [records[(start + offset) % total] for offset in range(min(batch_size, total))]
+
+        self._issue_link_reconcile_last_at = now
+        processed = 0
         with self._handler_factory() as handler:
-            for record in records:
+            for record in selected:
                 try:
                     handler.reconcile_issue_links(record)
                 except Exception as exc:
+                    if is_gitcode_rate_limited(exc):
+                        backoff = max(
+                            1,
+                            self._config.issue_link_reconcile_429_backoff_seconds,
+                        )
+                        self._issue_link_reconcile_backoff_until = now + backoff
+                        log(
+                            "bot1",
+                            f"issue-link reconcile rate-limited on {record.state_key}; "
+                            f"backing off {backoff}s",
+                        )
+                        processed += 1
+                        break
                     log(
                         "bot1",
                         f"issue-link reconcile warning for {record.state_key}: {exc}",
                     )
+                processed += 1
+
+        self._issue_link_reconcile_cursor = (start + processed) % total
 
     def _sync_conflicted_label_for_record(
         self,

@@ -39,8 +39,10 @@ __all__ = [
     "ensure_github_pr_pair_line",
     "list_gitcode_linked_issue_numbers",
     "read_gitcode_mr_body",
+    "read_gitcode_issue_link_observation",
     "ensure_gitcode_related_issues_block",
     "ensure_gitcode_pr_pair_line",
+    "is_gitcode_rate_limited",
 ]
 
 
@@ -140,6 +142,8 @@ def ensure_github_pr_pair_line(
     github_repo: str,
     github_pr: int,
     gitcode_mr: int,
+    gitcode_owner: str,
+    gitcode_repo: str,
 ) -> bool:
     """Ensure visible ``Paired: GitHub #N ↔ GitCode !M`` on the GitHub PR body."""
     if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
@@ -153,9 +157,20 @@ def ensure_github_pr_pair_line(
         )
         return False
     updated = upsert_pr_pair_line(
-        current, github_pr=github_pr, gitcode_mr=gitcode_mr
+        current,
+        github_pr=github_pr,
+        gitcode_mr=gitcode_mr,
+        github_repo=github_repo,
+        gitcode_owner=gitcode_owner,
+        gitcode_repo=gitcode_repo,
     )
-    needle = format_pr_pair_line(github_pr=github_pr, gitcode_mr=gitcode_mr)
+    needle = format_pr_pair_line(
+        github_pr=github_pr,
+        gitcode_mr=gitcode_mr,
+        github_repo=github_repo,
+        gitcode_owner=gitcode_owner,
+        gitcode_repo=gitcode_repo,
+    )
     if updated == current and needle in current:
         return True
     try:
@@ -177,6 +192,22 @@ def ensure_github_pr_pair_line(
 # --- GitCode (mirror MR repo) --------------------------------------------
 
 
+def is_gitcode_rate_limited(exc: BaseException) -> bool:
+    """Detect GitCode per-user API rate limits (HTTP 429 / payload text)."""
+    if isinstance(exc, GitCodeAPIError):
+        if exc.status_code == 429:
+            return True
+        payload = exc.payload
+        if isinstance(payload, dict):
+            error_code = payload.get("error_code")
+            if error_code == 429 or str(error_code) == "429":
+                return True
+    text = str(exc).lower()
+    if "429" in text and ("too large" in text or "too many" in text):
+        return True
+    return "the number of times the user invokes this api is too large" in text
+
+
 def _issue_number(issue: object) -> Optional[int]:
     raw = getattr(issue, "number", None)
     if raw is None and isinstance(issue, Mapping):
@@ -195,6 +226,8 @@ def list_gitcode_linked_issue_numbers(
     try:
         issues = gitcode.pulls.list_issues(number=pr_number, owner=owner, repo=repo)
     except GitCodeAPIError as exc:
+        if is_gitcode_rate_limited(exc):
+            raise
         log("bot4", f"list linked issues for MR {owner}/{repo}!{pr_number} failed: {exc}")
         return []
     numbers: list[int] = []
@@ -219,6 +252,33 @@ def read_gitcode_mr_body(gitcode: GitCode, *, owner: str, repo: str, pr_number: 
     return str(body or "")
 
 
+def read_gitcode_issue_link_observation(
+    gitcode: GitCode, *, owner: str, repo: str, pr_number: int
+) -> tuple[list[int], str]:
+    """One-shot GitCode read for reconcile: native links + MR body.
+
+    Uses ``pulls.list_issues`` + a single ``pulls.get`` (no duplicate body fetch).
+    Rate-limit errors propagate so the poller can back off.
+    """
+    native = list_gitcode_linked_issue_numbers(
+        gitcode, owner=owner, repo=repo, pr_number=pr_number
+    )
+    try:
+        body = read_gitcode_mr_body(
+            gitcode, owner=owner, repo=repo, pr_number=pr_number
+        )
+    except GitCodeAPIError as exc:
+        if is_gitcode_rate_limited(exc):
+            raise
+        log(
+            "bot4",
+            f"fetch GitCode MR {owner}/{repo}!{pr_number} body for issue-link "
+            f"observation failed: {exc}",
+        )
+        body = ""
+    return native, body
+
+
 def ensure_gitcode_related_issues_block(
     gitcode: GitCode,
     *,
@@ -232,6 +292,8 @@ def ensure_gitcode_related_issues_block(
     try:
         current = read_gitcode_mr_body(gitcode, owner=owner, repo=repo, pr_number=pr_number)
     except GitCodeAPIError as exc:
+        if is_gitcode_rate_limited(exc):
+            raise
         log("bot4", f"fetch GitCode MR {owner}/{repo}!{pr_number} related-issues block failed: {exc}")
         return None
 
@@ -265,6 +327,8 @@ def ensure_gitcode_related_issues_block(
         try:
             gitcode.pulls.update(number=pr_number, owner=owner, repo=repo, body=updated)
         except GitCodeAPIError as exc:
+            if is_gitcode_rate_limited(exc):
+                raise
             log(
                 "bot4",
                 f"related-issues body update failed on GitCode MR {owner}/{repo}!{pr_number}: {exc}",
@@ -281,6 +345,7 @@ def ensure_gitcode_pr_pair_line(
     pr_number: int,
     github_pr: int,
     gitcode_mr: int,
+    github_repo: str,
 ) -> bool:
     """Ensure visible ``Paired: GitHub #N ↔ GitCode !M`` on the GitCode MR body."""
     if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
@@ -296,9 +361,20 @@ def ensure_gitcode_pr_pair_line(
         )
         return False
     updated = upsert_pr_pair_line(
-        current, github_pr=github_pr, gitcode_mr=gitcode_mr
+        current,
+        github_pr=github_pr,
+        gitcode_mr=gitcode_mr,
+        github_repo=github_repo,
+        gitcode_owner=owner,
+        gitcode_repo=repo,
     )
-    needle = format_pr_pair_line(github_pr=github_pr, gitcode_mr=gitcode_mr)
+    needle = format_pr_pair_line(
+        github_pr=github_pr,
+        gitcode_mr=gitcode_mr,
+        github_repo=github_repo,
+        gitcode_owner=owner,
+        gitcode_repo=repo,
+    )
     if updated == current and needle in current:
         return True
     try:

@@ -152,8 +152,10 @@ def test_reconcile_uses_graphql_only_for_github_native_and_tracks_snapshot(
     github.__enter__.return_value = github
     github.__exit__.return_value = None
     mirror = MagicMock()
-    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
-    mirror.read_mirror_description.return_value = ""
+    mirror.read_issue_link_observation.return_value = (
+        GitCodeIssueLinkSet([], []),
+        "",
+    )
     mirror.ensure_related_issues_block.return_value = ([], None)
     captured: dict = {}
 
@@ -191,13 +193,9 @@ def test_reconcile_uses_graphql_only_for_github_native_and_tracks_snapshot(
     assert captured["prev_github_native_issues"] == [9]
     assert captured["github_native_observation_ok"] is True
     assert updated.last_github_native_issues == []
-    # Issue-link poller also backfills the visible Paired line.
-    mirror.ensure_pr_pair_line.assert_called_once_with(
-        42, github_pr=123, gitcode_mr=42
-    )
-    github.ensure_pr_pair_line.assert_called_once_with(
-        "acme", "demo", 123, github_pr=123, gitcode_mr=42
-    )
+    # Reconcile must not backfill Paired lines (create/sync owns that write).
+    mirror.ensure_pr_pair_line.assert_not_called()
+    github.ensure_pr_pair_line.assert_not_called()
 
 
 def test_reconcile_skips_native_snapshot_update_when_graphql_fails(
@@ -228,8 +226,10 @@ def test_reconcile_skips_native_snapshot_update_when_graphql_fails(
     github.__enter__.return_value = github
     github.__exit__.return_value = None
     mirror = MagicMock()
-    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
-    mirror.read_mirror_description.return_value = ""
+    mirror.read_issue_link_observation.return_value = (
+        GitCodeIssueLinkSet([], []),
+        "",
+    )
     mirror.ensure_related_issues_block.return_value = ([(9, 90)], "gc-hash")
     captured: dict = {}
 
@@ -299,8 +299,10 @@ def test_reconcile_preserves_gitcode_managed_pair_without_bot3_mapping(
     github.__enter__.return_value = github
     github.__exit__.return_value = None
     mirror = MagicMock()
-    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
-    mirror.read_mirror_description.return_value = gitcode_body
+    mirror.read_issue_link_observation.return_value = (
+        GitCodeIssueLinkSet([], []),
+        gitcode_body,
+    )
     mirror.ensure_related_issues_block.return_value = ([(10, 20)], "new-gc")
     handler = PREventHandler(config, store)
     captured: dict = {}
@@ -325,7 +327,7 @@ def test_reconcile_preserves_gitcode_managed_pair_without_bot3_mapping(
 
     updated = handler.reconcile_issue_links(record)
 
-    mirror.read_mirror_description.assert_called_once_with(42)
+    mirror.read_issue_link_observation.assert_called_once_with(42)
     assert captured["gitcode"].native_gitcode_issues == []
     assert captured["gitcode"].managed_issues == [20]
     assert captured["gitcode"].managed_block_hash == related_issues_block_hash(
@@ -380,11 +382,13 @@ def test_reconcile_gitcode_unlink_does_not_restore_from_github(
     github.__enter__.return_value = github
     github.__exit__.return_value = None
     mirror = MagicMock()
-    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet(
-        api_numbers=[20],
-        body_managed_numbers=[20],
+    mirror.read_issue_link_observation.return_value = (
+        GitCodeIssueLinkSet(
+            api_numbers=[20],
+            body_managed_numbers=[20],
+        ),
+        "",
     )
-    mirror.read_mirror_description.return_value = ""
     mirror.ensure_related_issues_block.return_value = ([(10, 20)], "new-gc")
     handler = PREventHandler(config, store)
 
@@ -484,12 +488,14 @@ def test_reconcile_gitcode_unlink_with_echoed_managed_block_still_present(
     github.__enter__.return_value = github
     github.__exit__.return_value = None
     mirror = MagicMock()
-    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet(
-        api_numbers=[20],
-        body_managed_numbers=[20, 21],
+    mirror.read_issue_link_observation.return_value = (
+        GitCodeIssueLinkSet(
+            api_numbers=[20],
+            body_managed_numbers=[20, 21],
+        ),
+        # Realistic steady state: Bot1's fence is still on the body (not empty).
+        gitcode_body,
     )
-    # Realistic steady state: Bot1's fence is still on the body (not empty).
-    mirror.read_mirror_description.return_value = gitcode_body
     mirror.ensure_related_issues_block.return_value = ([(10, 20)], "new-gc")
     handler = PREventHandler(config, store)
 
@@ -568,8 +574,10 @@ def test_reconcile_updates_only_successful_side_hash_and_keeps_known_pairs(
     github.__enter__.return_value = github
     github.__exit__.return_value = None
     mirror = MagicMock()
-    mirror.read_linked_issue_set.return_value = GitCodeIssueLinkSet([], [])
-    mirror.read_mirror_description.return_value = ""
+    mirror.read_issue_link_observation.return_value = (
+        GitCodeIssueLinkSet([], []),
+        "",
+    )
     mirror.ensure_related_issues_block.return_value = ([], None)
     monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
     monkeypatch.setattr(
@@ -589,3 +597,167 @@ def test_reconcile_updates_only_successful_side_hash_and_keeps_known_pairs(
     assert saved is not None
     assert saved.github_managed_block_hash == "old-gh"
     assert saved.gitcode_managed_block_hash is None
+
+
+def test_poller_skips_issue_link_reconcile_within_interval(tmp_path: Path) -> None:
+    config = replace(_config(tmp_path), issue_link_reconcile_interval_seconds=600)
+    store = JsonFileStateStore(config.state_file)
+    store.upsert_sync(
+        MirrorSyncRecord(
+            state_key="acme/demo#123",
+            github_pr=123,
+            github_repo="acme/demo",
+            mirror_branch="github-pr-123",
+            base_branch="main",
+            gitcode_owner="gc-org",
+            gitcode_repo="demo-mirror",
+            gitcode_pr_number=42,
+            status="active",
+        )
+    )
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    handler.reconcile_issue_links.return_value = store.get_sync("acme/demo#123")
+    poller = PendingMirrorPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: handler,
+        github_scan=False,
+    )
+
+    poller.run_once(log_waiting=False)
+    poller.run_once(log_waiting=False)
+
+    assert handler.reconcile_issue_links.call_count == 1
+
+
+def test_poller_issue_link_reconcile_respects_batch_and_round_robin(
+    tmp_path: Path,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        issue_link_reconcile_interval_seconds=0,
+        issue_link_reconcile_batch_size=2,
+    )
+    store = JsonFileStateStore(config.state_file)
+    for number in (1, 2, 3):
+        store.upsert_sync(
+            MirrorSyncRecord(
+                state_key=f"acme/demo#{number}",
+                github_pr=number,
+                github_repo="acme/demo",
+                mirror_branch=f"github-pr-{number}",
+                base_branch="main",
+                gitcode_owner="gc-org",
+                gitcode_repo="demo-mirror",
+                gitcode_pr_number=40 + number,
+                status="active",
+            )
+        )
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    handler.reconcile_issue_links.side_effect = lambda record: record
+    poller = PendingMirrorPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: handler,
+        github_scan=False,
+    )
+
+    poller.run_once(log_waiting=False)
+    first = [call.args[0].state_key for call in handler.reconcile_issue_links.call_args_list]
+    handler.reconcile_issue_links.reset_mock()
+    poller.run_once(log_waiting=False)
+    second = [call.args[0].state_key for call in handler.reconcile_issue_links.call_args_list]
+
+    assert first == ["acme/demo#1", "acme/demo#2"]
+    assert second == ["acme/demo#3", "acme/demo#1"]
+
+
+def test_poller_backs_off_issue_link_reconcile_on_gitcode_429(tmp_path: Path) -> None:
+    from gitcode_api._exceptions import GitCodeAPIError
+
+    config = replace(
+        _config(tmp_path),
+        issue_link_reconcile_interval_seconds=0,
+        issue_link_reconcile_batch_size=10,
+        issue_link_reconcile_429_backoff_seconds=3600,
+    )
+    store = JsonFileStateStore(config.state_file)
+    for number in (1, 2):
+        store.upsert_sync(
+            MirrorSyncRecord(
+                state_key=f"acme/demo#{number}",
+                github_pr=number,
+                github_repo="acme/demo",
+                mirror_branch=f"github-pr-{number}",
+                base_branch="main",
+                gitcode_owner="gc-org",
+                gitcode_repo="demo-mirror",
+                gitcode_pr_number=40 + number,
+                status="active",
+            )
+        )
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    handler.reconcile_issue_links.side_effect = GitCodeAPIError(
+        '{"error_code":429,"error_message":"too large"}',
+        status_code=429,
+    )
+    poller = PendingMirrorPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: handler,
+        github_scan=False,
+    )
+
+    poller.run_once(log_waiting=False)
+    assert handler.reconcile_issue_links.call_count == 1
+    handler.reconcile_issue_links.reset_mock()
+    poller.run_once(log_waiting=False)
+    handler.reconcile_issue_links.assert_not_called()
+
+
+def test_reconcile_reraises_gitcode_rate_limit(tmp_path: Path, monkeypatch) -> None:
+    from gitcode_api._exceptions import GitCodeAPIError
+
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+    )
+    store.upsert_sync(record)
+    handler = PREventHandler(config, store)
+    github = MagicMock()
+    github.get_pull_request.return_value = {"body": ""}
+    github.fetch_closing_issue_numbers_graphql.return_value = []
+    github.__enter__.return_value = github
+    github.__exit__.return_value = None
+    mirror = MagicMock()
+    mirror.read_issue_link_observation.side_effect = GitCodeAPIError(
+        "too large",
+        status_code=429,
+    )
+    monkeypatch.setattr("bot1_pr_mirror.handler.GitHubPRClient", lambda *a, **k: github)
+    monkeypatch.setattr(
+        "bot1_pr_mirror.handler.call_github_with_retry",
+        lambda _config, fn, **kwargs: fn("token"),
+    )
+    monkeypatch.setattr(handler, "_mirror_service", lambda _target: mirror)
+
+    try:
+        handler.reconcile_issue_links(record)
+        assert False, "expected GitCodeAPIError"
+    except GitCodeAPIError as exc:
+        assert exc.status_code == 429

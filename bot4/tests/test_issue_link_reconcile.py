@@ -151,11 +151,11 @@ def test_reconcile_adds_mapped_pair_to_both_bodies(tmp_path: Path) -> None:
 
     assert NEUTRAL_FENCE_MARKERS.start in gh_body["body"]
     assert "Fixes #10" in gh_body["body"]
-    assert "Paired: GitHub #80 ↔ GitCode !69" in gh_body["body"]
+    assert "Paired:" not in gh_body["body"]
 
     assert NEUTRAL_FENCE_MARKERS.start in gc_body["body"]
     assert "[#20]" in gc_body["body"]
-    assert "Paired: GitHub #80 ↔ GitCode !69" in gc_body["body"]
+    assert "Paired:" not in gc_body["body"]
 
     persisted = store.get_mapping("openJiuwen/test-sync", 69)
     assert persisted is not None
@@ -214,10 +214,10 @@ def test_reconcile_tombstones_gitcode_unlink(tmp_path: Path) -> None:
     assert tombstone["removed_by"] == "gitcode"
 
     assert "Fixes #10" not in gh_body["body"]
-    assert "Paired: GitHub #80 ↔ GitCode !69" in gh_body["body"]
+    assert "Paired:" not in gh_body["body"]
 
-    # Related-issues fence stays empty; poller still backfills the Paired line.
-    assert "Paired: GitHub #80 ↔ GitCode !69" in gc_body["body"]
+    # Related-issues fence stays empty; reconcile does not backfill Paired.
+    assert "Paired:" not in gc_body["body"]
     assert NEUTRAL_FENCE_MARKERS.start not in gc_body["body"]
 
     persisted = store.get_mapping("openJiuwen/test-sync", 69)

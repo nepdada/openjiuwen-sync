@@ -74,7 +74,9 @@ class Bot4Config:
     github_fork_token_configured: bool = False
     # Bidirectional issue-link sync (reads Bot3's read-only state to cross-map issues).
     enable_issue_link_sync: bool = True
-    issue_link_poll_seconds: int = 60
+    issue_link_poll_seconds: int = 600
+    issue_link_reconcile_batch_size: int = 20
+    issue_link_reconcile_429_backoff_seconds: int = 3600
     bot3_state_file: Optional[Path] = None
     # Read-only Bot1 PR mirror state (optional; rewrite Bot1-mirrored PR refs).
     bot1_state_file: Optional[Path] = None
@@ -287,7 +289,13 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot4Config:
         enable_issue_link_sync=parse_env_bool(
             os.getenv("BOT4_ENABLE_ISSUE_LINK_SYNC", ""), default=True
         ),
-        issue_link_poll_seconds=int(os.getenv("BOT4_ISSUE_LINK_POLL_SECONDS", "60")),
+        issue_link_poll_seconds=int(os.getenv("BOT4_ISSUE_LINK_POLL_SECONDS", "600")),
+        issue_link_reconcile_batch_size=int(
+            os.getenv("BOT4_ISSUE_LINK_RECONCILE_BATCH_SIZE", "20")
+        ),
+        issue_link_reconcile_429_backoff_seconds=int(
+            os.getenv("BOT4_ISSUE_LINK_RECONCILE_429_BACKOFF_SECONDS", "3600")
+        ),
         bot3_state_file=_resolve_bot3_state_file(),
         bot1_state_file=_resolve_bot1_state_file(),
         bot0_state_file=_resolve_bot0_state_file(),

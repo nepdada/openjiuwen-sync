@@ -400,6 +400,28 @@ class GitHubSyncClient:
         )
         response.raise_for_status()
 
+    def update_pull_request(
+        self,
+        github_repo: str,
+        github_pr: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+    ) -> None:
+        payload: dict[str, str] = {}
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+        if not payload:
+            return
+        owner, repo = self.split_repo(github_repo)
+        response = self._http.patch(
+            f"/repos/{owner}/{repo}/pulls/{github_pr}",
+            json=payload,
+        )
+        response.raise_for_status()
+
     def add_labels(self, github_repo: str, github_pr: int, labels: list[str]) -> list[str]:
         if not labels:
             return []

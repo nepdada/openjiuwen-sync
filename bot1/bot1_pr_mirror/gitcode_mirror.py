@@ -10,6 +10,7 @@ from typing import Optional
 from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeAPIError
 
+from bot1_pr_mirror.branch_repo import is_gitcode_rate_limited
 from bot1_pr_mirror.issue_links import (
     GitCodeIssueLinkSet,
     MANAGED_BLOCK_END,
@@ -140,6 +141,14 @@ class GitCodeMirrorService:
         self._test_env = codearts_test_env
         self._configured_testers = gitcode_testers
         self._tester_logins_cache: list[str] = []
+
+    @property
+    def mr_owner(self) -> str:
+        return self._mr_owner
+
+    @property
+    def mr_repo(self) -> str:
+        return self._mr_repo
 
     @property
     def _uses_external_branch_repo(self) -> bool:
@@ -276,9 +285,8 @@ class GitCodeMirrorService:
         github_pr_body: Optional[str] = None,
         linked_gitcode_issues: Optional[list[int]] = None,
     ) -> tuple[str, str]:
-        del mirror_branch, linked_gitcode_issues  # reserved for call-site compatibility
-        extra_parts = [part for part in (github_pr_title, github_pr_url) if part and part.strip()]
-        extra = "GitHub PR: " + " — ".join(extra_parts) if extra_parts else ""
+        # github_pr_url retained for call-site compatibility; pairing URLs go via Paired line.
+        del mirror_branch, linked_gitcode_issues, github_pr_url
         body = build_mirror_body(
             github_pr=github_pr,
             head_repo=head_repo,
@@ -288,7 +296,6 @@ class GitCodeMirrorService:
             base_ref=base_ref,
             base_sha=base_sha,
             github_user=github_user,
-            extra=extra,
             source_body=github_pr_body,
         )
         # Issue links are applied by ensure_issue_links (body markdown sync).
@@ -443,7 +450,13 @@ class GitCodeMirrorService:
         # and human edits (e.g. markdown GitHub author links).
         body = merge_mirror_body_metadata(current, template)
         body = upsert_pr_pair_line(
-            body, github_pr=github_pr, gitcode_mr=pr_number
+            body,
+            github_pr=github_pr,
+            gitcode_mr=pr_number,
+            github_repo=base_repo,
+            gitcode_owner=self._mr_owner,
+            gitcode_repo=self._mr_repo,
+            github_url=github_pr_url,
         )
         ok = self._refresh_mirror_description(
             write_client,
@@ -482,6 +495,8 @@ class GitCodeMirrorService:
                 repo=self._mr_repo,
             )
         except GitCodeAPIError as exc:
+            if is_gitcode_rate_limited(exc):
+                raise
             log("bot1", f"list linked issues for PR #{pr_number} failed: {exc}")
             return []
         numbers: list[int] = []
@@ -500,21 +515,21 @@ class GitCodeMirrorService:
             numbers.append(number)
         return numbers
 
-    def read_linked_issue_set(self, pr_number: int) -> GitCodeIssueLinkSet:
-        """Read the current GitCode association set for a mirror MR.
+    def read_issue_link_observation(
+        self, pr_number: int
+    ) -> tuple[GitCodeIssueLinkSet, str]:
+        """One-shot GitCode read for reconcile: native links + MR body.
 
-        Combines:
-        - native ``pulls.list_issues`` links (UI / platform associations)
-        - bot-managed ``Related issue`` / legacy ``Fixes #N`` lines in the body
-
-        ``all_numbers`` is the union (effective set). Source lists stay separate
-        for reverse-sync loop suppression later.
+        Uses ``pulls.list_issues`` + a single ``pulls.get`` (no duplicate body fetch).
+        Rate-limit errors propagate so the poller can back off.
         """
         api_numbers = self.list_linked_issue_numbers(pr_number)
         write_client = self._mr_write_client()
         try:
             body = self._fetch_mirror_description(write_client, pr_number)
         except GitCodeAPIError as exc:
+            if is_gitcode_rate_limited(exc):
+                raise
             log(
                 "bot1",
                 f"fetch mirror PR #{pr_number} body for linked-issue set failed: {exc}",
@@ -525,19 +540,44 @@ class GitCodeMirrorService:
             owner=self._mr_owner,
             repo=self._mr_repo,
         )
-        return build_gitcode_issue_link_set(
+        links = build_gitcode_issue_link_set(
             api_numbers=api_numbers,
             body_managed_numbers=body_managed,
         )
+        return links, body
+
+    def read_linked_issue_set(self, pr_number: int) -> GitCodeIssueLinkSet:
+        """Read the current GitCode association set for a mirror MR.
+
+        Combines:
+        - native ``pulls.list_issues`` links (UI / platform associations)
+        - bot-managed ``Related issue`` / legacy ``Fixes #N`` lines in the body
+
+        ``all_numbers`` is the union (effective set). Source lists stay separate
+        for reverse-sync loop suppression later.
+        """
+        links, _body = self.read_issue_link_observation(pr_number)
+        return links
 
     def read_mirror_description(self, pr_number: int) -> str:
         """Fetch the current mirror MR body for reconciliation observations."""
         return self._fetch_mirror_description(self._mr_write_client(), pr_number)
 
     def _description_has_pair_line(
-        self, body: str, *, github_pr: int, gitcode_mr: int
+        self,
+        body: str,
+        *,
+        github_pr: int,
+        gitcode_mr: int,
+        github_repo: str,
     ) -> bool:
-        needle = format_pr_pair_line(github_pr=github_pr, gitcode_mr=gitcode_mr)
+        needle = format_pr_pair_line(
+            github_pr=github_pr,
+            gitcode_mr=gitcode_mr,
+            github_repo=github_repo,
+            gitcode_owner=self._mr_owner,
+            gitcode_repo=self._mr_repo,
+        )
         return needle in (body or "")
 
     def ensure_pr_pair_line(
@@ -546,6 +586,7 @@ class GitCodeMirrorService:
         *,
         github_pr: int,
         gitcode_mr: int,
+        github_repo: str,
     ) -> bool:
         """Ensure the visible GitHub↔GitCode pairing line is on the mirror MR body.
 
@@ -561,16 +602,19 @@ class GitCodeMirrorService:
             log("bot1", f"fetch mirror PR #{pr_number} for pair line failed: {exc}")
             return False
         updated = upsert_pr_pair_line(
-            current, github_pr=github_pr, gitcode_mr=gitcode_mr
+            current,
+            github_pr=github_pr,
+            gitcode_mr=gitcode_mr,
+            github_repo=github_repo,
+            gitcode_owner=self._mr_owner,
+            gitcode_repo=self._mr_repo,
         )
         if updated == current and self._description_has_pair_line(
-            current, github_pr=github_pr, gitcode_mr=gitcode_mr
+            current,
+            github_pr=github_pr,
+            gitcode_mr=gitcode_mr,
+            github_repo=github_repo,
         ):
-            log(
-                "bot1",
-                f"pair line already present on mirror PR #{pr_number} "
-                f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
-            )
             return True
 
         for attempt in range(2):
@@ -596,7 +640,10 @@ class GitCodeMirrorService:
                 )
                 return False
             if self._description_has_pair_line(
-                fetched, github_pr=github_pr, gitcode_mr=gitcode_mr
+                fetched,
+                github_pr=github_pr,
+                gitcode_mr=gitcode_mr,
+                github_repo=github_repo,
             ):
                 log(
                     "bot1",
@@ -630,7 +677,10 @@ class GitCodeMirrorService:
             )
             return False
         ok = self._description_has_pair_line(
-            fetched, github_pr=github_pr, gitcode_mr=gitcode_mr
+            fetched,
+            github_pr=github_pr,
+            gitcode_mr=gitcode_mr,
+            github_repo=github_repo,
         )
         if ok:
             log(
