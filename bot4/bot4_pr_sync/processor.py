@@ -30,7 +30,6 @@ from bot4_pr_sync.mirror import resolve_github_repo
 from bot4_pr_sync.mr_details import GitCodeMrDetails, parse_mr_details, resolve_fetch_spec
 from bot4_pr_sync.state import PrMapping, StateStore
 from shared.config import MirrorTarget
-from shared.github_native_export import prepend_gitcode_pr_source_line
 from shared.issue_links import preserve_related_issues_block, strip_related_issues_block
 from shared.pr_pair_line import strip_pr_pair_line, upsert_pr_pair_line
 from shared.logging.console import log
@@ -634,7 +633,8 @@ class PrSyncProcessor:
         web_url: str = "",
         gitcode_repo_full: str = "",
     ) -> str:
-        """Strip managed blocks, rewrite links, prepend Paired + source lines."""
+        """Strip managed blocks, rewrite links, prepend Paired line when both numbers known."""
+        del title  # title no longer embedded in visible attribution
         visible = strip_pr_pair_line(strip_bot4_meta(description))
         visible = strip_related_issues_block(visible)
         rewritten = rewrite_gitcode_mr_body_for_github(
@@ -645,23 +645,21 @@ class PrSyncProcessor:
             bot0_state_file=self._config.bot0_state_file,
             store=self._store,
         )
-        source_url = (web_url or "").strip() or (
-            f"https://gitcode.com/{gitcode_repo_full}"
-            f"/merge_requests/{int(gitcode_mr)}"
-            if gitcode_repo_full
-            else ""
-        )
-        out = prepend_gitcode_pr_source_line(
+        if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
+            return rewritten
+        gitcode_owner = ""
+        gitcode_repo = ""
+        if gitcode_repo_full and "/" in gitcode_repo_full:
+            gitcode_owner, gitcode_repo = gitcode_repo_full.split("/", 1)
+        return upsert_pr_pair_line(
             rewritten,
-            gitcode_mr=gitcode_mr,
-            title=title,
-            web_url=source_url,
+            github_pr=int(github_pr),
+            gitcode_mr=int(gitcode_mr),
+            github_repo=github_repo,
+            gitcode_owner=gitcode_owner,
+            gitcode_repo=gitcode_repo,
+            gitcode_url=(web_url or "").strip(),
         )
-        if int(github_pr) > 0 and int(gitcode_mr) > 0:
-            out = upsert_pr_pair_line(
-                out, github_pr=int(github_pr), gitcode_mr=int(gitcode_mr)
-            )
-        return out
 
     def _sync_title_body_only(
         self,
@@ -749,7 +747,13 @@ class PrSyncProcessor:
         gitcode_mr = mr.merge_request_id
         if github_pr > 0 and gitcode_mr > 0:
             visible = upsert_pr_pair_line(
-                visible, github_pr=github_pr, gitcode_mr=gitcode_mr
+                visible,
+                github_pr=github_pr,
+                gitcode_mr=gitcode_mr,
+                github_repo=str(fields.get("github_repo") or ""),
+                gitcode_owner=event.gitcode_owner,
+                gitcode_repo=event.gitcode_repo,
+                gitcode_url=(mr.web_url or "").strip(),
             )
         body = upsert_bot4_meta(visible, fields=fields)
         # Avoid noop writes that can retrigger webhooks.

@@ -159,7 +159,20 @@ def _is_rate_limited(exc: GitCodeAPIError) -> bool:
         error_code = payload.get("error_code")
         if error_code == 429 or str(error_code) == "429":
             return True
-    return "429" in str(exc) and "too large" in str(exc).lower()
+    text = str(exc).lower()
+    if "429" in text and ("too large" in text or "too many" in text):
+        return True
+    return "the number of times the user invokes this api is too large" in text
+
+
+def is_gitcode_rate_limited(exc: BaseException) -> bool:
+    """Public helper for poller / reconcile 429 backoff."""
+    if isinstance(exc, GitCodeAPIError):
+        return _is_rate_limited(exc)
+    text = str(exc).lower()
+    if "429" in text and ("too large" in text or "too many" in text):
+        return True
+    return "the number of times the user invokes this api is too large" in text
 
 
 def _is_repo_already_exists_error(exc: GitCodeAPIError) -> bool:

@@ -47,6 +47,32 @@ def test_list_linked_issue_numbers_returns_empty_on_api_error() -> None:
     assert _service(client).list_linked_issue_numbers(9) == []
 
 
+def test_list_linked_issue_numbers_reraises_rate_limit() -> None:
+    client = MagicMock()
+    client.pulls.list_issues.side_effect = GitCodeAPIError(
+        "too large",
+        status_code=429,
+    )
+
+    try:
+        _service(client).list_linked_issue_numbers(9)
+        assert False, "expected GitCodeAPIError"
+    except GitCodeAPIError as exc:
+        assert exc.status_code == 429
+
+
+def test_read_issue_link_observation_fetches_body_once() -> None:
+    client = MagicMock()
+    client.pulls.list_issues.return_value = [MagicMock(number=20)]
+    client.pulls.get.return_value = MagicMock(body="Related issue: [#19]\n", description="")
+
+    links, body = _service(client).read_issue_link_observation(9)
+
+    assert links.api_numbers == [20]
+    assert "Related issue" in body
+    client.pulls.get.assert_called_once()
+
+
 def test_read_linked_issue_set_unions_api_and_body_managed() -> None:
     client = MagicMock()
     client.pulls.list_issues.return_value = [MagicMock(number=20), MagicMock(number=21)]

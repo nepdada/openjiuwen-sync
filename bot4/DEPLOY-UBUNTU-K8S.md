@@ -194,7 +194,9 @@ kubectl -n prow logs -f deployment/bot4-pr-sync-studio
 
 ## 双向 Issue 关联同步（poller）
 
-- `BOT4_ENABLE_ISSUE_LINK_SYNC`（默认 `true`）+ `BOT4_ISSUE_LINK_POLL_SECONDS`（默认 `60`）
+- `BOT4_ENABLE_ISSUE_LINK_SYNC`（默认 `true`）+ `BOT4_ISSUE_LINK_POLL_SECONDS`（默认 `600`）
+- `BOT4_ISSUE_LINK_RECONCILE_BATCH_SIZE`（默认 `20`，round-robin）
+- `BOT4_ISSUE_LINK_RECONCILE_429_BACKOFF_SECONDS`（默认 `3600`，撞 GitCode 429 后暂停）
 控制后台 poller：每隔 N 秒对所有已知 PR/MR 映射跑一次 issue 关联协调
 （`IssueLinkReconciler`），写入双方 neutral fenced Related Issues block。
 - 协调任务通过与 webhook 相同的 `MrSyncQueue` 按 MR key 串行执行，避免和

@@ -165,6 +165,8 @@ class MirrorSyncRecord:
     # Last successful GraphQL closingIssuesReferences snapshot (GitHub UI unlink).
     last_github_native_issues: list[int] = field(default_factory=list)
     pending_issue_links: list[PendingIssueLink] = field(default_factory=list)
+    # True after Paired line confirmed on both bodies (create / already_synced only).
+    pair_line_ok: bool = False
 
     def find_snapshot(self, head_sha: str) -> Optional[MirrorSnapshot]:
         target = (head_sha or "").strip().lower()
@@ -210,6 +212,7 @@ class MirrorSyncRecord:
             "pending_issue_links": [
                 pending.to_dict() for pending in self.pending_issue_links
             ],
+            "pair_line_ok": bool(self.pair_line_ok),
         }
 
     @classmethod
@@ -346,6 +349,7 @@ class MirrorSyncRecord:
             gitcode_managed_block_hash=data.get("gitcode_managed_block_hash"),
             last_github_native_issues=_int_list("last_github_native_issues"),
             pending_issue_links=pending_issue_links,
+            pair_line_ok=bool(data.get("pair_line_ok")),
         )
 
 

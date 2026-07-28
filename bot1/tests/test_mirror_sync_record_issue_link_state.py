@@ -37,6 +37,7 @@ def test_mirror_sync_record_roundtrips_new_issue_link_fields(tmp_path: Path) -> 
         github_managed_block_hash="abc123",
         gitcode_managed_block_hash="def456",
         last_github_native_issues=[10, 11],
+        pair_line_ok=True,
         pending_issue_links=[
             PendingIssueLink(
                 side="github",

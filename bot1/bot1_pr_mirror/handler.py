@@ -15,7 +15,11 @@ from bot1_pr_mirror.bot3_registry import (
     lookup_gitcode_issue_by_github,
     lookup_github_issue_by_gitcode,
 )
-from bot1_pr_mirror.branch_repo import BranchRepoForkDeferred, ensure_branch_repo_forked
+from bot1_pr_mirror.branch_repo import (
+    BranchRepoForkDeferred,
+    ensure_branch_repo_forked,
+    is_gitcode_rate_limited,
+)
 from bot1_pr_mirror.config import Bot1Config
 from bot1_pr_mirror.git_sync import GitMirrorSync, GitSyncError
 from bot1_pr_mirror.gitcode_mirror import GitCodeMirrorService, is_missing_mirror_branch_error, parse_duplicate_open_mr_number
@@ -257,15 +261,24 @@ class PREventHandler:
         gitcode_pr_number: int,
         mirror: GitCodeMirrorService,
         state_key: str,
-    ) -> None:
-        """Write visible ``Paired: GitHub #N ↔ GitCode !M`` on both PR bodies."""
+        record: MirrorSyncRecord | None = None,
+    ) -> bool:
+        """Write visible Paired line on both bodies once per mirror.
+
+        Skips when ``record.pair_line_ok`` is already set. Not used on the
+        issue-link poller path (no historical backfill).
+        """
+        if record is not None and record.pair_line_ok:
+            return True
         if int(gitcode_pr_number) <= 0 or int(github_pr) <= 0:
-            return
+            return False
+        gc_ok = False
         try:
             gc_ok = mirror.ensure_pr_pair_line(
                 gitcode_pr_number,
                 github_pr=github_pr,
                 gitcode_mr=gitcode_pr_number,
+                github_repo=github_repo,
             )
             if not gc_ok:
                 log(
@@ -293,16 +306,21 @@ class PREventHandler:
                     github_pr,
                     github_pr=github_pr,
                     gitcode_mr=gitcode_pr_number,
+                    gitcode_owner=mirror.mr_owner,
+                    gitcode_repo=mirror.mr_repo,
                 )
 
+        gh_ok = False
         try:
-            gh_ok = call_github_with_retry(
-                self._config,
-                _run,
-                log_label=f"github pair line {state_key}",
-                github_repo=github_repo,
+            gh_ok = bool(
+                call_github_with_retry(
+                    self._config,
+                    _run,
+                    log_label=f"github pair line {state_key}",
+                    github_repo=github_repo,
+                )
             )
-            if gh_ok is False:
+            if not gh_ok:
                 log(
                     "bot1",
                     f"github pair line not confirmed for {state_key}",
@@ -312,6 +330,12 @@ class PREventHandler:
                 "bot1",
                 f"github pair line warning for {state_key}: {exc}",
             )
+
+        ok = bool(gc_ok and gh_ok)
+        if ok and record is not None and not record.pair_line_ok:
+            record.pair_line_ok = True
+            self._store.upsert_sync(record)
+        return ok
 
     def _list_github_closing_issues(self, event: PullRequestEvent) -> list[int]:
         owner, repo = _split_github_repo(event.github_repo)
@@ -535,8 +559,9 @@ class PREventHandler:
             )
             github_native_ok = github_native_or_none is not None
             github_native = list(github_native_or_none or [])
-            gitcode_links = mirror.read_linked_issue_set(record.gitcode_pr_number)
-            gitcode_body = mirror.read_mirror_description(record.gitcode_pr_number)
+            gitcode_links, gitcode_body = mirror.read_issue_link_observation(
+                record.gitcode_pr_number
+            )
             github_managed_issues = parse_github_related_issue_numbers(github_body)
             gitcode_managed_issues = parse_gitcode_related_issue_numbers(gitcode_body)
             github_observation = SideLinkObservation(
@@ -666,6 +691,8 @@ class PREventHandler:
                     if gitcode_ok:
                         record.gitcode_managed_block_hash = block_hash
             except Exception as exc:
+                if is_gitcode_rate_limited(exc):
+                    raise
                 log("bot1", f"gitcode issue-link materialize warning for {record.state_key}: {exc}")
 
             if github_ok and gitcode_ok:
@@ -682,16 +709,10 @@ class PREventHandler:
             if github_native_ok:
                 record.last_github_native_issues = list(github_native)
             self._store.upsert_sync(record)
-            # Poller path: backfill visible Paired line on historical active mirrors.
-            self._ensure_pr_pair_visibility(
-                github_repo=record.github_repo,
-                github_pr=record.github_pr,
-                gitcode_pr_number=int(record.gitcode_pr_number),
-                mirror=mirror,
-                state_key=record.state_key,
-            )
             return record
         except Exception as exc:
+            if is_gitcode_rate_limited(exc):
+                raise
             log(
                 "bot1",
                 f"issue-link reconcile warning for {record.state_key}: {exc}",
@@ -1266,6 +1287,7 @@ class PREventHandler:
                 gitcode_pr_number=existing.gitcode_pr_number,
                 mirror=mirror,
                 state_key=event.state_key,
+                record=existing,
             )
             log(
                 "bot1",
@@ -1377,7 +1399,7 @@ class PREventHandler:
                 )
 
         mirror.mark_github_mirror_label(pr_number)
-        self._ensure_pr_pair_visibility(
+        pair_line_ok = self._ensure_pr_pair_visibility(
             github_repo=event.github_repo,
             github_pr=event.github_pr,
             gitcode_pr_number=pr_number,
@@ -1428,6 +1450,7 @@ class PREventHandler:
                 existing.pending_github_issue_links if existing else []
             ),
             linked_gitcode_issues=list(existing.linked_gitcode_issues if existing else []),
+            pair_line_ok=bool(pair_line_ok or (existing.pair_line_ok if existing else False)),
         )
         # Issue-link writes are owned by reconcile_issue_links (single symmetric
         # writer). Skip the legacy per-side write here; the poller reconciles

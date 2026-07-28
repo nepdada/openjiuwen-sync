@@ -81,6 +81,10 @@ class Bot1Config:
     bot4_state_file: Optional[Path] = None
     # Read-only Bot0 native-export state files (prod + studio, tried in order).
     bot0_state_files: tuple[Path, ...] = ()
+    # Issue-link reconcile is decoupled from the main pending poll interval.
+    issue_link_reconcile_interval_seconds: int = 600
+    issue_link_reconcile_batch_size: int = 20
+    issue_link_reconcile_429_backoff_seconds: int = 3600
 
     @property
     def bot0_state_file(self) -> Optional[Path]:
@@ -316,4 +320,13 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         bot3_state_file=_resolve_bot3_state_file(),
         bot4_state_file=_resolve_bot4_state_file(),
         bot0_state_files=_resolve_bot0_state_files(),
+        issue_link_reconcile_interval_seconds=int(
+            os.getenv("BOT1_ISSUE_LINK_RECONCILE_INTERVAL_SECONDS", "600")
+        ),
+        issue_link_reconcile_batch_size=int(
+            os.getenv("BOT1_ISSUE_LINK_RECONCILE_BATCH_SIZE", "20")
+        ),
+        issue_link_reconcile_429_backoff_seconds=int(
+            os.getenv("BOT1_ISSUE_LINK_RECONCILE_429_BACKOFF_SECONDS", "3600")
+        ),
     )

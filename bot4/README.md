@@ -16,9 +16,10 @@ Comments stay with Bot 2. Merge cleanup on GitHub stays with Bot 0 (which recogn
 **Issue links:** When `BOT4_ENABLE_ISSUE_LINK_SYNC=true`, Bot4 keeps GitHub PR ↔ GitCode MR
 issue links in sync for PRs it manages. Reconciliation uses Bot3's issue mapping state
 (`BOT3_STATE_FILE`); without a ready Bot3 registry, issue-link sync stays disabled. Sync is
-driven entirely by a background poller (`BOT4_ISSUE_LINK_POLL_SECONDS`) that sweeps all known
-mappings on an interval, so edits on either side are picked up without needing a PR webhook.
-Each reconcile runs under the same per-MR queue lane as webhook-triggered PR sync, so the two
+driven entirely by a background poller (`BOT4_ISSUE_LINK_POLL_SECONDS`, default 600s)
+that reconciles known mappings in round-robin batches
+(`BOT4_ISSUE_LINK_RECONCILE_BATCH_SIZE`), so edits on either side are picked up without
+needing a PR webhook. Each reconcile runs under the same per-MR queue lane as webhook-triggered PR sync, so the two
 can never race for a given MR.
 
 **PR body link rewrite:** When syncing GitCode MR descriptions to GitHub, Bot4 rewrites

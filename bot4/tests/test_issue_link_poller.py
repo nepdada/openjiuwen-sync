@@ -229,3 +229,62 @@ def test_poll_once_skips_when_no_mappings(tmp_path: Path) -> None:
 
     assert count == 0
     reconciler.reconcile.assert_not_called()
+
+
+def test_poll_once_respects_batch_and_round_robin(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    bot3_path = tmp_path / "bot3.json"
+    bot3_path.write_text("{}", encoding="utf-8")
+    config = replace(
+        make_bot4_config(tmp_path, enable_issue_link_sync=True, bot3_state_file=bot3_path),
+        issue_link_reconcile_batch_size=2,
+    )
+    store = StateStore(tmp_path / "state.json")
+    for mr in (1, 2, 3):
+        store.upsert_mapping(_mapping(gitcode_mr=mr))
+    reconciler = MagicMock()
+    reconciler.reconcile.side_effect = lambda m: m
+    queue = _FakeQueue()
+    poller = IssueLinkPoller(config, store, reconciler, queue)
+
+    assert poller.poll_once() == 2
+    assert queue.keys == [
+        "openJiuwen/test-sync#1",
+        "openJiuwen/test-sync#2",
+    ]
+    queue.keys.clear()
+    reconciler.reconcile.reset_mock()
+
+    assert poller.poll_once() == 2
+    assert queue.keys == [
+        "openJiuwen/test-sync#3",
+        "openJiuwen/test-sync#1",
+    ]
+
+
+def test_poll_once_backs_off_on_gitcode_429(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from gitcode_api._exceptions import GitCodeAPIError
+
+    bot3_path = tmp_path / "bot3.json"
+    bot3_path.write_text("{}", encoding="utf-8")
+    config = replace(
+        make_bot4_config(tmp_path, enable_issue_link_sync=True, bot3_state_file=bot3_path),
+        issue_link_reconcile_batch_size=10,
+        issue_link_reconcile_429_backoff_seconds=3600,
+    )
+    store = StateStore(tmp_path / "state.json")
+    store.upsert_mapping(_mapping(1))
+    store.upsert_mapping(_mapping(2))
+    reconciler = MagicMock()
+    reconciler.reconcile.side_effect = GitCodeAPIError("too large", status_code=429)
+    queue = _FakeQueue()
+    poller = IssueLinkPoller(config, store, reconciler, queue)
+
+    assert poller.poll_once() == 1
+    assert reconciler.reconcile.call_count == 1
+    reconciler.reconcile.reset_mock()
+    assert poller.poll_once() == 0
+    reconciler.reconcile.assert_not_called()

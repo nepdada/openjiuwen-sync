@@ -28,12 +28,10 @@ from bot0_gitcode_sync.github_fork_repo import (
 from bot0_gitcode_sync.naming import export_pr_title
 from bot0_gitcode_sync.models.events import MergeEvent
 from bot0_gitcode_sync.state.store import NativeExportRecord, StateStore
-from shared.github_native_export import (
-    NATIVE_EXPORT_PR_MARKER,
-    prepend_gitcode_pr_source_line,
-)
+from shared.github_native_export import NATIVE_EXPORT_PR_MARKER
 from shared.config import MirrorTarget
 from shared.logging.console import log
+from shared.pr_pair_line import strip_pr_pair_line, upsert_pr_pair_line
 from shared.retry import is_transient_github_error, retry_call
 from shared.utils.sha import normalize_sha
 
@@ -242,15 +240,30 @@ def build_github_pr_title(mr: GitCodeMrDetails, *, gitcode_repo: str = "") -> st
     )
 
 
-def build_github_pr_body(mr: GitCodeMrDetails, *, github_fork_repo: str = "") -> str:
-    """Build GitHub PR body with native-export marker + visible GitCode source #."""
-    attributed = prepend_gitcode_pr_source_line(
-        mr.description,
-        gitcode_mr=mr.merge_request_id,
-        title=mr.title,
-        web_url=mr.web_url,
-    )
-    return f"{NATIVE_EXPORT_PR_MARKER}\n\n{attributed}"
+def build_github_pr_body(
+    mr: GitCodeMrDetails,
+    *,
+    github_repo: str = "",
+    github_pr: int = 0,
+    gitcode_repo_full: str = "",
+) -> str:
+    """Build GitHub PR body with native-export marker + optional Paired line."""
+    visible = strip_pr_pair_line(mr.description)
+    if int(github_pr) > 0 and github_repo.strip() and gitcode_repo_full.strip():
+        owner, _, repo = gitcode_repo_full.strip().partition("/")
+        if owner and repo:
+            visible = upsert_pr_pair_line(
+                visible,
+                github_pr=int(github_pr),
+                gitcode_mr=mr.merge_request_id,
+                github_repo=github_repo,
+                gitcode_owner=owner,
+                gitcode_repo=repo,
+                gitcode_url=(mr.web_url or "").strip(),
+            )
+    if visible:
+        return f"{NATIVE_EXPORT_PR_MARKER}\n\n{visible}"
+    return NATIVE_EXPORT_PR_MARKER
 
 
 class NativePrExporter:
@@ -722,7 +735,11 @@ class NativePrExporter:
     ) -> int | None:
         pr_head = github_pr_head_from_fork(self._github, github_fork_repo, export_branch)
         title = build_github_pr_title(mr, gitcode_repo=event.gitcode_repo_full)
-        body = build_github_pr_body(mr, github_fork_repo=github_fork_repo)
+        body = build_github_pr_body(
+            mr,
+            github_repo=github_repo,
+            gitcode_repo_full=event.gitcode_repo_full,
+        )
         base = mr.target_branch
 
         if not self._github.branch_exists(github_repo, base):
@@ -734,6 +751,12 @@ class NativePrExporter:
                 "bot0",
                 f"native export reusing existing github PR {github_repo}#{existing} "
                 f"(head={pr_head})",
+            )
+            self._ensure_export_pair_line(
+                github_repo=github_repo,
+                github_pr=existing,
+                mr=mr,
+                gitcode_repo_full=event.gitcode_repo_full,
             )
             return existing
 
@@ -749,13 +772,20 @@ class NativePrExporter:
         last_exc: Exception | None = None
         for attempt in range(1, self._config.api_retry_attempts + 1):
             try:
-                return self._github.create_pull_request(
+                github_pr = self._github.create_pull_request(
                     github_repo,
                     title=title,
                     body=body,
                     head=pr_head,
                     base=base,
                 )
+                self._ensure_export_pair_line(
+                    github_repo=github_repo,
+                    github_pr=github_pr,
+                    mr=mr,
+                    gitcode_repo_full=event.gitcode_repo_full,
+                )
+                return github_pr
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
                 detail = self._github.http_error_detail(exc).lower()
@@ -769,6 +799,12 @@ class NativePrExporter:
                     log(
                         "bot0",
                         f"native export recovered existing PR {github_repo}#{recovered}",
+                    )
+                    self._ensure_export_pair_line(
+                        github_repo=github_repo,
+                        github_pr=recovered,
+                        mr=mr,
+                        gitcode_repo_full=event.gitcode_repo_full,
                     )
                     return recovered
                 if "no commits between" in detail:
@@ -786,6 +822,31 @@ class NativePrExporter:
                 raise
         assert last_exc is not None
         raise last_exc
+
+    def _ensure_export_pair_line(
+        self,
+        *,
+        github_repo: str,
+        github_pr: int,
+        mr: GitCodeMrDetails,
+        gitcode_repo_full: str,
+    ) -> None:
+        """Write the visible Paired line once both GitHub and GitCode numbers are known."""
+        if int(github_pr) <= 0:
+            return
+        body = build_github_pr_body(
+            mr,
+            github_repo=github_repo,
+            github_pr=github_pr,
+            gitcode_repo_full=gitcode_repo_full,
+        )
+        try:
+            self._github.update_pull_request(github_repo, github_pr, body=body)
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot0",
+                f"pair line update failed on GitHub PR {github_repo}#{github_pr}: {exc}",
+            )
 
     def _try_merge_pr(
         self,
