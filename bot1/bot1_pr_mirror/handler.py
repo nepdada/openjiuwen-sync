@@ -249,6 +249,70 @@ class PREventHandler:
             bot0_state_files=self._config.bot0_state_files,
         )
 
+    def _ensure_pr_pair_visibility(
+        self,
+        *,
+        github_repo: str,
+        github_pr: int,
+        gitcode_pr_number: int,
+        mirror: GitCodeMirrorService,
+        state_key: str,
+    ) -> None:
+        """Write visible ``Paired: GitHub #N ↔ GitCode !M`` on both PR bodies."""
+        if int(gitcode_pr_number) <= 0 or int(github_pr) <= 0:
+            return
+        try:
+            gc_ok = mirror.ensure_pr_pair_line(
+                gitcode_pr_number,
+                github_pr=github_pr,
+                gitcode_mr=gitcode_pr_number,
+            )
+            if not gc_ok:
+                log(
+                    "bot1",
+                    f"gitcode pair line not confirmed for {state_key} "
+                    f"mr=#{gitcode_pr_number}",
+                )
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot1",
+                f"gitcode pair line warning for {state_key} "
+                f"mr=#{gitcode_pr_number}: {exc}",
+            )
+
+        owner, repo = _split_github_repo(github_repo)
+
+        def _run(token: str) -> bool:
+            with GitHubPRClient(
+                token,
+                timeout=self._config.github_api_timeout_seconds,
+            ) as client:
+                return client.ensure_pr_pair_line(
+                    owner,
+                    repo,
+                    github_pr,
+                    github_pr=github_pr,
+                    gitcode_mr=gitcode_pr_number,
+                )
+
+        try:
+            gh_ok = call_github_with_retry(
+                self._config,
+                _run,
+                log_label=f"github pair line {state_key}",
+                github_repo=github_repo,
+            )
+            if gh_ok is False:
+                log(
+                    "bot1",
+                    f"github pair line not confirmed for {state_key}",
+                )
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot1",
+                f"github pair line warning for {state_key}: {exc}",
+            )
+
     def _list_github_closing_issues(self, event: PullRequestEvent) -> list[int]:
         owner, repo = _split_github_repo(event.github_repo)
 
@@ -618,6 +682,14 @@ class PREventHandler:
             if github_native_ok:
                 record.last_github_native_issues = list(github_native)
             self._store.upsert_sync(record)
+            # Poller path: backfill visible Paired line on historical active mirrors.
+            self._ensure_pr_pair_visibility(
+                github_repo=record.github_repo,
+                github_pr=record.github_pr,
+                gitcode_pr_number=int(record.gitcode_pr_number),
+                mirror=mirror,
+                state_key=record.state_key,
+            )
             return record
         except Exception as exc:
             log(
@@ -1188,6 +1260,13 @@ class PREventHandler:
                 github_user=event.github_user,
                 github_pr_body=self._mirror_source_body(event),
             )
+            self._ensure_pr_pair_visibility(
+                github_repo=event.github_repo,
+                github_pr=event.github_pr,
+                gitcode_pr_number=existing.gitcode_pr_number,
+                mirror=mirror,
+                state_key=event.state_key,
+            )
             log(
                 "bot1",
                 f"already synced {event.state_key} @ {head_sha[:7]} on {mirror_branch} "
@@ -1298,6 +1377,13 @@ class PREventHandler:
                 )
 
         mirror.mark_github_mirror_label(pr_number)
+        self._ensure_pr_pair_visibility(
+            github_repo=event.github_repo,
+            github_pr=event.github_pr,
+            gitcode_pr_number=pr_number,
+            mirror=mirror,
+            state_key=event.state_key,
+        )
 
         ci_triggered = False
         if self._config.trigger_codearts_ci:

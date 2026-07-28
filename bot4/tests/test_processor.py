@@ -209,11 +209,15 @@ def test_processor_creates_github_pr_with_meta_marker_for_bot1_skip(
         "GitCode PR: #9 — Hello — https://gitcode.com/openJiuwen/test-sync/merge_requests/9"
     )
     assert "body text" in create_body
+    # Paired line appears only after github_pr is known (follow-up update).
+    assert "Paired:" not in create_body
     update_body = github.update_pull_request.call_args.kwargs["body"]
     assert "github_pr: 77" in update_body
     assert "github_pr: 0" not in update_body
-    assert update_body.startswith(
+    assert update_body.startswith("Paired: GitHub #77 ↔ GitCode !9")
+    assert (
         "GitCode PR: #9 — Hello — https://gitcode.com/openJiuwen/test-sync/merge_requests/9"
+        in update_body
     )
     assert store.has_delivery("d-create") is True
     mapping = store.get_mapping("openJiuwen/test-sync", 9)
@@ -514,9 +518,14 @@ def test_processor_edit_same_sha_updates_title_body(tmp_path: Path) -> None:
     github.update_pull_request.assert_called_once()
     kwargs = github.update_pull_request.call_args.kwargs
     assert kwargs["title"] == "Edited title"
+    assert kwargs["body"].startswith("Paired: GitHub #77 ↔ GitCode !9")
     assert "#\u200b9" in kwargs["body"]
     assert "bot4-pr-sync-meta" in kwargs["body"]
     assert store.has_delivery("d-edit") is True
+    # GitCode side also gets the visible pairing line (+ meta).
+    gitcode.pulls.update.assert_called()
+    gc_body = gitcode.pulls.update.call_args.kwargs["body"]
+    assert "Paired: GitHub #77 ↔ GitCode !9" in gc_body
 
 
 def test_processor_update_same_sha_syncs_title_body(tmp_path: Path) -> None:

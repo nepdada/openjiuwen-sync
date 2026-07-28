@@ -32,6 +32,7 @@ from bot1_pr_mirror.metadata import (
 )
 from bot1_pr_mirror.naming import mirror_pr_title
 from shared.logging.console import log
+from shared.pr_pair_line import format_pr_pair_line, upsert_pr_pair_line
 from shared.utils.sha import normalize_sha
 
 GITCODE_CLA_YES_LABEL = "openJiuwen-cla/yes"
@@ -441,6 +442,9 @@ class GitCodeMirrorService:
         # Never replace the whole description — that wipes related-issues fences
         # and human edits (e.g. markdown GitHub author links).
         body = merge_mirror_body_metadata(current, template)
+        body = upsert_pr_pair_line(
+            body, github_pr=github_pr, gitcode_mr=pr_number
+        )
         ok = self._refresh_mirror_description(
             write_client,
             pr_number,
@@ -529,6 +533,118 @@ class GitCodeMirrorService:
     def read_mirror_description(self, pr_number: int) -> str:
         """Fetch the current mirror MR body for reconciliation observations."""
         return self._fetch_mirror_description(self._mr_write_client(), pr_number)
+
+    def _description_has_pair_line(
+        self, body: str, *, github_pr: int, gitcode_mr: int
+    ) -> bool:
+        needle = format_pr_pair_line(github_pr=github_pr, gitcode_mr=gitcode_mr)
+        return needle in (body or "")
+
+    def ensure_pr_pair_line(
+        self,
+        pr_number: int,
+        *,
+        github_pr: int,
+        gitcode_mr: int,
+    ) -> bool:
+        """Ensure the visible GitHub↔GitCode pairing line is on the mirror MR body.
+
+        GitCode often no-ops ``pulls.update`` on open MR descriptions; verify the
+        fetch-back body and fall back to ``issues.update`` when needed.
+        """
+        if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
+            return False
+        write_client = self._mr_write_client()
+        try:
+            current = self._fetch_mirror_description(write_client, pr_number)
+        except GitCodeAPIError as exc:
+            log("bot1", f"fetch mirror PR #{pr_number} for pair line failed: {exc}")
+            return False
+        updated = upsert_pr_pair_line(
+            current, github_pr=github_pr, gitcode_mr=gitcode_mr
+        )
+        if updated == current and self._description_has_pair_line(
+            current, github_pr=github_pr, gitcode_mr=gitcode_mr
+        ):
+            log(
+                "bot1",
+                f"pair line already present on mirror PR #{pr_number} "
+                f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+            )
+            return True
+
+        for attempt in range(2):
+            try:
+                write_client.pulls.update(
+                    number=pr_number,
+                    owner=self._mr_owner,
+                    repo=self._mr_repo,
+                    body=updated,
+                )
+            except GitCodeAPIError as exc:
+                log(
+                    "bot1",
+                    f"pair line pulls.update failed on mirror PR #{pr_number}: {exc}",
+                )
+                break
+            try:
+                fetched = self._fetch_mirror_description(write_client, pr_number)
+            except GitCodeAPIError as exc:
+                log(
+                    "bot1",
+                    f"pair line verify fetch failed on mirror PR #{pr_number}: {exc}",
+                )
+                return False
+            if self._description_has_pair_line(
+                fetched, github_pr=github_pr, gitcode_mr=gitcode_mr
+            ):
+                log(
+                    "bot1",
+                    f"wrote pair line on mirror PR #{pr_number} "
+                    f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+                )
+                return True
+            if attempt == 0:
+                time.sleep(0.5)
+
+        try:
+            write_client.issues.update(
+                number=pr_number,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+                body=updated,
+            )
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"pair line issues.update fallback failed on mirror PR #{pr_number}: {exc}",
+            )
+            return False
+        try:
+            fetched = self._fetch_mirror_description(write_client, pr_number)
+        except GitCodeAPIError as exc:
+            log(
+                "bot1",
+                f"pair line verify fetch failed after issues.update "
+                f"on mirror PR #{pr_number}: {exc}",
+            )
+            return False
+        ok = self._description_has_pair_line(
+            fetched, github_pr=github_pr, gitcode_mr=gitcode_mr
+        )
+        if ok:
+            log(
+                "bot1",
+                f"wrote pair line on mirror PR #{pr_number} via issues.update "
+                f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+            )
+        else:
+            log(
+                "bot1",
+                f"pair line still missing on mirror PR #{pr_number} after writes "
+                f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+            )
+        return ok
 
     def ensure_related_issues_block(
         self,

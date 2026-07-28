@@ -26,8 +26,10 @@ from bot4_pr_sync.bot3_registry import (
 )
 from bot4_pr_sync.github_client import GitHubSyncClient
 from bot4_pr_sync.issue_link_io import (
-    ensure_github_related_issues_block,
+    ensure_gitcode_pr_pair_line,
     ensure_gitcode_related_issues_block,
+    ensure_github_pr_pair_line,
+    ensure_github_related_issues_block,
     list_gitcode_linked_issue_numbers,
     read_gitcode_mr_body,
     read_github_native_closing_issues,
@@ -291,5 +293,35 @@ class IssueLinkReconciler:
         mapping.pending_issue_links = [_from_shared_pending(p) for p in plan.pending]
         if github_native_ok:
             mapping.last_github_native_issues = list(github_native)
+
+        # Poller path: backfill visible Paired line on historical active mappings.
+        try:
+            ensure_github_pr_pair_line(
+                self._github,
+                github_repo=mapping.github_repo,
+                github_pr=mapping.github_pr,
+                gitcode_mr=mapping.gitcode_mr,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot4",
+                f"github pair line warning for "
+                f"{mapping.github_repo}#{mapping.github_pr}: {exc}",
+            )
+        try:
+            ensure_gitcode_pr_pair_line(
+                self._gitcode,
+                owner=gitcode_owner,
+                repo=gitcode_repo,
+                pr_number=mapping.gitcode_mr,
+                github_pr=mapping.github_pr,
+                gitcode_mr=mapping.gitcode_mr,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(
+                "bot4",
+                f"gitcode pair line warning for "
+                f"{mapping.gitcode_repo}!{mapping.gitcode_mr}: {exc}",
+            )
 
         return self._store.upsert_mapping(mapping)

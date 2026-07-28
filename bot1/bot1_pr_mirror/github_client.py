@@ -21,6 +21,7 @@ from bot1_pr_mirror.issue_links import (
     upsert_related_issues_block,
 )
 from shared.logging.console import log
+from shared.pr_pair_line import upsert_pr_pair_line
 from shared.utils.sha import normalize_sha
 
 CI_RUNNING_LABEL = "ci-running"
@@ -195,6 +196,46 @@ class GitHubPRClient:
         )
         response.raise_for_status()
         return response.json()
+
+    def ensure_pr_pair_line(
+        self,
+        owner: str,
+        repo: str,
+        number: int,
+        *,
+        github_pr: int,
+        gitcode_mr: int,
+    ) -> bool:
+        """Ensure the visible GitHub↔GitCode pairing line is on the GitHub PR body."""
+        if int(github_pr) <= 0 or int(gitcode_mr) <= 0:
+            return False
+        try:
+            pr = self.get_pull_request(owner, repo, number)
+        except httpx.HTTPError as exc:
+            log("bot1", f"fetch GitHub PR #{number} for pair line failed: {exc}")
+            return False
+        current = str(pr.get("body") or "")
+        updated = upsert_pr_pair_line(
+            current, github_pr=github_pr, gitcode_mr=gitcode_mr
+        )
+        if updated == current:
+            log(
+                "bot1",
+                f"pair line already present on GitHub PR #{number} "
+                f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+            )
+            return True
+        try:
+            self.update_pull_request_body(owner, repo, number, body=updated)
+        except httpx.HTTPError as exc:
+            log("bot1", f"pair line update failed on GitHub PR #{number}: {exc}")
+            return False
+        log(
+            "bot1",
+            f"wrote pair line on GitHub PR #{number} "
+            f"(GitHub #{github_pr} ↔ GitCode !{gitcode_mr})",
+        )
+        return True
 
     def ensure_related_issues_block(
         self,
