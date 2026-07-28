@@ -56,17 +56,39 @@ class PrSyncProcessor:
         gitcode: GitCode,
         github: GitHubSyncClient,
         github_fork: GitHubSyncClient | None = None,
+        issue_link_reconciler: object | None = None,
     ) -> None:
         self._config = config
         self._store = store
         self._gitcode = gitcode
         self._github = github
         self._github_fork = github_fork or github
+        self._issue_link_reconciler = issue_link_reconciler
 
     def process(self, event: OpenPrEvent) -> str:
         result = self._process(event)
         return result.action
 
+    def _maybe_reconcile_issue_links(self, gitcode_repo: str, gitcode_mr: int) -> None:
+        """Run one issue-link reconcile after a successful PR sync (best-effort)."""
+        if self._issue_link_reconciler is None:
+            return
+        if not getattr(self._config, "enable_issue_link_sync", False):
+            return
+        bot3_path = getattr(self._config, "bot3_state_file", None)
+        if bot3_path is None or not Path(bot3_path).is_file():
+            return
+        mapping = self._store.get_mapping(gitcode_repo, gitcode_mr)
+        if mapping is None or not mapping.is_active:
+            return
+        try:
+            self._issue_link_reconciler.reconcile(mapping)
+        except Exception as exc:  # noqa: BLE001 - never fail the PR sync on reconcile
+            log(
+                "bot4",
+                f"post-sync issue-link reconcile warning for "
+                f"{gitcode_repo}!{gitcode_mr}: {exc}",
+            )
     def _process(self, event: OpenPrEvent) -> ProcessResult:
         # Do not mark delivery until success — failed events must remain retryable.
         if event.delivery_id and self._store.has_delivery(event.delivery_id):
@@ -319,6 +341,7 @@ class PrSyncProcessor:
             f"{action} github PR {github_repo}#{github_pr} "
             f"from {event.state_key} branch={branch} sha={push_sha[:7]}",
         )
+        self._maybe_reconcile_issue_links(event.gitcode_repo_full, mr.merge_request_id)
         return ProcessResult(action=action, github_pr=github_pr)
 
     def _handle_mapping_drop(self, event: OpenPrEvent) -> ProcessResult:
@@ -730,6 +753,7 @@ class PrSyncProcessor:
             f"updated github PR title/body {github_repo}#{github_pr} "
             f"from {event.state_key} (edit, no push)",
         )
+        self._maybe_reconcile_issue_links(event.gitcode_repo_full, mr.merge_request_id)
         return ProcessResult(action="updated", github_pr=github_pr)
 
     def _write_gitcode_meta(

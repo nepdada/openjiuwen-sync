@@ -223,6 +223,81 @@ def test_processor_creates_github_pr_with_meta_marker_for_bot1_skip(
     assert mapping.github_pr == 77
 
 
+def test_processor_reconciles_issue_links_after_create(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from dataclasses import replace
+
+    bot3 = tmp_path / "bot3.json"
+    bot3.write_text("{}", encoding="utf-8")
+    config = replace(
+        _config(tmp_path),
+        enable_issue_link_sync=True,
+        bot3_state_file=bot3,
+    )
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull()
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.repo_exists.return_value = True
+    github_fork.repo_owner_login.return_value = "openjiuwenai"
+    github_fork.wait_for_branch_sha.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.create_pull_request.return_value = 77
+    github.list_issue_labels.return_value = []
+    _patch_git(monkeypatch)
+    reconciler = MagicMock()
+    reconciler.reconcile.side_effect = lambda m: m
+
+    processor = PrSyncProcessor(
+        config,
+        store,
+        gitcode=gitcode,
+        github=github,
+        github_fork=github_fork,
+        issue_link_reconciler=reconciler,
+    )
+    assert processor.process(_event(delivery_id="d-reconcile")) == "created"
+    reconciler.reconcile.assert_called_once()
+    called = reconciler.reconcile.call_args.args[0]
+    assert called.gitcode_repo == "openJiuwen/test-sync"
+    assert called.gitcode_mr == 9
+    assert called.github_pr == 77
+
+
+def test_processor_skips_post_sync_reconcile_when_bot3_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull()
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.repo_exists.return_value = True
+    github_fork.repo_owner_login.return_value = "openjiuwenai"
+    github_fork.wait_for_branch_sha.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.create_pull_request.return_value = 77
+    github.list_issue_labels.return_value = []
+    _patch_git(monkeypatch)
+    reconciler = MagicMock()
+
+    processor = PrSyncProcessor(
+        config,
+        store,
+        gitcode=gitcode,
+        github=github,
+        github_fork=github_fork,
+        issue_link_reconciler=reconciler,
+    )
+    assert processor.process(_event(delivery_id="d-no-bot3")) == "created"
+    reconciler.reconcile.assert_not_called()
+
+
 def test_processor_does_not_mark_delivery_on_push_failure(
     tmp_path: Path, monkeypatch
 ) -> None:

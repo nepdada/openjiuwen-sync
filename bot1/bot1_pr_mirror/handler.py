@@ -723,6 +723,18 @@ class PREventHandler:
         """Backward-compatible alias for :meth:`reconcile_issue_links`."""
         return self.reconcile_issue_links(record)
 
+    def _reconcile_issue_links_after_sync(self, record: MirrorSyncRecord) -> None:
+        """Best-effort issue-link reconcile right after a successful mirror sync."""
+        if record.gitcode_pr_number is None:
+            return
+        try:
+            self.reconcile_issue_links(record)
+        except Exception as exc:  # noqa: BLE001 - never fail the mirror sync
+            log(
+                "bot1",
+                f"post-sync issue-link reconcile warning for {record.state_key}: {exc}",
+            )
+
     def _plan_reverse_mirror_issue_links(
         self,
         *,
@@ -1289,6 +1301,7 @@ class PREventHandler:
                 state_key=event.state_key,
                 record=existing,
             )
+            self._reconcile_issue_links_after_sync(existing)
             log(
                 "bot1",
                 f"already synced {event.state_key} @ {head_sha[:7]} on {mirror_branch} "
@@ -1452,10 +1465,10 @@ class PREventHandler:
             linked_gitcode_issues=list(existing.linked_gitcode_issues if existing else []),
             pair_line_ok=bool(pair_line_ok or (existing.pair_line_ok if existing else False)),
         )
-        # Issue-link writes are owned by reconcile_issue_links (single symmetric
-        # writer). Skip the legacy per-side write here; the poller reconciles
-        # this record on its next pass, avoiding transient legacy-format churn.
+        # Immediate reconcile so new mirrors get issue links without waiting for
+        # the slower round-robin poller; poller still covers later edits.
         self._store.upsert_sync(record)
+        self._reconcile_issue_links_after_sync(record)
 
         return ProcessResult(
             action=event.action,

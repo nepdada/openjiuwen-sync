@@ -32,12 +32,22 @@ def cmd_serve(_: argparse.Namespace) -> int:
         timeout=config.api_timeout_seconds,
     )
     gitcode = GitCode(api_key=config.gitcode_token)
+    # Shared with the poller below so a webhook-triggered sync and a periodic
+    # issue-link reconcile for the same MR can never run concurrently.
+    mr_queue = MrSyncQueue()
+    reconciler = IssueLinkReconciler(
+        github=github,
+        gitcode=gitcode,
+        store=store,
+        bot3_state_file=config.bot3_state_file,
+    )
     processor = PrSyncProcessor(
         config,
         store,
         gitcode=gitcode,
         github=github,
         github_fork=github_fork,
+        issue_link_reconciler=reconciler,
     )
     if not config.webhook_secret:
         log(
@@ -45,16 +55,7 @@ def cmd_serve(_: argparse.Namespace) -> int:
             "WARNING: BOT4_WEBHOOK_SECRET is empty; /gitcode/webhook accepts "
             "UNAUTHENTICATED requests. Set BOT4_WEBHOOK_SECRET in production.",
         )
-    # Shared with the poller below so a webhook-triggered sync and a periodic
-    # issue-link reconcile for the same MR can never run concurrently.
-    mr_queue = MrSyncQueue()
     server = start_server(config, processor, queue=mr_queue)
-    reconciler = IssueLinkReconciler(
-        github=github,
-        gitcode=gitcode,
-        store=store,
-        bot3_state_file=config.bot3_state_file,
-    )
     poller = IssueLinkPoller(config, store, reconciler, mr_queue)
     poller.start()
     try:

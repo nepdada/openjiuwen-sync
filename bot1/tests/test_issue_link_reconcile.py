@@ -761,3 +761,27 @@ def test_reconcile_reraises_gitcode_rate_limit(tmp_path: Path, monkeypatch) -> N
         assert False, "expected GitCodeAPIError"
     except GitCodeAPIError as exc:
         assert exc.status_code == 429
+
+
+def test_post_sync_reconcile_swallows_rate_limit(tmp_path: Path) -> None:
+    from gitcode_api._exceptions import GitCodeAPIError
+
+    config = _config(tmp_path)
+    store = JsonFileStateStore(config.state_file)
+    record = MirrorSyncRecord(
+        state_key="acme/demo#123",
+        github_pr=123,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-123",
+        base_branch="main",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        gitcode_pr_number=42,
+        status="active",
+    )
+    handler = PREventHandler(config, store)
+    handler.reconcile_issue_links = MagicMock(
+        side_effect=GitCodeAPIError("too large", status_code=429)
+    )
+    handler._reconcile_issue_links_after_sync(record)
+    handler.reconcile_issue_links.assert_called_once_with(record)
