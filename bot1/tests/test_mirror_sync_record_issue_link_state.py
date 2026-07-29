@@ -7,6 +7,7 @@ from pathlib import Path
 from bot1_pr_mirror.models.state import (
     IssueLinkPair,
     IssueLinkTombstone,
+    MirrorSnapshot,
     MirrorSyncRecord,
     PendingIssueLink,
 )
@@ -152,3 +153,24 @@ def test_from_dict_skips_legacy_migration_when_new_fields_present_empty() -> Non
     )
     assert rec.known_pairs == []
     assert rec.pending_issue_links == []
+
+
+def test_capped_snapshots_keeps_newest() -> None:
+    record = MirrorSyncRecord(
+        state_key="acme/demo#1",
+        github_pr=1,
+        github_repo="acme/demo",
+        mirror_branch="github-pr-1",
+        base_branch="main",
+        gitcode_owner="gc",
+        gitcode_repo="demo",
+        snapshots=[
+            MirrorSnapshot(mirror_branch="github-pr-1", head_sha=f"{i:040x}")
+            for i in range(5)
+        ],
+    )
+    capped = record.capped_snapshots(2)
+    assert len(capped) == 2
+    assert capped[0].head_sha == f"{3:040x}"
+    assert capped[1].head_sha == f"{4:040x}"
+    assert len(record.capped_snapshots(10)) == 5

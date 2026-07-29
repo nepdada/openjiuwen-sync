@@ -152,3 +152,86 @@ def test_webhook_returns_202_before_slow_handler_finishes() -> None:
     finally:
         server.shutdown()
         thread.join(timeout=2)
+
+
+def test_webhook_rejects_when_concurrency_limit_reached() -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingHandler:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def handle(self, event: PullRequestEvent) -> ProcessResult:
+            started.set()
+            release.wait(timeout=2)
+            return ProcessResult(
+                action=event.action,
+                state_key=event.state_key,
+                skipped=False,
+                reason="synced",
+            )
+
+    server = WebhookServer(
+        lambda: BlockingHandler(),
+        host="127.0.0.1",
+        port=0,
+        webhook_secret="",
+        max_concurrent=1,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for _ in range(50):
+            if server._httpd is not None:
+                break
+            time.sleep(0.02)
+        host, port = server._httpd.server_address
+        payload = {
+            "action": "opened",
+            "pull_request": {
+                "number": 1,
+                "title": "t",
+                "html_url": "https://github.com/a/b/pull/1",
+                "merged": False,
+                "head": {"sha": "abc123def4567890abcdef1234567890abcdef12", "ref": "f"},
+                "base": {
+                    "ref": "main",
+                    "sha": "1111111111111111111111111111111111111111",
+                },
+            },
+            "repository": {"full_name": "a/b", "name": "b", "owner": {"login": "a"}},
+        }
+
+        def _post(delivery_id: str):
+            conn = HTTPConnection(host, port, timeout=2)
+            conn.request(
+                "POST",
+                "/webhook",
+                body=json.dumps(payload),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Delivery": delivery_id,
+                },
+            )
+            response = conn.getresponse()
+            body = json.loads(response.read().decode())
+            return response.status, body, response.getheader("Retry-After")
+
+        first_status, first_body, _ = _post("delivery-1")
+        assert first_status == 202
+        assert first_body["status"] == "accepted"
+        assert started.wait(timeout=1)
+
+        second_status, second_body, retry_after = _post("delivery-2")
+        assert second_status == 503
+        assert second_body["reason"] == "concurrency_limit"
+        assert retry_after == "30"
+    finally:
+        release.set()
+        server.shutdown()
+        thread.join(timeout=2)

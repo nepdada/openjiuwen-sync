@@ -133,6 +133,27 @@ class GitHubPRScanner:
 
         return outcomes
 
+    def cleanup_closed_active_syncs(
+        self,
+        store: StateStore,
+        handler: PREventHandler,
+        records: list[MirrorSyncRecord],
+    ) -> list[PendingPollOutcome]:
+        """Cleanup a batch of active syncs whose GitHub PR is closed/missing.
+
+        Used by serve-mode poller (no full GitHub scan). Each record is checked
+        individually via GET PR — unlike ``discover``, which uses the open-PR list.
+        """
+        outcomes: list[PendingPollOutcome] = []
+        for record in records:
+            if self._config.resolve_mirror(record.github_repo) is None:
+                continue
+            token = github_token_for_repo(self._config, record.github_repo)
+            outcome = self._cleanup_closed(record, store, handler, token)
+            if outcome is not None:
+                outcomes.append(outcome)
+        return outcomes
+
     @staticmethod
     def _should_enqueue(event, store: StateStore) -> bool:
         head = normalize_sha(event.head_sha)

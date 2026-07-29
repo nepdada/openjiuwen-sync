@@ -16,7 +16,7 @@ from bot1_pr_mirror.git_sync import GitMirrorSync
 from bot1_pr_mirror.handler import PREventHandler
 from bot1_pr_mirror.metadata import build_mirror_body
 from bot1_pr_mirror.models.events import parse_pull_request_event
-from bot1_pr_mirror.models.state import MirrorSyncRecord
+from bot1_pr_mirror.models.state import MirrorSnapshot, MirrorSyncRecord
 from bot1_pr_mirror.naming import mirror_branch_name
 from bot1_pr_mirror.state import JsonFileStateStore
 from shared.config.mirror_map import MirrorMap, MirrorTarget
@@ -308,6 +308,48 @@ def test_execute_sync_creates_mirror_pr_and_triggers_ci(
     assert record.snapshots[0].mirror_branch == expected_branch
     assert record.snapshots[0].base_sha == opened_event.base_sha
     assert record.last_base_sha == opened_event.base_sha
+
+
+def test_execute_sync_caps_snapshots(tmp_path: Path, opened_event, mirror_gate_ready) -> None:
+    config = replace(_config(tmp_path), sync_snapshots_max=2)
+    store = JsonFileStateStore(config.state_file)
+    branch = mirror_branch_name(opened_event.github_pr)
+    store.upsert_sync(
+        MirrorSyncRecord(
+            state_key=opened_event.state_key,
+            github_pr=opened_event.github_pr,
+            github_repo=opened_event.github_repo,
+            mirror_branch=branch,
+            base_branch=opened_event.base_branch,
+            gitcode_owner="gc-org",
+            gitcode_repo="demo-mirror",
+            gitcode_pr_number=42,
+            status="active",
+            snapshots=[
+                MirrorSnapshot(
+                    mirror_branch=branch,
+                    head_sha=f"{i:040x}",
+                    gitcode_pr_number=42,
+                )
+                for i in range(3)
+            ],
+        )
+    )
+    gitcode = _mock_gitcode_client()
+    gitcode.pulls.list.return_value = [_open_mirror_pull(opened_event)]
+    gitcode.pulls.get.return_value = _pull_get_with_body(opened_event)
+    git_sync = MagicMock(spec=GitMirrorSync)
+    git_sync.fetch_pr_head_sha.return_value = opened_event.head_sha
+
+    with patch("bot1_pr_mirror.handler.GitHubPRClient") as mock_github_cls:
+        mock_github_cls.return_value.__enter__.return_value.mark_ci_running.return_value = None
+        with PREventHandler(config, store, git_sync=git_sync, gitcode_client=gitcode) as handler:
+            handler.execute_sync(opened_event)
+
+    record = store.find_by_github_pr("acme/demo", 123)
+    assert record is not None
+    assert len(record.snapshots) == 2
+    assert record.snapshots[-1].head_sha == opened_event.head_sha
 
 
 def test_execute_sync_skips_when_mirror_gate_not_ready(tmp_path: Path, opened_event) -> None:

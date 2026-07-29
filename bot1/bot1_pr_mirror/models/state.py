@@ -175,6 +175,12 @@ class MirrorSyncRecord:
                 return snapshot
         return None
 
+    def capped_snapshots(self, max_keep: int) -> list[MirrorSnapshot]:
+        """Newest ``max_keep`` snapshots (append order); no-op when within limit."""
+        if max_keep <= 0 or len(self.snapshots) <= max_keep:
+            return list(self.snapshots)
+        return list(self.snapshots[-max_keep:])
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "state_key": self.state_key,

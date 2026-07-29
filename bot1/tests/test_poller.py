@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -748,3 +749,112 @@ def test_poller_skips_conflicted_label_maintenance_for_just_mirrored_pr(
     # Pending path syncs once with the gate PR; maintenance must not re-fetch.
     github.sync_conflicted_label.assert_called_once()
     github.get_pull_request.assert_not_called()
+
+
+def test_serve_poller_cleans_closed_active_syncs(tmp_path: Path) -> None:
+    config = replace(
+        _config(tmp_path),
+        active_sync_cleanup_interval_seconds=0,
+        active_sync_cleanup_batch_size=20,
+    )
+    store = JsonFileStateStore(config.state_file)
+    store.upsert_sync(
+        MirrorSyncRecord(
+            state_key="acme/demo#123",
+            github_pr=123,
+            github_repo="acme/demo",
+            mirror_branch="github-pr-123",
+            base_branch="main",
+            gitcode_owner="gc-org",
+            gitcode_repo="demo-mirror",
+            status="active",
+            gitcode_pr_number=42,
+        )
+    )
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+    handler.handle.return_value = ProcessResult(
+        action="closed",
+        state_key="acme/demo#123",
+        skipped=False,
+        reason="cleaned",
+    )
+
+    def _mark_cleaned(event):
+        record = store.get_sync(event.state_key)
+        assert record is not None
+        record.status = "cleaned"
+        store.upsert_sync(record)
+        return ProcessResult(
+            action="closed",
+            state_key=event.state_key,
+            skipped=False,
+            reason="cleaned",
+        )
+
+    handler.handle.side_effect = _mark_cleaned
+
+    mock_client = MagicMock()
+    mock_client.__enter__ = MagicMock(return_value=mock_client)
+    mock_client.__exit__ = MagicMock(return_value=False)
+    # 404 path builds a synthetic closed event without needing a full PR payload.
+    import httpx
+
+    response = MagicMock()
+    response.status_code = 404
+    mock_client.get_pull_request.side_effect = httpx.HTTPStatusError(
+        "not found",
+        request=MagicMock(),
+        response=response,
+    )
+
+    from bot1_pr_mirror.github_scanner import GitHubPRScanner
+
+    scanner = GitHubPRScanner(config, client_factory=lambda _token: mock_client)
+    outcomes = PendingMirrorPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: handler,
+        scanner=scanner,
+        github_scan=False,
+    ).run_once(log_waiting=False)
+
+    assert any(item.reason == "cleaned" for item in outcomes)
+    record = store.get_sync("acme/demo#123")
+    assert record is not None
+    assert record.status == "cleaned"
+    handler.handle.assert_called_once()
+
+
+def test_serve_poller_skips_active_sync_cleanup_within_interval(tmp_path: Path) -> None:
+    config = replace(
+        _config(tmp_path),
+        active_sync_cleanup_interval_seconds=600,
+    )
+    store = JsonFileStateStore(config.state_file)
+    store.upsert_sync(
+        MirrorSyncRecord(
+            state_key="acme/demo#123",
+            github_pr=123,
+            github_repo="acme/demo",
+            mirror_branch="github-pr-123",
+            base_branch="main",
+            gitcode_owner="gc-org",
+            gitcode_repo="demo-mirror",
+            status="active",
+        )
+    )
+    scanner = MagicMock()
+    scanner.discover.return_value = []
+    scanner.cleanup_closed_active_syncs.return_value = []
+
+    poller = PendingMirrorPoller(
+        config,
+        store_factory=lambda: store,
+        scanner=scanner,
+        github_scan=False,
+    )
+    poller._active_sync_cleanup_last_at = time.time()
+    poller.run_once(log_waiting=False)
+    scanner.cleanup_closed_active_syncs.assert_not_called()

@@ -1454,6 +1454,9 @@ class PREventHandler:
                     synced_at=_utc_now(),
                 )
             )
+        max_snapshots = self._config.sync_snapshots_max
+        if max_snapshots > 0 and len(snapshots) > max_snapshots:
+            snapshots = snapshots[-max_snapshots:]
 
         record = MirrorSyncRecord(
             state_key=event.state_key,

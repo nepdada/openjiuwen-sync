@@ -17,6 +17,7 @@ from shared.logging.console import log
 
 AfterWebhookHook = Callable[[PullRequestEvent, ProcessResult], None]
 
+_DEFAULT_WEBHOOK_MAX_CONCURRENT = 10
 _inflight_lock = threading.Lock()
 _inflight_deliveries: set[str] = set()
 
@@ -48,18 +49,23 @@ class WebhookServer:
         port: int,
         webhook_secret: str = "",
         after_handle: Optional[AfterWebhookHook] = None,
+        max_concurrent: int = _DEFAULT_WEBHOOK_MAX_CONCURRENT,
     ) -> None:
         self._handler_factory = handler_factory
         self._host = host
         self._port = port
         self._secret = webhook_secret
         self._after_handle = after_handle
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._worker_slots = threading.BoundedSemaphore(self._max_concurrent)
         self._httpd: Optional[ThreadingHTTPServer] = None
 
     def serve_forever(self) -> None:
         secret = self._secret
         handler_factory = self._handler_factory
         after_handle = self._after_handle
+        worker_slots = self._worker_slots
+        max_concurrent = self._max_concurrent
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:
@@ -74,6 +80,7 @@ class WebhookServer:
                             "service": "bot1-pr-mirror",
                             "mode": "webhook",
                             "build": os.getenv("BOT1_BUILD_ID", "unknown"),
+                            "webhook_max_concurrent": max_concurrent,
                         },
                     )
                     return
@@ -122,6 +129,25 @@ class WebhookServer:
                     )
                     return
 
+                if not worker_slots.acquire(blocking=False):
+                    _release_delivery(event.delivery_id)
+                    log(
+                        "bot1",
+                        f"webhook concurrency limit reached "
+                        f"max={max_concurrent} delivery={event.delivery_id}",
+                    )
+                    self._json(
+                        503,
+                        {
+                            "status": "rejected",
+                            "reason": "concurrency_limit",
+                            "max_concurrent": max_concurrent,
+                            "delivery_id": event.delivery_id,
+                        },
+                        extra_headers={"Retry-After": "30"},
+                    )
+                    return
+
                 def _run_async(pr_event: PullRequestEvent) -> None:
                     try:
                         with handler_factory() as handler:
@@ -141,6 +167,7 @@ class WebhookServer:
                         )
                     finally:
                         _release_delivery(pr_event.delivery_id)
+                        worker_slots.release()
 
                 threading.Thread(target=_run_async, args=(event,), daemon=True).start()
                 # GitHub expects a 2xx within ~10s; git push / MR sync may take minutes.
@@ -154,16 +181,29 @@ class WebhookServer:
                     },
                 )
 
-            def _json(self, status: int, payload: dict) -> None:
+            def _json(
+                self,
+                status: int,
+                payload: dict,
+                *,
+                extra_headers: Optional[dict[str, str]] = None,
+            ) -> None:
                 data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
+                if extra_headers:
+                    for key, value in extra_headers.items():
+                        self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(data)
 
         self._httpd = ThreadingHTTPServer((self._host, self._port), _Handler)
-        print(f"[bot1] listening on http://{self._host}:{self._port}/webhook", flush=True)
+        print(
+            f"[bot1] listening on http://{self._host}:{self._port}/webhook "
+            f"(max_concurrent={max_concurrent})",
+            flush=True,
+        )
         self._httpd.serve_forever()
 
     def shutdown(self) -> None:

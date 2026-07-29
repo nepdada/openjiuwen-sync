@@ -85,6 +85,14 @@ class Bot1Config:
     issue_link_reconcile_interval_seconds: int = 600
     issue_link_reconcile_batch_size: int = 20
     issue_link_reconcile_429_backoff_seconds: int = 3600
+    # Cap concurrent webhook worker threads (serve mode); excess get 503 + Retry-After.
+    webhook_max_concurrent: int = 10
+    # Serve-mode closed-PR cleanup for active syncs (poll mode uses GitHub scan).
+    # Background-only: does not affect open-PR latency; default is once per day.
+    active_sync_cleanup_interval_seconds: int = 86400
+    active_sync_cleanup_batch_size: int = 20
+    # Cap per-PR mirror snapshots retained in state (oldest dropped).
+    sync_snapshots_max: int = 20
 
     @property
     def bot0_state_file(self) -> Optional[Path]:
@@ -329,4 +337,14 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         issue_link_reconcile_429_backoff_seconds=int(
             os.getenv("BOT1_ISSUE_LINK_RECONCILE_429_BACKOFF_SECONDS", "3600")
         ),
+        webhook_max_concurrent=max(
+            1, int(os.getenv("BOT1_WEBHOOK_MAX_CONCURRENT", "10"))
+        ),
+        active_sync_cleanup_interval_seconds=int(
+            os.getenv("BOT1_ACTIVE_SYNC_CLEANUP_INTERVAL_SECONDS", "86400")
+        ),
+        active_sync_cleanup_batch_size=int(
+            os.getenv("BOT1_ACTIVE_SYNC_CLEANUP_BATCH_SIZE", "20")
+        ),
+        sync_snapshots_max=max(1, int(os.getenv("BOT1_SYNC_SNAPSHOTS_MAX", "20"))),
     )

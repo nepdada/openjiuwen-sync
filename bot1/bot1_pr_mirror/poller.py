@@ -64,6 +64,8 @@ class PendingMirrorPoller:
         self._issue_link_reconcile_cursor = 0
         self._issue_link_reconcile_last_at = 0.0
         self._issue_link_reconcile_backoff_until = 0.0
+        self._active_sync_cleanup_cursor = 0
+        self._active_sync_cleanup_last_at = 0.0
 
     def _loop_interval_seconds(self) -> int:
         if self._github_scan:
@@ -147,6 +149,10 @@ class PendingMirrorPoller:
         # ran `_sync_conflicted_label_safe` inside `_process_pending`.
         self._sync_conflicted_labels_for_synced_prs(store, pending_list)
         self._reconcile_issue_links_for_active_syncs(store, pending_after)
+        # Serve mode has no GitHub open-PR scan; reclaim active syncs whose GH
+        # PR closed so retention prune can age them out after cleanup.
+        if not self._github_scan:
+            outcomes.extend(self._cleanup_closed_active_syncs(store))
 
         if not pending_list and not outcomes:
             self._prune_state(store)
@@ -287,6 +293,40 @@ class PendingMirrorPoller:
                 processed += 1
 
         self._issue_link_reconcile_cursor = (start + processed) % total
+
+    def _cleanup_closed_active_syncs(self, store: StateStore) -> list[PendingPollOutcome]:
+        """Batch-cleanup active syncs whose GitHub PR is closed (serve mode).
+
+        Converts orphans to ``cleaned`` via the normal close handler so retention
+        prune can delete them after ``state_prune_retention_days``.
+        """
+        now = time.time()
+        interval = self._config.active_sync_cleanup_interval_seconds
+        if interval > 0 and (now - self._active_sync_cleanup_last_at) < interval:
+            return []
+
+        records = sorted(
+            (
+                record
+                for record in store.list_active_syncs()
+                if self._config.resolve_mirror(record.github_repo) is not None
+            ),
+            key=lambda item: item.state_key,
+        )
+        if not records:
+            return []
+
+        batch_size = max(1, self._config.active_sync_cleanup_batch_size)
+        total = len(records)
+        start = self._active_sync_cleanup_cursor % total
+        selected = [records[(start + offset) % total] for offset in range(min(batch_size, total))]
+
+        self._active_sync_cleanup_last_at = now
+        with self._handler_factory() as handler:
+            outcomes = self._scanner.cleanup_closed_active_syncs(store, handler, selected)
+
+        self._active_sync_cleanup_cursor = (start + len(selected)) % total
+        return outcomes
 
     def _sync_conflicted_label_for_record(
         self,

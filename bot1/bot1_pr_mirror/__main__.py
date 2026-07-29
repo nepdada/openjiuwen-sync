@@ -73,6 +73,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         port=config.listen_port,
         webhook_secret=config.webhook_secret,
         after_handle=after_webhook_handle,
+        max_concurrent=config.webhook_max_concurrent,
     )
     try:
         server.serve_forever()
