@@ -63,11 +63,15 @@ def _config(tmp_path: Path, **overrides: object) -> Bot0Config:
         comment_sync_interval_seconds=60,
         comment_sync_batch_size=20,
         comment_sync_max_attempts=20,
+        comment_sync_max_comments=10,
         comment_sync_include_bot_comments=True,
         comment_sync_skip_system_messages=True,
         comment_sync_transport_filters=True,
         comment_sync_marker="<!-- bot0-gitcode-comment-sync -->",
         comment_sync_mode="denylist",
+        git_command_timeout_seconds=600.0,
+        state_prune_retention_days=30,
+        webhook_max_concurrent=10,
     )
     defaults.update(overrides)
     return Bot0Config(**defaults)
@@ -211,6 +215,53 @@ def test_native_gitcode_pr_exports_when_enabled(tmp_path: Path) -> None:
     result = handler.handle(event)
     assert result.github_pr == 88
     handler._try_export_native_pr.assert_called_once()
+
+
+def test_sync_branch_timeout_notifies_and_leaves_unprocessed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bot0_gitcode_sync.git_sync import GitSyncTimeoutError
+    from bot0_gitcode_sync.models.events import MergeEvent
+    from shared.config import MirrorTarget
+
+    config = _config(tmp_path, skip_git_sync=False, push_retry_attempts=1)
+    store = StateStore(config.state_file)
+    handler = MergeEventHandler(config, store)
+    event = MergeEvent(
+        delivery_id="d1",
+        gitcode_owner="openJiuwen",
+        gitcode_repo="test-sync",
+        merge_request_id=9,
+        target_branch="develop",
+        merge_commit_sha="c" * 40,
+    )
+    notified: list[str] = []
+
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.handler.resolve_github_token",
+        lambda _cfg: "tok",
+    )
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.handler.retry_call",
+        lambda fn, **kwargs: (_ for _ in ()).throw(
+            GitSyncTimeoutError("git fetch timed out after 600s")
+        ),
+    )
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.handler.send_notification",
+        lambda body, subject="": notified.append(subject) or True,
+    )
+
+    with pytest.raises(GitSyncTimeoutError):
+        handler._sync_branch(
+            event=event,
+            github_repo="openJiuwen-ai/test-sync",
+            target=MirrorTarget(gitcode_owner="openJiuwen", gitcode_repo="test-sync"),
+        )
+
+    assert notified == ["[Bot0] git_timeout"]
+    assert not store.is_processed(event.dedup_key)
 
 
 def _github_status_error(status: int, message: str = "error") -> httpx.HTTPStatusError:

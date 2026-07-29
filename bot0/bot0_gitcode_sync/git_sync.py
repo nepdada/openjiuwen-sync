@@ -14,6 +14,10 @@ class GitSyncError(RuntimeError):
     pass
 
 
+class GitSyncTimeoutError(GitSyncError):
+    """Raised when a git subprocess exceeds ``command_timeout_seconds``."""
+
+
 class GitCodeToGitHubSync:
     def __init__(
         self,
@@ -22,33 +26,49 @@ class GitCodeToGitHubSync:
         github_remote_url: str,
         gitcode_remote_url: str,
         github_fork_remote_url: str | None = None,
+        command_timeout_seconds: float = 600.0,
     ) -> None:
         self._workdir = workdir
         self._github_url = github_remote_url
         self._gitcode_url = gitcode_remote_url
         self._github_fork_url = github_fork_remote_url
+        self._command_timeout_seconds = float(command_timeout_seconds)
 
     def _run(self, args: list[str], *, cwd: Optional[Path] = None) -> str:
-        result = subprocess.run(
-            ["git", *args],
-            cwd=cwd or self._workdir,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        timeout = self._command_timeout_seconds if self._command_timeout_seconds > 0 else None
+        try:
+            result = subprocess.run(
+                ["git", *args],
+                cwd=cwd or self._workdir,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GitSyncTimeoutError(
+                f"git {' '.join(args)} timed out after {self._command_timeout_seconds}s"
+            ) from exc
         if result.returncode != 0:
             stderr = (result.stderr or result.stdout or "").strip()
             raise GitSyncError(f"git {' '.join(args)} failed: {stderr}")
         return (result.stdout or "").strip()
 
     def _ensure_remote(self, name: str, url: str) -> None:
-        result = subprocess.run(
-            ["git", "remote"],
-            cwd=self._workdir,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        timeout = self._command_timeout_seconds if self._command_timeout_seconds > 0 else None
+        try:
+            result = subprocess.run(
+                ["git", "remote"],
+                cwd=self._workdir,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GitSyncTimeoutError(
+                f"git remote timed out after {self._command_timeout_seconds}s"
+            ) from exc
         remotes = {line.strip() for line in (result.stdout or "").splitlines() if line.strip()}
         if name in remotes:
             self._run(["remote", "set-url", name, url])

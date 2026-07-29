@@ -13,7 +13,7 @@ from gitcode_api._exceptions import GitCodeHTTPStatusError
 
 from bot0_gitcode_sync.comment_sync.enqueue import enqueue_comment_sync_job_safe
 from bot0_gitcode_sync.config import Bot0Config
-from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
+from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError, GitSyncTimeoutError
 from bot0_gitcode_sync.github_auth import resolve_github_token
 from bot0_gitcode_sync.github_client import MERGE_COMMENT_BODY, GitHubSyncClient
 from bot0_gitcode_sync.metadata import GitHubMirrorRef, parse_github_mirror_ref
@@ -22,6 +22,7 @@ from bot0_gitcode_sync.models import SyncResult
 from bot0_gitcode_sync.native_pr_exporter import NativeExportResult, NativePrExporter
 from bot0_gitcode_sync.state import StateStore
 from bot0_gitcode_sync.state.store import SyncRecord
+from bot0_gitcode_sync.state_prune import prune_bot0_state
 from shared.logging.console import log
 from shared.logging.notify import send_notification
 from shared.retry import is_transient_github_error, retry_call
@@ -168,7 +169,10 @@ class MergeEventHandler:
                 duration_seconds=duration,
             ),
         )
-        self._store.save()
+        prune_bot0_state(
+            self._store,
+            retention_days=self._config.state_prune_retention_days,
+        )
 
         log(
             "bot0",
@@ -201,6 +205,7 @@ class MergeEventHandler:
                 token=resolve_github_token(self._config),
             ),
             gitcode_remote_url=self._config.gitcode_remote_url(target),
+            command_timeout_seconds=self._config.git_command_timeout_seconds,
         )
 
         def _push() -> str:
@@ -212,8 +217,29 @@ class MergeEventHandler:
                 max_attempts=self._config.push_retry_attempts,
                 retry_on=(GitSyncError,),
             )
-        except GitSyncError:
-            log("bot0", f"github push failed after retries\n{traceback.format_exc()}")
+        except GitSyncError as exc:
+            timed_out = isinstance(exc, GitSyncTimeoutError) or "timed out" in str(exc).lower()
+            kind = "git_timeout" if timed_out else "git_sync_failed"
+            log(
+                "bot0",
+                f"github push failed after retries kind={kind} "
+                f"repo={event.gitcode_repo_full} mr={event.merge_request_id} "
+                f"branch={event.target_branch} dedup={event.dedup_key} "
+                f"NOT marked processed (webhook already 202; no GitCode redelivery)\n"
+                f"{traceback.format_exc()}",
+            )
+            send_notification(
+                (
+                    f"Bot0 {kind}: GitCode→GitHub branch sync failed.\n"
+                    f"repo={event.gitcode_repo_full} mr={event.merge_request_id} "
+                    f"branch={event.target_branch}\n"
+                    f"dedup={event.dedup_key}\n"
+                    f"error={exc}\n"
+                    f"NOT marked processed; webhook already returned 202 so GitCode "
+                    f"will not auto-redeliver. Re-run poll-once or replay the merge event."
+                ),
+                subject=f"[Bot0] {kind}",
+            )
             raise
 
     def _repo_workdir(self, owner: str, repo: str) -> Path:

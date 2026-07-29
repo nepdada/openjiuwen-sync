@@ -69,11 +69,15 @@ class Bot0Config:
     comment_sync_interval_seconds: int
     comment_sync_batch_size: int
     comment_sync_max_attempts: int
+    comment_sync_max_comments: int
     comment_sync_include_bot_comments: bool
     comment_sync_skip_system_messages: bool
     comment_sync_transport_filters: bool
     comment_sync_marker: str
     comment_sync_mode: str
+    git_command_timeout_seconds: float
+    state_prune_retention_days: int
+    webhook_max_concurrent: int
     github_app: Optional[GitHubAppCredentials] = None
     github_fork_token_configured: bool = False
 
@@ -303,6 +307,9 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
         comment_sync_interval_seconds=int(os.getenv("BOT0_COMMENT_SYNC_INTERVAL_SECONDS", "60")),
         comment_sync_batch_size=int(os.getenv("BOT0_COMMENT_SYNC_BATCH_SIZE", "20")),
         comment_sync_max_attempts=int(os.getenv("BOT0_COMMENT_SYNC_MAX_ATTEMPTS", "20")),
+        comment_sync_max_comments=max(
+            0, int(os.getenv("BOT0_COMMENT_SYNC_MAX_COMMENTS", "10"))
+        ),
         comment_sync_include_bot_comments=_env_bool(
             "BOT0_COMMENT_SYNC_INCLUDE_BOT_COMMENTS",
             True,
@@ -323,6 +330,15 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
         comment_sync_mode=normalize_sync_mode(
             os.getenv("BOT0_COMMENT_SYNC_MODE", "").strip()
             or os.getenv("BOT2_COMMENT_SYNC_MODE", SYNC_MODE_DENYLIST),
+        ),
+        git_command_timeout_seconds=float(
+            os.getenv("BOT0_GIT_COMMAND_TIMEOUT_SECONDS", "600")
+        ),
+        state_prune_retention_days=max(
+            0, int(os.getenv("BOT0_STATE_PRUNE_RETENTION_DAYS", "30"))
+        ),
+        webhook_max_concurrent=max(
+            1, int(os.getenv("BOT0_WEBHOOK_MAX_CONCURRENT", "10"))
         ),
         github_app=github_app,
         github_fork_token_configured=fork_configured,

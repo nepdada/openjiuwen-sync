@@ -65,3 +65,26 @@ def test_native_export_persists(tmp_path: Path) -> None:
     assert record is not None
     assert record.github_pr_number == 99
     assert record.export_status == "merged"
+
+
+def test_save_is_noop_and_does_not_clobber(tmp_path: Path) -> None:
+    path = tmp_path / "bot0-state.json"
+    store_a = StateStore(path)
+    key_a = StateStore.dedup_key(repo="r", mr_id=1, merge_sha="a" * 40)
+    key_b = StateStore.dedup_key(repo="r", mr_id=2, merge_sha="b" * 40)
+    store_a.mark_processed(
+        key_a,
+        SyncRecord(repo="r", mr_id=1, merge_sha="a" * 40, target_branch="main"),
+    )
+
+    store_b = StateStore(path)
+    store_b.mark_processed(
+        key_b,
+        SyncRecord(repo="r", mr_id=2, merge_sha="b" * 40, target_branch="main"),
+    )
+
+    # Stale in-memory store_a must not wipe key_b via save().
+    store_a.save()
+    reloaded = StateStore(path)
+    assert reloaded.is_processed(key_a)
+    assert reloaded.is_processed(key_b)

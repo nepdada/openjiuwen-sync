@@ -10,10 +10,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
 
 from bot0_gitcode_sync.handler import MergeEventHandler
-from bot0_gitcode_sync.models.events import MergeEvent
+from bot0_gitcode_sync.git_sync import GitSyncError
 from bot0_gitcode_sync.repo_queue import enqueue_repo_merge
 from bot0_gitcode_sync.webhook import parse_webhook_request
 from shared.logging.console import log
+from shared.logging.notify import send_notification
+
+_DEFAULT_WEBHOOK_MAX_CONCURRENT = 10
+MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 
 _inflight_lock = threading.Lock()
 _inflight_deliveries: set[str] = set()
@@ -44,16 +48,24 @@ class WebhookServer:
         host: str,
         port: int,
         webhook_secret: str = "",
+        max_concurrent: int = _DEFAULT_WEBHOOK_MAX_CONCURRENT,
+        max_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
     ) -> None:
         self._handler_factory = handler_factory
         self._host = host
         self._port = port
         self._secret = webhook_secret
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._max_body_bytes = max(1, int(max_body_bytes))
+        self._worker_slots = threading.BoundedSemaphore(self._max_concurrent)
         self._httpd: Optional[ThreadingHTTPServer] = None
 
     def serve_forever(self) -> None:
         secret = self._secret
         handler_factory = self._handler_factory
+        worker_slots = self._worker_slots
+        max_concurrent = self._max_concurrent
+        max_body_bytes = self._max_body_bytes
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:
@@ -68,6 +80,8 @@ class WebhookServer:
                             "service": "bot0-gitcode-sync",
                             "mode": "webhook",
                             "build": os.getenv("BOT0_BUILD_ID", "unknown"),
+                            "webhook_max_concurrent": max_concurrent,
+                            "webhook_max_body_bytes": max_body_bytes,
                         },
                     )
                     return
@@ -86,7 +100,20 @@ class WebhookServer:
                     self._json(404, {"error": "not found"})
                     return
 
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = -1
+                if length < 0 or length > max_body_bytes:
+                    log(
+                        "bot0",
+                        f"webhook body rejected path={path} "
+                        f"content_length={self.headers.get('Content-Length')!r} "
+                        f"limit={max_body_bytes}",
+                    )
+                    self._json(413, {"error": "payload too large"})
+                    return
+
                 body = self.rfile.read(length)
                 delivery_id = (
                     self.headers.get("X-Gitcode-Delivery")
@@ -140,6 +167,8 @@ class WebhookServer:
                     return
 
                 def _work() -> None:
+                    # Wait for a global slot instead of dropping work under load.
+                    worker_slots.acquire()
                     try:
                         with handler_factory() as handler:
                             result = handler.handle(event)
@@ -148,14 +177,30 @@ class WebhookServer:
                             f"webhook done dedup={event.dedup_key} "
                             f"reason={result.reason} skipped={result.skipped}",
                         )
-                    except Exception:
+                    except Exception as exc:
                         log(
                             "bot0",
-                            f"webhook handler failed dedup={event.dedup_key}\n"
+                            f"webhook handler failed dedup={event.dedup_key} "
+                            f"repo={event.gitcode_repo_full} mr={event.merge_request_id} "
+                            f"NOT marked processed (webhook already 202; no GitCode redelivery)\n"
                             f"{traceback.format_exc()}",
                         )
+                        # Git sync failures already notify from MergeEventHandler._sync_branch.
+                        if not isinstance(exc, GitSyncError):
+                            send_notification(
+                                (
+                                    f"Bot0 webhook handle failed.\n"
+                                    f"repo={event.gitcode_repo_full} "
+                                    f"mr={event.merge_request_id}\n"
+                                    f"dedup={event.dedup_key}\n"
+                                    f"error={exc}\n"
+                                    f"NOT marked processed; no GitCode redelivery after 202."
+                                ),
+                                subject="[Bot0] webhook handle failed",
+                            )
                     finally:
                         _release_delivery(event.delivery_id or event.dedup_key)
+                        worker_slots.release()
 
                 enqueue_repo_merge(event.gitcode_repo_full, _work)
                 self._json(
@@ -181,7 +226,11 @@ class WebhookServer:
                     return
 
         self._httpd = ThreadingHTTPServer((self._host, self._port), _Handler)
-        print(f"[bot0] listening on http://{self._host}:{self._port}/webhook", flush=True)
+        print(
+            f"[bot0] listening on http://{self._host}:{self._port}/webhook "
+            f"(max_concurrent={max_concurrent} max_body_bytes={max_body_bytes})",
+            flush=True,
+        )
         self._httpd.serve_forever()
 
     def shutdown(self) -> None:

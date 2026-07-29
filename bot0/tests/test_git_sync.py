@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync
+from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError, GitSyncTimeoutError
 
 
 @pytest.fixture
@@ -15,6 +17,7 @@ def syncer(tmp_path: Path) -> GitCodeToGitHubSync:
         workdir=tmp_path / "repo",
         github_remote_url="https://github.com/org/repo.git",
         gitcode_remote_url="https://gitcode.com/org/repo.git",
+        command_timeout_seconds=12.0,
     )
 
 
@@ -68,7 +71,12 @@ def test_push_gitcode_ref_to_github_branch(syncer: GitCodeToGitHubSync) -> None:
     )
     assert sha == "abc123def4567890abcdef1234567890abcdef12"
     assert ["fetch", "gitcode", "feature/foo"] in calls
-    assert ["push", "--force", "github", "abc123def4567890abcdef1234567890abcdef12:refs/heads/gitcode-mr-123-abc123d"] in calls
+    assert [
+        "push",
+        "--force",
+        "github",
+        "abc123def4567890abcdef1234567890abcdef12:refs/heads/gitcode-mr-123-abc123d",
+    ] in calls
 
 
 def test_push_gitcode_ref_to_github_fork_branch(tmp_path: Path) -> None:
@@ -98,3 +106,28 @@ def test_push_gitcode_ref_to_github_fork_branch(tmp_path: Path) -> None:
         "github-fork",
         "abc123def4567890abcdef1234567890abcdef12:refs/heads/gitcode-mr-123-abc123d",
     ] in calls
+
+
+def test_run_passes_timeout_to_subprocess(syncer: GitCodeToGitHubSync) -> None:
+    syncer._workdir.mkdir(parents=True, exist_ok=True)
+
+    with patch("bot0_gitcode_sync.git_sync.subprocess.run") as mock_run:
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["git", "status"],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+        syncer._run(["status"])
+        assert mock_run.call_args.kwargs["timeout"] == 12.0
+
+
+def test_run_timeout_raises_git_sync_error(syncer: GitCodeToGitHubSync) -> None:
+    syncer._workdir.mkdir(parents=True, exist_ok=True)
+
+    with patch(
+        "bot0_gitcode_sync.git_sync.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["git", "fetch"], timeout=12.0),
+    ):
+        with pytest.raises(GitSyncTimeoutError, match="timed out after 12"):
+            syncer._run(["fetch", "gitcode", "main"])

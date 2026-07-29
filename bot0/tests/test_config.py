@@ -133,3 +133,35 @@ def test_github_remote_url_uses_explicit_token(tmp_path: Path, monkeypatch: pyte
     config = load_config(env_dir=tmp_path)
     url = config.github_remote_url("acme/demo", token="fresh-install-token")
     assert url == "https://x-access-token:fresh-install-token@github.com/acme/demo.git"
+
+
+def test_load_config_timeout_comment_cap_and_prune_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_github_app_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-pat")
+    monkeypatch.setenv("GITCODE_ACCESS_TOKEN", "gc")
+    monkeypatch.setenv("GITCODE_OWNER", "org")
+    monkeypatch.setenv("GITCODE_REPO", "repo")
+    monkeypatch.setenv("BOT0_GIT_COMMAND_TIMEOUT_SECONDS", "120")
+    monkeypatch.setenv("BOT0_COMMENT_SYNC_MAX_COMMENTS", "7")
+    monkeypatch.setenv("BOT0_STATE_PRUNE_RETENTION_DAYS", "14")
+
+    config = load_config(env_dir=tmp_path)
+    assert config.git_command_timeout_seconds == 120.0
+    assert config.comment_sync_max_comments == 7
+    assert config.state_prune_retention_days == 14
+
+
+def test_load_config_webhook_max_concurrent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_github_app_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-pat")
+    monkeypatch.setenv("GITCODE_ACCESS_TOKEN", "gc")
+    monkeypatch.setenv("GITCODE_OWNER", "org")
+    monkeypatch.setenv("GITCODE_REPO", "repo")
+    monkeypatch.setenv("BOT0_WEBHOOK_MAX_CONCURRENT", "3")
+
+    config = load_config(env_dir=tmp_path)
+    assert config.webhook_max_concurrent == 3

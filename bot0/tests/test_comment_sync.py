@@ -71,11 +71,15 @@ def bot0_test_config(tmp_path, **overrides: object) -> Bot0Config:
         comment_sync_interval_seconds=60,
         comment_sync_batch_size=20,
         comment_sync_max_attempts=20,
+        comment_sync_max_comments=10,
         comment_sync_include_bot_comments=True,
         comment_sync_skip_system_messages=True,
         comment_sync_transport_filters=True,
         comment_sync_marker="<!-- bot0-gitcode-comment-sync -->",
         comment_sync_mode="denylist",
+        git_command_timeout_seconds=600.0,
+        state_prune_retention_days=30,
+        webhook_max_concurrent=10,
     )
     defaults.update(overrides)
     return Bot0Config(**defaults)
@@ -289,6 +293,58 @@ def test_worker_posts_issue_comments_and_marks_done(tmp_path, monkeypatch: pytes
     assert job.status == COMMENT_SYNC_STATUS_DONE
     assert job.synced_comments == {"10": "1001"}
     github.create_pr_comment.assert_called_once()
+
+
+def test_worker_passes_max_comments_to_loader(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = bot0_test_config(
+        tmp_path,
+        comment_sync_enabled=True,
+        comment_sync_max_comments=3,
+    )
+    store = StateStore(config.state_file)
+    event = _event()
+    job_key = StateStore.comment_sync_job_key(
+        gitcode_repo=event.gitcode_repo_full,
+        gitcode_mr=event.merge_request_id,
+        merge_sha=event.merge_commit_sha,
+    )
+    store.upsert_comment_sync_job(
+        job_key=job_key,
+        gitcode_repo=event.gitcode_repo_full,
+        gitcode_mr=event.merge_request_id,
+        merge_sha=event.merge_commit_sha,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=456,
+    )
+
+    seen: dict[str, object] = {}
+
+    def fake_list(*args, **kwargs):
+        seen.update(kwargs)
+        return []
+
+    gitcode_ctx = MagicMock()
+    gitcode_ctx.__enter__.return_value = MagicMock()
+    gitcode_ctx.__exit__.return_value = None
+    github_ctx = MagicMock()
+    github_ctx.__enter__.return_value = MagicMock()
+    github_ctx.__exit__.return_value = None
+
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.comment_sync.worker.list_merge_request_comments",
+        fake_list,
+    )
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.comment_sync.worker.GitCode",
+        lambda *args, **kwargs: gitcode_ctx,
+    )
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.comment_sync.worker.GitHubSyncClient",
+        lambda *args, **kwargs: github_ctx,
+    )
+
+    CommentSyncWorker(config).run_once()
+    assert seen.get("max_comments") == 3
 
 
 def test_handler_skips_comment_sync_for_mirror_mr(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

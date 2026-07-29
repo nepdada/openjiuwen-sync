@@ -676,6 +676,7 @@ class NativePrExporter:
             ),
             gitcode_remote_url=self._config.gitcode_remote_url(target),
             github_fork_remote_url=self._config.github_fork_remote_url(github_fork_repo),
+            command_timeout_seconds=self._config.git_command_timeout_seconds,
         )
         fetch_spec = resolve_export_fetch_spec(mr, push_sha)
 
@@ -1071,7 +1072,6 @@ class NativePrExporter:
                 processed_at=datetime.now(timezone.utc).isoformat(),
             ),
         )
-        self._store.save()
         self._log_export_result(event, github_repo, result)
         return result
 
@@ -1117,7 +1117,6 @@ class NativePrExporter:
                 processed_at=datetime.now(timezone.utc).isoformat(),
             ),
         )
-        self._store.save()
         self._log_export_result(event, github_repo, result)
         return result
 
@@ -1150,7 +1149,6 @@ class NativePrExporter:
                 review_comment_ids=list(existing.review_comment_ids) if existing else [],
             ),
         )
-        self._store.save()
 
     def _save_export(
         self,

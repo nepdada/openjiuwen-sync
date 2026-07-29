@@ -73,11 +73,15 @@ def _config(tmp_path: Path, **overrides: object) -> Bot0Config:
         comment_sync_interval_seconds=60,
         comment_sync_batch_size=20,
         comment_sync_max_attempts=20,
+        comment_sync_max_comments=10,
         comment_sync_include_bot_comments=True,
         comment_sync_skip_system_messages=True,
         comment_sync_transport_filters=True,
         comment_sync_marker="<!-- bot0-gitcode-comment-sync -->",
         comment_sync_mode="denylist",
+        git_command_timeout_seconds=600.0,
+        state_prune_retention_days=30,
+        webhook_max_concurrent=10,
     )
     defaults.update(overrides)
     return Bot0Config(**defaults)

@@ -23,6 +23,7 @@ from bot0_gitcode_sync.state.store import (
     CommentSyncJob,
     StateStore,
 )
+from bot0_gitcode_sync.state_prune import prune_bot0_state
 from shared.gitcode_comments.loader import list_merge_request_comments
 from shared.gitcode_comments.rules import GitCodeComment
 from shared.logging.console import log
@@ -50,7 +51,8 @@ class CommentSyncWorker:
         log(
             "bot0",
             f"comment sync worker started interval={self._config.comment_sync_interval_seconds}s "
-            f"batch_size={self._config.comment_sync_batch_size}",
+            f"batch_size={self._config.comment_sync_batch_size} "
+            f"max_comments={self._config.comment_sync_max_comments}",
         )
 
     def stop(self) -> None:
@@ -70,6 +72,7 @@ class CommentSyncWorker:
 
     def run_once(self) -> int:
         store = StateStore(self._config.state_file)
+        prune_bot0_state(store, retention_days=self._config.state_prune_retention_days)
         jobs = store.list_pending_comment_sync_jobs(limit=50)
         if not jobs:
             return 0
@@ -95,7 +98,6 @@ class CommentSyncWorker:
                         )
                     else:
                         store.mark_comment_sync_job_partial(job.job_key, "worker_exception")
-        store.save()
         return processed
 
     def _process_job(
@@ -116,11 +118,13 @@ class CommentSyncWorker:
 
         owner, repo = _split_repo(job.gitcode_repo)
         try:
+            max_comments = self._config.comment_sync_max_comments
             all_comments = list_merge_request_comments(
                 gitcode,
                 owner=owner,
                 repo=repo,
                 mr_number=job.gitcode_mr,
+                max_comments=max_comments if max_comments > 0 else None,
             )
         except Exception as exc:
             store.mark_comment_sync_job_partial(job.job_key, f"load_gitcode_comments:{exc}")

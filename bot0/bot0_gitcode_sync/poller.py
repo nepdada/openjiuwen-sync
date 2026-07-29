@@ -11,6 +11,7 @@ from bot0_gitcode_sync.gitcode_scanner import GitCodeMergeScanner
 from bot0_gitcode_sync.handler import MergeEventHandler
 from bot0_gitcode_sync.models.result import SyncResult
 from bot0_gitcode_sync.state import StateStore
+from bot0_gitcode_sync.state_prune import prune_bot0_state
 from shared.logging.console import log
 
 
@@ -48,5 +49,6 @@ class MergeSyncPoller:
 
     def run_once(self) -> list[SyncResult]:
         store = self._store_factory()
+        prune_bot0_state(store, retention_days=self._config.state_prune_retention_days)
         with self._handler_factory() as handler:
             return self._scanner.scan(handler, store)
