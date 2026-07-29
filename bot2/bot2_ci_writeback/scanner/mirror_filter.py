@@ -10,6 +10,11 @@ MIRROR_TITLE_PREFIX = "[mirror]"
 CI_SIGNAL_LABELS = frozenset({"ci-running", "ci-successful", "ci-failed"})
 
 
+def is_bot1_mirror_branch(branch_name: str) -> bool:
+    """True for Bot1 push branches hosted in the external branch fork."""
+    return str(branch_name or "").strip().startswith(MIRROR_BRANCH_PREFIX)
+
+
 def pull_body(pull: object) -> str:
     return str(
         getattr(pull, "body", None)
@@ -60,7 +65,7 @@ def is_probable_bot1_mirror(pull: object) -> bool:
         return True
     title = pull_title(pull)
     branch = pull_source_branch(pull)
-    return title.startswith(MIRROR_TITLE_PREFIX) and branch.startswith(MIRROR_BRANCH_PREFIX)
+    return title.startswith(MIRROR_TITLE_PREFIX) and is_bot1_mirror_branch(branch)
 
 
 def is_bot1_mirror_body(body: str) -> bool:

@@ -69,6 +69,10 @@ class Bot2Config:
     # Positive: keep only the newest N GitCode/GitHub comments (and reviews)
     # per PR; also bounds discussion pagination to 1 page. 0: unlimited.
     max_comments_per_pr: int = 10
+    # Positive: on full reconcile, compact any leftover fat cleaned_up rows.
+    # Tombstones themselves are kept forever so webhooks keep skipping.
+    # 0 disables that compact pass (mark_cleaned_up still compacts immediately).
+    state_prune_retention_days: int = 30
     # Optional token used only when reverse-posting bare ``ci-pipeline`` to GitCode.
     # Env: ``CI-PIPELINE-TOKEN`` (or ``CI_PIPELINE_TOKEN`` / ``CI_PIPELINE_TOKEN_FILE``).
     ci_pipeline_token: str = ""
@@ -257,5 +261,8 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot2Config:
         github_bot_logins=github_bot_logins,
         github_app=github_app,
         max_comments_per_pr=max(0, int(os.getenv("BOT2_MAX_COMMENTS_PER_PR", "10"))),
+        state_prune_retention_days=max(
+            0, int(os.getenv("BOT2_STATE_PRUNE_RETENTION_DAYS", "30"))
+        ),
         ci_pipeline_token=ci_pipeline_token,
     )

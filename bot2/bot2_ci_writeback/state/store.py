@@ -56,6 +56,47 @@ class GitCodePRSyncState:
     inactive_skip_at: str = ""
 
 
+def _compact_terminal_sync_state(state: GitCodePRSyncState) -> None:
+    """Drop heavy per-comment maps; keep terminal tombstone flags only."""
+    state.synced_comment_ids = []
+    state.github_comment_ids = {}
+    state.github_review_comment_ids = []
+    state.synced_github_comment_ids = []
+    state.gitcode_comment_ids_from_github = {}
+    state.gitcode_review_comment_ids = []
+    state.synced_github_review_ids = []
+    state.gitcode_discussion_resolved = {}
+    state.github_review_thread_ids = {}
+    state.comment_sync_meta = {}
+    state.last_synced_labels = []
+
+
+def _sync_state_has_heavy_maps(state: GitCodePRSyncState) -> bool:
+    """True when any field cleared by ``_compact_terminal_sync_state`` is non-empty."""
+    return bool(
+        state.synced_comment_ids
+        or state.github_comment_ids
+        or state.github_review_comment_ids
+        or state.synced_github_comment_ids
+        or state.gitcode_comment_ids_from_github
+        or state.gitcode_review_comment_ids
+        or state.synced_github_review_ids
+        or state.gitcode_discussion_resolved
+        or state.github_review_thread_ids
+        or state.comment_sync_meta
+        or state.last_synced_labels
+    )
+
+
+@dataclass
+class StatePruneStats:
+    compacted_syncs: int = 0
+
+    @property
+    def any_changed(self) -> bool:
+        return self.compacted_syncs > 0
+
+
 @dataclass
 class Bot2State:
     dedup: dict[str, DedupRecord] = field(default_factory=dict)
@@ -587,6 +628,9 @@ class StateStore:
             state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
             state.cleaned_up = True
             state.cleaned_up_at = cleaned_up_at
+            # Cleanup is done; drop comment maps. Keep cleaned_up tombstone for
+            # idempotent skip (webhook/targeted paths must honor is_cleaned_up).
+            _compact_terminal_sync_state(state)
 
     def is_inactive_skip(self, gitcode_pr_key: str) -> bool:
         with self._lock:
@@ -610,6 +654,8 @@ class StateStore:
             state.inactive_skip = True
             state.inactive_skip_reason = str(reason or "").strip() or "terminal"
             state.inactive_skip_at = skipped_at
+            # Do NOT compact maps here: webhook/targeted paths may still need
+            # synced_* / comment_sync_meta if a late event arrives.
 
     def clear_inactive_skip(self, gitcode_pr_key: str) -> None:
         with self._lock:
@@ -619,6 +665,33 @@ class StateStore:
             state.inactive_skip = False
             state.inactive_skip_reason = ""
             state.inactive_skip_at = ""
+
+    def prune_stale_state(
+        self,
+        *,
+        retention_days: int,
+        now: Optional[object] = None,
+    ) -> StatePruneStats:
+        """Compact fat ``cleaned_up`` tombstones in place; never delete the row.
+
+        Keeping a skinny ``cleaned_up=True`` entry forever lets webhook/targeted
+        paths keep skipping closed mirrors. ``inactive_skip`` / ``dedup`` are
+        untouched. ``retention_days <= 0`` disables this pass (``now`` unused,
+        kept for call-site compatibility).
+        """
+        _ = now
+        stats = StatePruneStats()
+        if int(retention_days) <= 0:
+            return stats
+
+        with self._lock:
+            for state in self._state.gitcode_sync.values():
+                if not state.cleaned_up:
+                    continue
+                if _sync_state_has_heavy_maps(state):
+                    _compact_terminal_sync_state(state)
+                    stats.compacted_syncs += 1
+        return stats
 
     def list_tracked_gitcode_pr_numbers(
         self,

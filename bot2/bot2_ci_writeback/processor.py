@@ -351,6 +351,29 @@ class CIResultProcessor:
         key = StateStore.gitcode_pr_key(gitcode_owner, gitcode_repo, gitcode_pr_number)
         return self._store.is_cleaned_up(key)
 
+    def _skip_terminal_pr(
+        self,
+        sync_key: str,
+        *,
+        context: str,
+        skip_inactive: bool = True,
+    ) -> bool:
+        """Skip work for terminal PRs.
+
+        ``cleaned_up`` always skips (comment maps are compacted).
+        ``inactive_skip`` skips full targeted sync by default, but comment
+        edit/delete mutations pass ``skip_inactive=False`` so late events can
+        still use retained id maps.
+        """
+        if self._store.is_cleaned_up(sync_key):
+            log("bot2", f"{context}: cleaned_up, skip")
+            return True
+        if skip_inactive and self._store.is_inactive_skip(sync_key):
+            reason = self._store.inactive_skip_reason(sync_key) or "terminal"
+            log("bot2", f"{context}: inactive_skip ({reason}), skip")
+            return True
+        return False
+
     def run_once(self) -> list[ProcessOutcome]:
         outcomes: list[ProcessOutcome] = []
         outcomes.extend(self._drain_pending())
@@ -375,8 +398,26 @@ class CIResultProcessor:
                 ):
                     outcomes.append(self._process_cleanup(snapshot))
 
+        self._prune_stale_state()
         self._store.save()
         return outcomes
+
+    def _prune_stale_state(self) -> None:
+        days = int(self._config.state_prune_retention_days)
+        if days <= 0:
+            return
+        try:
+            stats = self._store.prune_stale_state(retention_days=days)
+        except Exception as exc:  # noqa: BLE001
+            log("bot2", f"state prune failed: {exc}")
+            return
+        if stats.any_changed:
+            log(
+                "bot2",
+                "state prune "
+                f"compacted_cleaned={stats.compacted_syncs} "
+                f"retention_days={days}",
+            )
 
     def run_for_github_pr(self, github_repo: str, github_pr: int) -> list[ProcessOutcome]:
         """Process only the mirror PR paired with this GitHub PR (webhook path)."""
@@ -511,8 +552,17 @@ class CIResultProcessor:
         gitcode_pr: int,
         sync_key: str,
     ) -> list[ProcessOutcome]:
+        context = (
+            f"targeted {target.gitcode_owner}/{target.gitcode_repo}!{gitcode_pr}"
+        )
         outcomes: list[ProcessOutcome] = []
+        # Always retry queued writebacks for this MR, even when terminal — full
+        # comment/CI sync is skipped below to avoid empty-map duplicates.
         outcomes.extend(self._drain_pending(only_sync_key=sync_key))
+        if self._skip_terminal_pr(sync_key, context=context):
+            if outcomes:
+                self._store.save()
+            return outcomes
 
         scanner = self._scanner_for(target)
         cla = GitCodeClaLabelService(self._get_gitcode(target), target)
@@ -529,8 +579,7 @@ class CIResultProcessor:
         if snapshot is None:
             log(
                 "bot2",
-                f"targeted {target.gitcode_owner}/{target.gitcode_repo}!{gitcode_pr}: "
-                f"not a bot1 mirror MR or not found",
+                f"{context}: not a bot1 mirror MR or not found",
             )
             self._store.save()
             return outcomes
@@ -573,6 +622,15 @@ class CIResultProcessor:
             target.gitcode_owner, target.gitcode_repo, gitcode_pr
         )
         with self._hold_pr(sync_key):
+            if self._skip_terminal_pr(
+                sync_key,
+                context=(
+                    f"github {action} {github_repo}#{github_pr} "
+                    f"comment={github_comment_id}"
+                ),
+                skip_inactive=False,
+            ):
+                return []
             return self._run_github_comment_mutation_locked(
                 target=target,
                 github_repo=github_repo,
@@ -676,6 +734,15 @@ class CIResultProcessor:
             return []
         sync_key = StateStore.gitcode_pr_key(gitcode_owner, gitcode_repo, gitcode_pr)
         with self._hold_pr(sync_key):
+            if self._skip_terminal_pr(
+                sync_key,
+                context=(
+                    f"gitcode {action} {gitcode_owner}/{gitcode_repo}!"
+                    f"{gitcode_pr} note={gitcode_note_id}"
+                ),
+                skip_inactive=False,
+            ):
+                return []
             return self._run_gitcode_note_mutation_locked(
                 target=target,
                 gitcode_owner=gitcode_owner,

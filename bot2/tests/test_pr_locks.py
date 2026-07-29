@@ -37,6 +37,7 @@ def test_per_pr_locks_serialize_same_key() -> None:
     t1.join(timeout=2)
     t2.join(timeout=2)
     assert order == ["first-enter", "first-exit", "second"]
+    assert len(locks) == 0
 
 
 def test_per_pr_locks_allow_different_keys_parallel() -> None:
@@ -65,13 +66,17 @@ def test_per_pr_locks_allow_different_keys_parallel() -> None:
     t1.start()
     t2.start()
     assert both_held.wait(timeout=2)
+    assert len(locks) == 2
     release.set()
     t1.join(timeout=2)
     t2.join(timeout=2)
+    assert len(locks) == 0
 
 
-def test_per_pr_locks_are_reentrant() -> None:
+def test_per_pr_locks_are_reentrant_and_evict_when_idle() -> None:
     locks = PerPrLocks()
     with locks.hold("owner/repo#1"):
+        assert len(locks) == 1
         with locks.hold("owner/repo#1"):
-            pass
+            assert len(locks) == 1
+    assert len(locks) == 0

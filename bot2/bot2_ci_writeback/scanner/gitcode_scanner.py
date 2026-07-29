@@ -37,6 +37,7 @@ from bot2_ci_writeback.scanner.review_comment import is_review_comment_target
 from shared.gitcode_comments.loader import list_merge_request_comments
 from bot2_ci_writeback.scanner.mirror_filter import (
     has_ci_signal,
+    is_bot1_mirror_branch,
     is_probable_bot1_mirror,
     is_syncable_pr_body,
     labels_from_pull,
@@ -282,6 +283,12 @@ class GitCodeScanner:
 
     def _branch_tip_sha(self, branch_name: str) -> str:
         if not branch_name or self._branch_client is None:
+            return ""
+        # External bot1 branch forks only host github-pr-* mirrors. Looking up
+        # Bot4/human branches (fix/..., feature/...) there just 404s.
+        if self._target.uses_external_branch_repo and not is_bot1_mirror_branch(
+            branch_name
+        ):
             return ""
         try:
             detail = self._branch_client.branches.get(

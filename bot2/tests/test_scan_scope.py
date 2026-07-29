@@ -6,9 +6,18 @@ from bot2_ci_writeback.bot1_registry import load_bot1_last_head_sha, load_gitcod
 from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner
 from bot2_ci_writeback.scanner.mirror_filter import (
     has_ci_signal,
+    is_bot1_mirror_branch,
     is_probable_bot1_mirror,
 )
 from shared.config.mirror_map import MirrorTarget
+
+
+def test_is_bot1_mirror_branch() -> None:
+    assert is_bot1_mirror_branch("github-pr-12-abc") is True
+    assert is_bot1_mirror_branch("github-pr-1") is True
+    assert is_bot1_mirror_branch("fix/skillpanel-polling-on-inactive") is False
+    assert is_bot1_mirror_branch("sync/pr-99") is False
+    assert is_bot1_mirror_branch("") is False
 
 
 def test_is_probable_bot1_mirror() -> None:
@@ -144,3 +153,39 @@ def test_list_labels_prefers_list_labels_api_over_stale_pull_embed() -> None:
     assert "ci-running" in names
     assert "ci-successful" not in names
     client.pulls.list_labels.assert_called_once()
+
+
+def test_branch_tip_skips_non_mirror_branch_on_external_repo() -> None:
+    branch_client = MagicMock()
+    target = MirrorTarget(
+        gitcode_owner="openJiuwen",
+        gitcode_repo="jiuwenswarm",
+        branch_owner="openjiuwen-sync",
+        branch_repo="bot1-branches-jiuwenswarm",
+    )
+    scanner = GitCodeScanner(MagicMock(), target, branch_client=branch_client)
+    assert (
+        scanner._branch_tip_sha("fix/skillpanel-polling-on-inactive") == ""  # noqa: SLF001
+    )
+    branch_client.branches.get.assert_not_called()
+
+
+def test_branch_tip_looks_up_github_pr_branch_on_external_repo() -> None:
+    branch_client = MagicMock()
+    branch_client.branches.get.return_value = MagicMock(
+        commit={"sha": "abcdef1234567890abcdef1234567890abcdef12"}
+    )
+    target = MirrorTarget(
+        gitcode_owner="openJiuwen",
+        gitcode_repo="jiuwenswarm",
+        branch_owner="openjiuwen-sync",
+        branch_repo="bot1-branches-jiuwenswarm",
+    )
+    scanner = GitCodeScanner(MagicMock(), target, branch_client=branch_client)
+    sha = scanner._branch_tip_sha("github-pr-12-abc")  # noqa: SLF001
+    assert sha.startswith("abcdef")
+    branch_client.branches.get.assert_called_once_with(
+        branch="github-pr-12-abc",
+        owner="openjiuwen-sync",
+        repo="bot1-branches-jiuwenswarm",
+    )
