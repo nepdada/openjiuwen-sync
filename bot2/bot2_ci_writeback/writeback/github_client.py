@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Optional, Union
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -10,6 +12,32 @@ from shared.logging.console import log
 from shared.utils.sha import normalize_sha
 
 TokenProvider = Callable[[], str]
+
+# GitHub Link header: <url?page=N>; rel="last"
+_LINK_LAST_RE = re.compile(r"<([^>]+)>;\s*rel=\"last\"", re.IGNORECASE)
+
+
+def _parse_link_last_page(link_header: Optional[str]) -> Optional[int]:
+    """Return the ``page`` from ``rel="last"`` in a GitHub Link header, if any."""
+    if not link_header:
+        return None
+    match = _LINK_LAST_RE.search(link_header)
+    if not match:
+        return None
+    query = parse_qs(urlparse(match.group(1)).query)
+    pages = query.get("page")
+    if not pages:
+        return None
+    try:
+        return int(pages[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_dict_items(batch: object) -> list[dict[str, Any]]:
+    if not isinstance(batch, list):
+        return []
+    return [item for item in batch if isinstance(item, dict)]
 
 
 def _log_github_response_error(
@@ -306,35 +334,144 @@ class GitHubWritebackClient:
         response.raise_for_status()
         return int(response.json()["id"])
 
+    def _list_all_comment_pages(self, path: str) -> list[dict[str, Any]]:
+        """Full oldest-first pagination (no newest cap)."""
+        results: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = self._http.get(path, params={"per_page": 100, "page": page})
+            response.raise_for_status()
+            batch = response.json()
+            items = _as_dict_items(batch)
+            if not items:
+                break
+            results.extend(items)
+            if not isinstance(batch, list) or len(batch) < 100:
+                break
+            page += 1
+        return results
+
+    def _list_newest_n_via_last_pages(
+        self,
+        path: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Fetch only trailing pages of an ascending (oldest-first) comment list.
+
+        Issue comments always ascend by id; jumping via ``rel="last"`` avoids
+        walking the entire history when only newest-N is needed.
+        """
+        per_page = 100
+        response = self._http.get(path, params={"per_page": per_page, "page": 1})
+        response.raise_for_status()
+        first_batch = response.json()
+        first_items = _as_dict_items(first_batch)
+        if not first_items:
+            return []
+        last_page = _parse_link_last_page(response.headers.get("Link"))
+        # Single page, or Link missing on a short page → trailing N from page 1.
+        if last_page is None or last_page <= 1:
+            if last_page is None and isinstance(first_batch, list) and len(first_batch) >= per_page:
+                # Full page without Link (proxy stripped?): fall back to full scan.
+                all_items = list(first_items)
+                page = 2
+                while True:
+                    response = self._http.get(
+                        path, params={"per_page": per_page, "page": page}
+                    )
+                    response.raise_for_status()
+                    batch = response.json()
+                    items = _as_dict_items(batch)
+                    if not items:
+                        break
+                    all_items.extend(items)
+                    if not isinstance(batch, list) or len(batch) < per_page:
+                        break
+                    page += 1
+                return all_items[-limit:] if len(all_items) > limit else all_items
+            return first_items[-limit:] if len(first_items) > limit else first_items
+
+        collected: list[dict[str, Any]] = []
+        page = last_page
+        while page >= 1 and len(collected) < limit:
+            if page == 1:
+                page_items = first_items
+            else:
+                response = self._http.get(
+                    path, params={"per_page": per_page, "page": page}
+                )
+                response.raise_for_status()
+                page_items = _as_dict_items(response.json())
+            collected = page_items + collected
+            page -= 1
+        return collected[-limit:] if len(collected) > limit else collected
+
+    def _list_newest_n_via_created_desc(
+        self,
+        path: str,
+        limit: int,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Fetch newest-N using ``sort=created&direction=desc`` when the API honors it.
+
+        Returns ``None`` if the response looks oldest-first (sort ignored), so the
+        caller can fall back to last-page jump.
+        """
+        results: list[dict[str, Any]] = []
+        page = 1
+        while len(results) < limit:
+            response = self._http.get(
+                path,
+                params={
+                    "per_page": 100,
+                    "page": page,
+                    "sort": "created",
+                    "direction": "desc",
+                },
+            )
+            response.raise_for_status()
+            batch = response.json()
+            items = _as_dict_items(batch)
+            if not items:
+                break
+            # Heuristic: ids should not be strictly ascending on a desc page.
+            if len(items) >= 2:
+                first_id = items[0].get("id")
+                last_id = items[-1].get("id")
+                if (
+                    isinstance(first_id, int)
+                    and isinstance(last_id, int)
+                    and first_id < last_id
+                ):
+                    return None
+            results.extend(items)
+            if not isinstance(batch, list) or len(batch) < 100:
+                break
+            page += 1
+        newest = results[:limit]
+        # Match ascending-list semantics: oldest-first among the newest N.
+        return list(reversed(newest))
+
     def _list_paginated_comments(
         self,
         path: str,
         *,
         newest_limit: int = 0,
+        prefer_created_desc: bool = False,
     ) -> list[dict[str, Any]]:
-        """List comments with optional newest-N cap.
+        """List comments with optional newest-N cap (oldest-first return order).
 
-        GitHub's issue/PR comment list endpoints ignore ``sort`` / ``direction``
-        and always return oldest-first. When ``newest_limit`` is set we paginate
-        the full ascending stream and keep only the trailing (newest) items.
+        When ``newest_limit`` is set we avoid full history walks: prefer
+        created-desc for review-comment endpoints that support it, otherwise
+        jump to ``rel="last"`` pages of the ascending stream.
         """
-        results: list[dict[str, Any]] = []
-        page = 1
         limit = max(0, int(newest_limit))
-        while True:
-            params: dict[str, Any] = {"per_page": 100, "page": page}
-            response = self._http.get(path, params=params)
-            response.raise_for_status()
-            batch = response.json()
-            if not isinstance(batch, list) or not batch:
-                break
-            results.extend(item for item in batch if isinstance(item, dict))
-            if len(batch) < 100:
-                break
-            page += 1
-        if limit > 0 and len(results) > limit:
-            return results[-limit:]
-        return results
+        if limit <= 0:
+            return self._list_all_comment_pages(path)
+        if prefer_created_desc:
+            desc_items = self._list_newest_n_via_created_desc(path, limit)
+            if desc_items is not None:
+                return desc_items
+        return self._list_newest_n_via_last_pages(path, limit)
 
     def list_issue_comments(
         self,
@@ -344,6 +481,7 @@ class GitHubWritebackClient:
         newest_limit: int = 0,
     ) -> list[dict[str, Any]]:
         owner, repo = self.split_repo(github_repo)
+        # Per-issue comments have no sort/direction — always ascending by id.
         return self._list_paginated_comments(
             f"/repos/{owner}/{repo}/issues/{github_pr}/comments",
             newest_limit=newest_limit,
@@ -360,6 +498,7 @@ class GitHubWritebackClient:
         return self._list_paginated_comments(
             f"/repos/{owner}/{repo}/pulls/{github_pr}/comments",
             newest_limit=newest_limit,
+            prefer_created_desc=True,
         )
     def list_reviews(self, github_repo: str, github_pr: int) -> list[dict[str, Any]]:
         owner, repo = self.split_repo(github_repo)

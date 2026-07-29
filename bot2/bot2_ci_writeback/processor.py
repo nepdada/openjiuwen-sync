@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterator, Optional
 
 from gitcode_api import GitCode
 
@@ -16,9 +17,10 @@ from bot2_ci_writeback.config import Bot2Config
 from bot2_ci_writeback.metadata import parse_bot4_sync_meta
 from bot2_ci_writeback.models.ci_state import CIResult, CIStatus, MirrorPRSnapshot, resolve_ci_status
 from bot2_ci_writeback.models.writeback import ProcessOutcome, WritebackPayload
+from bot2_ci_writeback.pr_locks import PerPrLocks
 from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner
 from bot2_ci_writeback.scanner.review_comment import should_use_github_review_comment
-from bot2_ci_writeback.state.store import StateStore, pending_to_payload
+from bot2_ci_writeback.state.store import PendingWriteback, StateStore, pending_to_payload
 from bot2_ci_writeback.validator import HeadShaValidator
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from bot2_ci_writeback.writeback.github_writeback import GitHubWritebackService
@@ -51,11 +53,13 @@ class CIResultProcessor:
         *,
         gitcode_client: Optional[GitCode] = None,
         github_client: Optional[GitHubWritebackClient] = None,
+        pr_locks: Optional[PerPrLocks] = None,
     ) -> None:
         self._config = config
         self._store = store
         self._gitcode = gitcode_client
         self._github = github_client
+        self._pr_locks = pr_locks
         self._github_app_auth: Optional[GitHubAppAuth] = None
         self._gitcode_clients: dict[tuple[str, str], GitCode] = {}
         self._gitcode_branch_clients: dict[tuple[str, str], GitCode] = {}
@@ -69,6 +73,16 @@ class CIResultProcessor:
             fetch_github_pr_body=self._fetch_github_pr_body,
             fetch_gitcode_pr_body=self._fetch_gitcode_pr_body,
         )
+
+    @contextmanager
+    def _hold_pr(self, sync_key: str) -> Iterator[None]:
+        """Serialize dual-lane work for one GitCode MR when locks are configured."""
+        if self._pr_locks is None:
+            with nullcontext():
+                yield
+            return
+        with self._pr_locks.hold(sync_key):
+            yield
 
     def close(self) -> None:
         if self._owns_github and self._github is not None:
@@ -485,8 +499,20 @@ class CIResultProcessor:
         target: MirrorTarget,
         gitcode_pr: int,
     ) -> list[ProcessOutcome]:
+        sync_key = StateStore.gitcode_pr_key(
+            target.gitcode_owner, target.gitcode_repo, gitcode_pr
+        )
+        with self._hold_pr(sync_key):
+            return self._process_one_gitcode_pr_locked(target, gitcode_pr, sync_key)
+
+    def _process_one_gitcode_pr_locked(
+        self,
+        target: MirrorTarget,
+        gitcode_pr: int,
+        sync_key: str,
+    ) -> list[ProcessOutcome]:
         outcomes: list[ProcessOutcome] = []
-        outcomes.extend(self._drain_pending())
+        outcomes.extend(self._drain_pending(only_sync_key=sync_key))
 
         scanner = self._scanner_for(target)
         cla = GitCodeClaLabelService(self._get_gitcode(target), target)
@@ -546,6 +572,35 @@ class CIResultProcessor:
         sync_key = StateStore.gitcode_pr_key(
             target.gitcode_owner, target.gitcode_repo, gitcode_pr
         )
+        with self._hold_pr(sync_key):
+            return self._run_github_comment_mutation_locked(
+                target=target,
+                github_repo=github_repo,
+                github_pr=github_pr,
+                gitcode_pr=gitcode_pr,
+                sync_key=sync_key,
+                action=action,
+                github_comment_id=github_comment_id,
+                body=body,
+                author=author,
+                is_review_comment=is_review_comment,  # reserved for review-path edits
+            )
+
+    def _run_github_comment_mutation_locked(
+        self,
+        *,
+        target: MirrorTarget,
+        github_repo: str,
+        github_pr: int,
+        gitcode_pr: int,
+        sync_key: str,
+        action: str,
+        github_comment_id: int,
+        body: str,
+        author: str,
+        is_review_comment: bool,
+    ) -> list[ProcessOutcome]:
+        _ = is_review_comment
         from bot2_ci_writeback.sync.edit_delete import CommentEditDeleteSync
 
         gitcode = self._get_gitcode(target)
@@ -620,6 +675,30 @@ class CIResultProcessor:
         if target is None:
             return []
         sync_key = StateStore.gitcode_pr_key(gitcode_owner, gitcode_repo, gitcode_pr)
+        with self._hold_pr(sync_key):
+            return self._run_gitcode_note_mutation_locked(
+                target=target,
+                gitcode_owner=gitcode_owner,
+                gitcode_repo=gitcode_repo,
+                gitcode_pr=gitcode_pr,
+                sync_key=sync_key,
+                action=action,
+                gitcode_note_id=gitcode_note_id,
+                body=body,
+            )
+
+    def _run_gitcode_note_mutation_locked(
+        self,
+        *,
+        target: MirrorTarget,
+        gitcode_owner: str,
+        gitcode_repo: str,
+        gitcode_pr: int,
+        sync_key: str,
+        action: str,
+        gitcode_note_id: str,
+        body: str,
+    ) -> list[ProcessOutcome]:
         scanner = self._scanner_for(target)
         snapshot = scanner.scan_pr(gitcode_pr)
         github_repo = snapshot.metadata.github_repo if snapshot else ""
@@ -667,8 +746,16 @@ class CIResultProcessor:
         ]
 
     def process_snapshot(self, snapshot: MirrorPRSnapshot) -> list[ProcessOutcome]:
-        meta = snapshot.metadata
         sync_key = self._sync_key(snapshot)
+        with self._hold_pr(sync_key):
+            return self._process_snapshot_locked(snapshot, sync_key)
+
+    def _process_snapshot_locked(
+        self,
+        snapshot: MirrorPRSnapshot,
+        sync_key: str,
+    ) -> list[ProcessOutcome]:
+        meta = snapshot.metadata
         outcomes: list[ProcessOutcome] = []
 
         for ci in snapshot.ci_results:
@@ -951,7 +1038,11 @@ class CIResultProcessor:
             review_side="RIGHT",
         )
 
-    def _drain_pending(self) -> list[ProcessOutcome]:
+    def _drain_pending(
+        self,
+        *,
+        only_sync_key: Optional[str] = None,
+    ) -> list[ProcessOutcome]:
         outcomes: list[ProcessOutcome] = []
         writeback = GitHubWritebackService(
             self._get_github(),
@@ -967,92 +1058,120 @@ class CIResultProcessor:
         max_attempts = self._config.pending_max_attempts
         for item in self._store.list_pending():
             payload = pending_to_payload(item)
-            if max_attempts > 0 and item.attempts >= max_attempts:
-                self._store.remove_pending(payload)
-                log(
-                    "bot2",
-                    f"pending abandoned {payload.github_repo}#{payload.github_pr} "
-                    f"gc_comment={payload.gitcode_comment_id} "
-                    f"attempts={item.attempts} last_error={item.last_error}",
-                )
-                outcomes.append(
-                    ProcessOutcome(
-                        github_repo=payload.github_repo,
-                        github_pr=payload.github_pr,
-                        head_sha=payload.head_sha,
-                        gitcode_pr_number=item.gitcode_pr_number,
-                        ci_status=payload.status.value,
-                        gitcode_comment_id=payload.gitcode_comment_id,
-                        skipped=True,
-                        reason="pending_abandoned",
-                        error=item.last_error,
-                    )
-                )
-                continue
             target = self._config.mirror_map.resolve(payload.github_repo)
             sync_key = StateStore.gitcode_pr_key(
                 target.gitcode_owner if target else "",
                 target.gitcode_repo if target else "",
                 item.gitcode_pr_number,
             )
-            base = ProcessOutcome(
-                github_repo=payload.github_repo,
-                github_pr=payload.github_pr,
-                head_sha=payload.head_sha,
-                gitcode_pr_number=item.gitcode_pr_number,
-                ci_status=payload.status.value,
-                gitcode_comment_id=payload.gitcode_comment_id,
-                reason="pending_retry",
+            if only_sync_key is not None and sync_key != only_sync_key:
+                continue
+            with self._hold_pr(sync_key):
+                outcomes.extend(
+                    self._drain_one_pending(
+                        item,
+                        payload=payload,
+                        sync_key=sync_key,
+                        target=target,
+                        writeback=writeback,
+                        validator=validator,
+                        max_attempts=max_attempts,
+                    )
+                )
+        return outcomes
+
+    def _drain_one_pending(
+        self,
+        item: PendingWriteback,
+        *,
+        payload: WritebackPayload,
+        sync_key: str,
+        target: Optional[MirrorTarget],
+        writeback: GitHubWritebackService,
+        validator: HeadShaValidator,
+        max_attempts: int,
+    ) -> list[ProcessOutcome]:
+        outcomes: list[ProcessOutcome] = []
+        if max_attempts > 0 and item.attempts >= max_attempts:
+            self._store.remove_pending(payload)
+            log(
+                "bot2",
+                f"pending abandoned {payload.github_repo}#{payload.github_pr} "
+                f"gc_comment={payload.gitcode_comment_id} "
+                f"attempts={item.attempts} last_error={item.last_error}",
             )
-            validation = validator.validate(
-                github_repo=payload.github_repo,
-                github_pr=payload.github_pr,
-                mirror_head_sha=payload.head_sha,
-            )
-            if validation.stale:
-                base.stale = True
-                base.reason = validation.reason
-                payload = WritebackPayload(
+            outcomes.append(
+                ProcessOutcome(
                     github_repo=payload.github_repo,
                     github_pr=payload.github_pr,
                     head_sha=payload.head_sha,
-                    status=payload.status,
-                    comment_body=payload.comment_body,
-                    labels=payload.labels,
+                    gitcode_pr_number=item.gitcode_pr_number,
+                    ci_status=payload.status.value,
                     gitcode_comment_id=payload.gitcode_comment_id,
-                    parent_gitcode_comment_id=payload.parent_gitcode_comment_id,
-                    in_reply_to=payload.in_reply_to,
-                    use_review_comment=payload.use_review_comment,
-                    review_path=payload.review_path,
-                    review_line=payload.review_line,
-                    review_start_line=payload.review_start_line,
-                    review_commit_sha=payload.review_commit_sha,
-                    check_run=payload.check_run,
-                    stale=True,
+                    skipped=True,
+                    reason="pending_abandoned",
+                    error=item.last_error,
                 )
-
-            payload = self._with_reply_target(payload, sync_key)
-
-            if self._store.is_duplicate(payload):
-                self._store.remove_pending(payload)
-                if payload.gitcode_comment_id:
-                    self._store.mark_comment_synced(sync_key, payload.gitcode_comment_id)
-                base.duplicate = True
-                base.skipped = True
-                base.reason = "pending_already_written"
-                outcomes.append(base)
-                continue
-
-            outcome = self._execute_writeback(
-                payload,
-                base,
-                sync_key=sync_key,
-                gitcode_pr_number=item.gitcode_pr_number,
-                source_branch=item.source_branch,
-                writeback=writeback,
-                target=self._config.mirror_map.resolve(payload.github_repo),
             )
-            outcomes.append(outcome)
+            return outcomes
+        base = ProcessOutcome(
+            github_repo=payload.github_repo,
+            github_pr=payload.github_pr,
+            head_sha=payload.head_sha,
+            gitcode_pr_number=item.gitcode_pr_number,
+            ci_status=payload.status.value,
+            gitcode_comment_id=payload.gitcode_comment_id,
+            reason="pending_retry",
+        )
+        validation = validator.validate(
+            github_repo=payload.github_repo,
+            github_pr=payload.github_pr,
+            mirror_head_sha=payload.head_sha,
+        )
+        if validation.stale:
+            base.stale = True
+            base.reason = validation.reason
+            payload = WritebackPayload(
+                github_repo=payload.github_repo,
+                github_pr=payload.github_pr,
+                head_sha=payload.head_sha,
+                status=payload.status,
+                comment_body=payload.comment_body,
+                labels=payload.labels,
+                gitcode_comment_id=payload.gitcode_comment_id,
+                parent_gitcode_comment_id=payload.parent_gitcode_comment_id,
+                in_reply_to=payload.in_reply_to,
+                use_review_comment=payload.use_review_comment,
+                review_path=payload.review_path,
+                review_line=payload.review_line,
+                review_start_line=payload.review_start_line,
+                review_commit_sha=payload.review_commit_sha,
+                check_run=payload.check_run,
+                stale=True,
+            )
+
+        payload = self._with_reply_target(payload, sync_key)
+
+        if self._store.is_duplicate(payload):
+            self._store.remove_pending(payload)
+            if payload.gitcode_comment_id:
+                self._store.mark_comment_synced(sync_key, payload.gitcode_comment_id)
+            base.duplicate = True
+            base.skipped = True
+            base.reason = "pending_already_written"
+            outcomes.append(base)
+            return outcomes
+
+        outcome = self._execute_writeback(
+            payload,
+            base,
+            sync_key=sync_key,
+            gitcode_pr_number=item.gitcode_pr_number,
+            source_branch=item.source_branch,
+            writeback=writeback,
+            target=target,
+        )
+        outcomes.append(outcome)
         return outcomes
 
     def _execute_writeback(
@@ -1169,8 +1288,16 @@ class CIResultProcessor:
         return base
 
     def _process_cleanup(self, snapshot: MirrorPRSnapshot) -> ProcessOutcome:
-        meta = snapshot.metadata
         sync_key = self._sync_key(snapshot)
+        with self._hold_pr(sync_key):
+            return self._process_cleanup_locked(snapshot, sync_key)
+
+    def _process_cleanup_locked(
+        self,
+        snapshot: MirrorPRSnapshot,
+        sync_key: str,
+    ) -> ProcessOutcome:
+        meta = snapshot.metadata
         reason = "gitcode_merged" if snapshot.is_merged else "github_pr_closed"
         base = ProcessOutcome(
             github_repo=meta.github_repo,

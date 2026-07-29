@@ -423,7 +423,15 @@ class WebhookServer:
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._stop = threading.Event()
         self._reconcile_thread: Optional[threading.Thread] = None
+        # Dual lanes so a long full reconcile cannot starve webhook-targeted work.
         self._work_lock = threading.Lock()
+        self._full_running = False
+        self._targeted_running = False
+        self._full_generation = 0
+        self._targeted_generation = 0
+        self._pending_full: set[ScheduledWork] = set()
+        self._pending_targeted: set[ScheduledWork] = set()
+        # Backward-compatible aliases used by older tests / introspection.
         self._work_running = False
         self._work_generation = 0
         self._pending_work: set[ScheduledWork] = set()
@@ -461,20 +469,56 @@ class WebhookServer:
                 outcomes = processor.run_once()
         return len(outcomes)
 
+    def _sync_compat_flags(self) -> None:
+        """Keep legacy ``_work_*`` fields in sync for tests/introspection."""
+        self._work_running = self._full_running or self._targeted_running
+        self._work_generation = max(self._full_generation, self._targeted_generation)
+        self._pending_work = set(self._pending_full) | set(self._pending_targeted)
+
     def _schedule_work(self, work: ScheduledWork) -> str:
-        """Queue background work; coalesce identical items while a worker runs."""
+        """Queue background work on the full or targeted lane."""
+        if work.kind == "full":
+            return self._schedule_on_lane(
+                work,
+                lane="full",
+                running_attr="_full_running",
+                generation_attr="_full_generation",
+                pending_attr="_pending_full",
+            )
+        return self._schedule_on_lane(
+            work,
+            lane="targeted",
+            running_attr="_targeted_running",
+            generation_attr="_targeted_generation",
+            pending_attr="_pending_targeted",
+        )
+
+    def _schedule_on_lane(
+        self,
+        work: ScheduledWork,
+        *,
+        lane: str,
+        running_attr: str,
+        generation_attr: str,
+        pending_attr: str,
+    ) -> str:
+        """Queue/coalesce work on one lane; lanes run independently."""
         with self._work_lock:
-            if self._work_running:
-                self._pending_work.add(work)
+            pending: set[ScheduledWork] = getattr(self, pending_attr)
+            running = bool(getattr(self, running_attr))
+            if running:
+                pending.add(work)
+                self._sync_compat_flags()
                 log(
                     "bot2",
-                    f"webhook {work.source}: work coalesced kind={work.kind} "
-                    f"pending={len(self._pending_work)}",
+                    f"webhook {work.source}: work coalesced lane={lane} "
+                    f"kind={work.kind} pending={len(pending)}",
                 )
                 return "coalesced"
-            self._work_generation += 1
-            my_generation = self._work_generation
-            self._work_running = True
+            setattr(self, generation_attr, int(getattr(self, generation_attr)) + 1)
+            my_generation = int(getattr(self, generation_attr))
+            setattr(self, running_attr, True)
+            self._sync_compat_flags()
 
         def worker() -> None:
             current = work
@@ -483,14 +527,16 @@ class WebhookServer:
                     try:
                         log(
                             "bot2",
-                            f"webhook {current.source}: start kind={current.kind}"
+                            f"webhook {current.source}: start lane={lane} "
+                            f"kind={current.kind}"
                             + (
                                 f" target={current.gitcode_owner}/{current.gitcode_repo}"
                                 f"!{current.gitcode_pr}"
-                                if current.kind == "gitcode_pr"
+                                if current.kind in {"gitcode_pr", "gitcode_note"}
                                 else (
                                     f" target={current.github_repo}#{current.github_pr}"
-                                    if current.kind in {"github_pr", "github_comment"}
+                                    if current.kind
+                                    in {"github_pr", "github_comment"}
                                     else ""
                                 )
                             ),
@@ -498,59 +544,48 @@ class WebhookServer:
                         n = self._execute_work(current)
                         log(
                             "bot2",
-                            f"webhook {current.source}: done kind={current.kind} "
-                            f"outcomes={n}",
+                            f"webhook {current.source}: done lane={lane} "
+                            f"kind={current.kind} outcomes={n}",
                         )
                     except Exception as exc:
                         log(
                             "bot2",
-                            f"webhook {current.source}: failed kind={current.kind}: {exc}",
+                            f"webhook {current.source}: failed lane={lane} "
+                            f"kind={current.kind}: {exc}",
                         )
                     with self._work_lock:
-                        if not self._pending_work or self._stop.is_set():
-                            if self._work_generation == my_generation:
-                                self._work_running = False
-                                self._pending_work.clear()
+                        pending_now: set[ScheduledWork] = getattr(self, pending_attr)
+                        if not pending_now or self._stop.is_set():
+                            if int(getattr(self, generation_attr)) == my_generation:
+                                setattr(self, running_attr, False)
+                                pending_now.clear()
+                                self._sync_compat_flags()
                             return
-                        pending = set(self._pending_work)
-                        self._pending_work.clear()
-                    # Prefer one full reconcile over many targeted scans when both
-                    # queued — but re-queue everything else so targeted gitcode_pr
-                    # webhooks (e.g. new Bot4 MRs) are not dropped.
-                    full_items = [item for item in pending if item.kind == "full"]
-                    if full_items:
-                        current = full_items[0]
-                        leftover = {item for item in pending if item != current}
-                        if leftover:
-                            with self._work_lock:
-                                self._pending_work.update(leftover)
-                            log(
-                                "bot2",
-                                "webhook coalesced: draining full run_once "
-                                f"(re-queued {len(leftover)} targeted item(s))",
-                            )
-                        else:
-                            log("bot2", "webhook coalesced: draining full run_once")
-                        continue
-                    rest = list(pending)
+                        drain = set(pending_now)
+                        pending_now.clear()
+                        self._sync_compat_flags()
+                    # Full lane: any pending item is full — take one, re-queue rest.
+                    # Targeted lane: drain one at a time (FIFO-ish via set pop).
+                    rest = list(drain)
                     current = rest[0]
                     if len(rest) > 1:
                         with self._work_lock:
-                            self._pending_work.update(rest[1:])
+                            getattr(self, pending_attr).update(rest[1:])
+                            self._sync_compat_flags()
                     log(
                         "bot2",
-                        f"webhook coalesced: draining kind={current.kind}",
+                        f"webhook coalesced: draining lane={lane} "
+                        f"kind={current.kind}",
                     )
             finally:
-                # Only the active generation may clear the flag — a newer worker
-                # may have started after we decided to idle-exit.
                 with self._work_lock:
-                    if self._work_generation == my_generation:
-                        self._work_running = False
+                    if int(getattr(self, generation_attr)) == my_generation:
+                        setattr(self, running_attr, False)
+                        self._sync_compat_flags()
 
         threading.Thread(
             target=worker,
-            name=f"bot2-webhook-{work.source}",
+            name=f"bot2-webhook-{lane}-{work.source}",
             daemon=True,
         ).start()
         return "started"
@@ -878,8 +913,12 @@ class WebhookServer:
 
 
 def start_webhook_server(config: Bot2Config, store: StateStore) -> WebhookServer:
+    from bot2_ci_writeback.pr_locks import PerPrLocks
+
+    pr_locks = PerPrLocks()
+
     def factory() -> CIResultProcessor:
-        return CIResultProcessor(config, store)
+        return CIResultProcessor(config, store, pr_locks=pr_locks)
 
     server = WebhookServer(
         factory,

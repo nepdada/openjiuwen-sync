@@ -20,14 +20,14 @@ def test_stale_worker_finally_does_not_clear_newer_generation() -> None:
         port=0,
         reconcile_interval_seconds=0,
     )
-    # Simulate worker A (gen=1) finishing after worker B (gen=2) already started.
-    server._work_generation = 2  # noqa: SLF001
-    server._work_running = True  # noqa: SLF001
+    # Simulate full-lane worker A (gen=1) finishing after worker B (gen=2) started.
+    server._full_generation = 2  # noqa: SLF001
+    server._full_running = True  # noqa: SLF001
     stale_gen = 1
     with server._work_lock:  # noqa: SLF001
-        if server._work_generation == stale_gen:  # noqa: SLF001
-            server._work_running = False  # noqa: SLF001
-    assert server._work_running is True  # noqa: SLF001
+        if server._full_generation == stale_gen:  # noqa: SLF001
+            server._full_running = False  # noqa: SLF001
+    assert server._full_running is True  # noqa: SLF001
 
 
 def test_schedule_work_drains_coalesced_then_idles() -> None:
@@ -44,7 +44,7 @@ def test_schedule_work_drains_coalesced_then_idles() -> None:
         order.append(work.source)
         if work.source == "first":
             first_started.set()
-            # Coalesce while first is in flight.
+            # Coalesce while first is in flight (same full lane).
             server._schedule_work(ScheduledWork.full(source="second"))  # noqa: SLF001
             time.sleep(0.05)
         return 1
@@ -58,17 +58,72 @@ def test_schedule_work_drains_coalesced_then_idles() -> None:
     assert order[0] == "first"
     assert "second" in order
     deadline = time.time() + 2
-    while time.time() < deadline and server._work_running:  # noqa: SLF001
+    while time.time() < deadline and server._full_running:  # noqa: SLF001
         time.sleep(0.02)
-    assert server._work_running is False  # noqa: SLF001
+    assert server._full_running is False  # noqa: SLF001
 
 
-def test_prefer_full_does_not_drop_targeted_gitcode_pr() -> None:
-    """Regression: preferring full reconcile must re-queue pending targeted work.
+def test_targeted_webhook_runs_while_full_reconcile_busy() -> None:
+    """Targeted lane must not wait for an in-flight full reconcile."""
+    server = WebhookServer(
+        processor_factory=MagicMock(),
+        host="127.0.0.1",
+        port=0,
+        reconcile_interval_seconds=0,
+    )
+    order: list[str] = []
+    order_lock = threading.Lock()
+    full_started = threading.Event()
+    targeted_started = threading.Event()
+    release_full = threading.Event()
 
-    Previously, draining a coalesced ``full`` item discarded other pending
-    ``gitcode_pr`` jobs — Bot4 webhooks like !4124/!4125 never ran.
-    """
+    def execute(work: ScheduledWork) -> int:
+        with order_lock:
+            if work.kind == "full":
+                order.append(f"full:{work.source}")
+            elif work.kind == "gitcode_pr":
+                order.append(f"gitcode_pr:{work.gitcode_pr}")
+            else:
+                order.append(work.kind)
+        if work.kind == "full" and work.source == "busy":
+            full_started.set()
+            assert release_full.wait(timeout=2)
+            return 1
+        if work.kind == "gitcode_pr":
+            targeted_started.set()
+        return 1
+
+    server._execute_work = execute  # noqa: SLF001
+    assert server._schedule_work(ScheduledWork.full(source="busy")) == "started"  # noqa: SLF001
+    assert full_started.wait(timeout=2)
+
+    assert (  # noqa: SLF001
+        server._schedule_work(
+            ScheduledWork.gitcode_pr(
+                source="gitcode",
+                gitcode_owner="openJiuwen",
+                gitcode_repo="jiuwenswarm",
+                gitcode_pr=4125,
+            )
+        )
+        == "started"
+    )
+    assert targeted_started.wait(timeout=2), "targeted work must start while full is busy"
+    with order_lock:
+        assert "gitcode_pr:4125" in order
+        assert "full:busy" in order
+
+    release_full.set()
+    deadline = time.time() + 2
+    while time.time() < deadline and (
+        server._full_running or server._targeted_running  # noqa: SLF001
+    ):
+        time.sleep(0.02)
+    assert server._full_running is False  # noqa: SLF001
+    assert server._targeted_running is False  # noqa: SLF001
+
+
+def test_full_and_targeted_coalesce_on_own_lanes() -> None:
     server = WebhookServer(
         processor_factory=MagicMock(),
         host="127.0.0.1",
@@ -105,15 +160,20 @@ def test_prefer_full_does_not_drop_targeted_gitcode_pr() -> None:
     assert server._schedule_work(ScheduledWork.full(source="busy")) == "started"  # noqa: SLF001
     assert first_started.wait(timeout=2)
     deadline = time.time() + 3
-    while time.time() < deadline and "gitcode_pr:4125" not in order:
+    while time.time() < deadline and not (
+        "gitcode_pr:4125" in order and "full:reconcile" in order
+    ):
         time.sleep(0.02)
     assert order[0] == "busy"
     assert "full:reconcile" in order
     assert "gitcode_pr:4125" in order
     deadline = time.time() + 2
-    while time.time() < deadline and server._work_running:  # noqa: SLF001
+    while time.time() < deadline and (
+        server._full_running or server._targeted_running  # noqa: SLF001
+    ):
         time.sleep(0.02)
-    assert server._work_running is False  # noqa: SLF001
+    assert server._full_running is False  # noqa: SLF001
+    assert server._targeted_running is False  # noqa: SLF001
 
 
 def test_max_webhook_body_constant() -> None:
