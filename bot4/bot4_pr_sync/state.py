@@ -9,7 +9,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -85,6 +85,8 @@ class PrMapping:
     github_fork_repo: str = ""
     head_sha: str = ""
     updated_at: str = ""
+    # Set when status becomes ``merged`` (body-rewrite tombstone age).
+    merged_at: str = ""
     # ``active`` while Bot4 syncs the open MR; ``merged`` after GitCode merge
     # (tombstone kept for body-rewrite PR lookup; issue-link poller skips these).
     status: str = "active"
@@ -109,12 +111,60 @@ class _Bot4State:
 MAX_PROCESSED_DELIVERIES = 2000
 
 
+@dataclass
+class MergeTombstonePruneStats:
+    removed_by_age: int = 0
+    removed_by_cap: int = 0
+    protected_pending: int = 0
+    remaining_merged: int = 0
+
+    @property
+    def any_removed(self) -> bool:
+        return (self.removed_by_age + self.removed_by_cap) > 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "removed_by_age": self.removed_by_age,
+            "removed_by_cap": self.removed_by_cap,
+            "protected_pending": self.protected_pending,
+            "remaining_merged": self.remaining_merged,
+        }
+
+
 def mapping_key(gitcode_repo: str, gitcode_mr: int) -> str:
     return f"{gitcode_repo}#{int(gitcode_mr)}"
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_utc_iso(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _merge_timestamp(mapping: PrMapping) -> datetime:
+    """Best-effort merge time for tombstone age / cap ordering."""
+    for candidate in (mapping.merged_at, mapping.updated_at):
+        parsed = _parse_utc_iso(candidate)
+        if parsed is not None:
+            return parsed
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _has_pending_issue_links(mapping: PrMapping) -> bool:
+    return bool(mapping.pending_issue_links)
 
 
 def _parse_int_list(raw: object) -> list[int]:
@@ -180,6 +230,7 @@ def _pr_mapping_to_dict(mapping: PrMapping) -> dict[str, Any]:
         "github_fork_repo": mapping.github_fork_repo,
         "head_sha": mapping.head_sha,
         "updated_at": mapping.updated_at,
+        "merged_at": mapping.merged_at,
         "status": mapping.status or "active",
         "known_pairs": [
             [github_issue, gitcode_issue]
@@ -197,6 +248,10 @@ def _pr_mapping_from_dict(item: dict[str, Any]) -> PrMapping:
     status = str(item.get("status") or "active").strip().lower() or "active"
     if status not in {"active", "merged"}:
         status = "active"
+    merged_at = str(item.get("merged_at") or "")
+    if status == "merged" and not merged_at:
+        # Legacy rows: treat updated_at as merge time for retention.
+        merged_at = str(item.get("updated_at") or "")
     return PrMapping(
         gitcode_repo=str(item.get("gitcode_repo") or ""),
         gitcode_mr=int(item.get("gitcode_mr") or 0),
@@ -206,6 +261,7 @@ def _pr_mapping_from_dict(item: dict[str, Any]) -> PrMapping:
         github_fork_repo=str(item.get("github_fork_repo") or ""),
         head_sha=str(item.get("head_sha") or ""),
         updated_at=str(item.get("updated_at") or ""),
+        merged_at=merged_at,
         status=status,
         known_pairs=_parse_known_pairs(item.get("known_pairs")),
         tombstones=_parse_tombstones(item.get("tombstones")),
@@ -328,12 +384,85 @@ class StateStore:
                 if mapping is None:
                     return False
                 if mapping.status == "merged":
+                    if not mapping.merged_at:
+                        mapping.merged_at = mapping.updated_at or _utc_now()
+                        self._state.mappings[key] = mapping
+                        self._write_unlocked()
                     return True
+                now = _utc_now()
                 mapping.status = "merged"
-                mapping.updated_at = _utc_now()
+                mapping.updated_at = now
+                mapping.merged_at = now
                 self._state.mappings[key] = mapping
                 self._write_unlocked()
                 return True
+
+    def prune_merge_tombstones(
+        self,
+        *,
+        retention_days: int = 90,
+        max_entries: int = 10000,
+        now: Optional[datetime] = None,
+    ) -> MergeTombstonePruneStats:
+        """Drop old / excess ``status=merged`` mappings used only for body rewrite.
+
+        Never removes:
+        - ``active`` mappings
+        - merge tombstones that still have ``pending_issue_links``
+        """
+        stats = MergeTombstonePruneStats()
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        retention = max(0, int(retention_days))
+        max_keep = max(1, int(max_entries))
+        cutoff = current - timedelta(days=retention)
+
+        with self._lock:
+            with self._flock():
+                self._load()
+                mappings = self._state.mappings
+                to_delete: list[str] = []
+
+                merged_keys: list[str] = []
+                for key, mapping in mappings.items():
+                    if mapping.is_active:
+                        continue
+                    if _has_pending_issue_links(mapping):
+                        stats.protected_pending += 1
+                        continue
+                    merged_keys.append(key)
+
+                # Phase 1: age-based retention.
+                remaining: list[str] = []
+                for key in merged_keys:
+                    mapping = mappings[key]
+                    if _merge_timestamp(mapping) < cutoff:
+                        to_delete.append(key)
+                        stats.removed_by_age += 1
+                    else:
+                        remaining.append(key)
+
+                # Phase 2: hard cap — keep newest merge tombstones.
+                if len(remaining) > max_keep:
+                    remaining.sort(
+                        key=lambda k: _merge_timestamp(mappings[k]),
+                        reverse=True,
+                    )
+                    overflow = remaining[max_keep:]
+                    to_delete.extend(overflow)
+                    stats.removed_by_cap += len(overflow)
+                    remaining = remaining[:max_keep]
+
+                if to_delete:
+                    for key in to_delete:
+                        mappings.pop(key, None)
+                    self._write_unlocked()
+
+                stats.remaining_merged = sum(
+                    1 for m in mappings.values() if not m.is_active
+                )
+        return stats
 
     def remove_mapping(self, gitcode_repo: str, gitcode_mr: int) -> bool:
         """Remove a PR mapping after cleanup. Returns True when a row was deleted."""

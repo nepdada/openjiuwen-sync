@@ -83,7 +83,8 @@ def test_poller_skips_when_disabled(tmp_path: Path) -> None:
     poller = IssueLinkPoller(config, store, reconciler, queue)
     poller.start()
 
-    assert poller._thread is None
+    assert poller._thread is not None
+    assert poller.poll_once() == 0
     reconciler.reconcile.assert_not_called()
     assert queue.keys == []
 
@@ -98,7 +99,8 @@ def test_poller_skips_when_bot3_state_file_missing(tmp_path: Path) -> None:
     poller = IssueLinkPoller(config, store, reconciler, queue)
     poller.start()
 
-    assert poller._thread is None
+    assert poller._thread is not None
+    assert poller.poll_once() == 0
     reconciler.reconcile.assert_not_called()
 
 
@@ -113,7 +115,7 @@ def test_poller_skips_when_bot3_state_file_path_missing(tmp_path: Path) -> None:
     poller = IssueLinkPoller(config, store, reconciler, queue)
     poller.start()
 
-    assert poller._thread is None
+    assert poller._thread is not None
     reconciler.reconcile.assert_not_called()
     assert queue.keys == []
 

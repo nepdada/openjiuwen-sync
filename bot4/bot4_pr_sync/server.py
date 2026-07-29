@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
@@ -15,6 +17,27 @@ from .webhook import verify_gitcode_webhook_secret
 
 _CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
+
+_inflight_lock = threading.Lock()
+_inflight_deliveries: set[str] = set()
+
+
+def _claim_delivery(delivery_id: str) -> bool:
+    """Return False if this delivery is already being processed."""
+    if not delivery_id:
+        return True
+    with _inflight_lock:
+        if delivery_id in _inflight_deliveries:
+            return False
+        _inflight_deliveries.add(delivery_id)
+        return True
+
+
+def _release_delivery(delivery_id: str) -> None:
+    if not delivery_id:
+        return
+    with _inflight_lock:
+        _inflight_deliveries.discard(delivery_id)
 
 
 def _path_kind(path: str) -> str | None:
@@ -36,13 +59,25 @@ def start_server(
     *,
     queue: MrSyncQueue | None = None,
 ) -> ThreadingHTTPServer:
-    """Create the Bot4 HTTP server; callers own its serve/shutdown lifecycle."""
-    mr_queue = queue or MrSyncQueue()
+    """Create the Bot4 HTTP server; callers own its serve/shutdown lifecycle.
+
+    GitCode webhook retries are unreliable, so over-capacity events are never
+    rejected: they are accepted with 202 and queued on the per-MR lane. Global
+    concurrency is capped inside ``MrSyncQueue`` (work waits for a slot).
+    """
+    max_concurrent = max(1, int(getattr(config, "webhook_max_concurrent", 10) or 10))
+    mr_queue = queue or MrSyncQueue(max_concurrent=max_concurrent)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             if _path_kind(self.path) == "health":
-                self._write_json({"ok": True, "service": "bot4-pr-sync"})
+                self._write_json(
+                    {
+                        "ok": True,
+                        "service": "bot4-pr-sync",
+                        "webhook_max_concurrent": mr_queue.max_concurrent,
+                    }
+                )
                 return
             self._write_json({"ok": False, "action": "not_found"}, status=404)
 
@@ -105,13 +140,45 @@ def start_server(
                 self._write_json({"ok": False, "action": "skipped"})
                 return
 
-            try:
-                # Serialize per MR so open+label races cannot create duplicate GitHub PRs.
-                action = mr_queue.run(event.state_key, lambda: processor.process(event))
-            except Exception as exc:  # noqa: BLE001 - keep webhook thread alive
-                log("bot4", f"action=skipped webhook processing error={exc}")
-                action = "skipped"
-            self._write_json({"ok": action != "skipped", "action": action})
+            if not _claim_delivery(event.delivery_id):
+                self._write_json(
+                    {
+                        "ok": True,
+                        "action": "already_processing",
+                        "delivery_id": event.delivery_id,
+                    },
+                    status=202,
+                )
+                return
+
+            def _run_async() -> None:
+                try:
+                    action = processor.process(event)
+                    log(
+                        "bot4",
+                        f"webhook done delivery={event.delivery_id} "
+                        f"action={action} state_key={event.state_key}",
+                    )
+                except Exception:
+                    log(
+                        "bot4",
+                        f"webhook handler failed delivery={event.delivery_id}\n"
+                        f"{traceback.format_exc()}",
+                    )
+                finally:
+                    _release_delivery(event.delivery_id)
+
+            # Per-MR serialization + global concurrency cap; never drop events.
+            mr_queue.submit(event.state_key, _run_async)
+            self._write_json(
+                {
+                    "ok": True,
+                    "action": "accepted",
+                    "delivery_id": event.delivery_id,
+                    "state_key": event.state_key,
+                },
+                status=202,
+            )
 
         def _read_body(self) -> bytes | None:
             try:
@@ -138,5 +205,9 @@ def start_server(
             return
 
     server = ThreadingHTTPServer((config.host, config.port), Handler)
-    log("bot4", f"webhook server listening on {config.host}:{server.server_port}")
+    log(
+        "bot4",
+        f"webhook server listening on {config.host}:{server.server_port} "
+        f"(max_concurrent={mr_queue.max_concurrent})",
+    )
     return server

@@ -82,6 +82,11 @@ class Bot4Config:
     bot1_state_file: Optional[Path] = None
     # Read-only Bot0 native-export state (optional; rewrite exported PR refs).
     bot0_state_file: Optional[Path] = None
+    # Cap concurrent MR processors (webhook + issue-link lanes share this).
+    webhook_max_concurrent: int = 10
+    # Merge-mapping tombstones kept for body-rewrite; prune by age and hard cap.
+    merge_tombstone_retention_days: int = 90
+    merge_tombstone_max_entries: int = 10000
 
     def gitcode_remote_url(self, target: MirrorTarget) -> str:
         return self.gitcode_clone_url_template.format(
@@ -299,4 +304,13 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot4Config:
         bot3_state_file=_resolve_bot3_state_file(),
         bot1_state_file=_resolve_bot1_state_file(),
         bot0_state_file=_resolve_bot0_state_file(),
+        webhook_max_concurrent=max(
+            1, int(os.getenv("BOT4_WEBHOOK_MAX_CONCURRENT", "10"))
+        ),
+        merge_tombstone_retention_days=max(
+            0, int(os.getenv("BOT4_MERGE_TOMBSTONE_RETENTION_DAYS", "90"))
+        ),
+        merge_tombstone_max_entries=max(
+            1, int(os.getenv("BOT4_MERGE_TOMBSTONE_MAX_ENTRIES", "10000"))
+        ),
     )

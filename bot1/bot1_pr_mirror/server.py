@@ -129,26 +129,10 @@ class WebhookServer:
                     )
                     return
 
-                if not worker_slots.acquire(blocking=False):
-                    _release_delivery(event.delivery_id)
-                    log(
-                        "bot1",
-                        f"webhook concurrency limit reached "
-                        f"max={max_concurrent} delivery={event.delivery_id}",
-                    )
-                    self._json(
-                        503,
-                        {
-                            "status": "rejected",
-                            "reason": "concurrency_limit",
-                            "max_concurrent": max_concurrent,
-                            "delivery_id": event.delivery_id,
-                        },
-                        extra_headers={"Retry-After": "30"},
-                    )
-                    return
-
                 def _run_async(pr_event: PullRequestEvent) -> None:
+                    # GitHub does not auto-redeliver failed webhooks; wait for a
+                    # slot instead of returning 503 and dropping the event.
+                    worker_slots.acquire()
                     try:
                         with handler_factory() as handler:
                             result = handler.handle(pr_event)
@@ -181,20 +165,11 @@ class WebhookServer:
                     },
                 )
 
-            def _json(
-                self,
-                status: int,
-                payload: dict,
-                *,
-                extra_headers: Optional[dict[str, str]] = None,
-            ) -> None:
+            def _json(self, status: int, payload: dict) -> None:
                 data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
-                if extra_headers:
-                    for key, value in extra_headers.items():
-                        self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(data)
 

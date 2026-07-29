@@ -34,7 +34,7 @@ def cmd_serve(_: argparse.Namespace) -> int:
     gitcode = GitCode(api_key=config.gitcode_token)
     # Shared with the poller below so a webhook-triggered sync and a periodic
     # issue-link reconcile for the same MR can never run concurrently.
-    mr_queue = MrSyncQueue()
+    mr_queue = MrSyncQueue(max_concurrent=config.webhook_max_concurrent)
     reconciler = IssueLinkReconciler(
         github=github,
         gitcode=gitcode,

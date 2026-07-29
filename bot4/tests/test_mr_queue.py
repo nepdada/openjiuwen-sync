@@ -247,3 +247,31 @@ def test_base_exception_still_clears_drain_and_allows_gc() -> None:
 def test_default_time_fn_is_monotonic() -> None:
     queue = MrSyncQueue()
     assert queue._time is time.monotonic
+
+
+def test_max_concurrent_limits_parallel_work() -> None:
+    queue = MrSyncQueue(max_concurrent=1, lane_ttl_seconds=3600, gc_min_interval_seconds=0)
+    started = threading.Event()
+    release = threading.Event()
+    second_started = threading.Event()
+
+    def first() -> None:
+        started.set()
+        release.wait(timeout=5)
+
+    def second() -> None:
+        second_started.set()
+
+    t1 = threading.Thread(target=lambda: queue.run("repo#a", first))
+    t1.start()
+    assert started.wait(timeout=2)
+
+    t2 = threading.Thread(target=lambda: queue.run("repo#b", second))
+    t2.start()
+    # Second must wait for the global slot held by first.
+    assert second_started.wait(timeout=0.2) is False
+
+    release.set()
+    t1.join(timeout=5)
+    assert second_started.wait(timeout=2)
+    t2.join(timeout=5)

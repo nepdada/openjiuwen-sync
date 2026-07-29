@@ -54,14 +54,7 @@ class IssueLinkPoller:
         return True
 
     def start(self) -> None:
-        """Start the background poll loop as a daemon thread, unless disabled."""
-        if not self._enabled():
-            log(
-                "bot4",
-                "issue-link poller disabled (BOT4_ENABLE_ISSUE_LINK_SYNC=false or "
-                "BOT3_STATE_FILE not found); no-op",
-            )
-            return
+        """Start the background poll loop as a daemon thread."""
         interval = getattr(self._config, "issue_link_poll_seconds", 600)
         batch = getattr(self._config, "issue_link_reconcile_batch_size", 20)
         self._thread = threading.Thread(
@@ -70,15 +63,23 @@ class IssueLinkPoller:
             daemon=True,
         )
         self._thread.start()
-        log(
-            "bot4",
-            f"issue-link poller started interval={interval}s batch={batch}",
-        )
+        if self._enabled():
+            log(
+                "bot4",
+                f"issue-link poller started interval={interval}s batch={batch}",
+            )
+        else:
+            log(
+                "bot4",
+                "issue-link reconcile disabled; poller still runs merge-tombstone prune "
+                f"interval={interval}s",
+            )
 
     def _run(self) -> None:
         interval = max(1, int(getattr(self._config, "issue_link_poll_seconds", 600)))
         while True:
             try:
+                self._prune_merge_tombstones()
                 self.poll_once()
             except Exception:
                 log("bot4", f"issue-link poller cycle failed\n{traceback.format_exc()}")
@@ -87,6 +88,22 @@ class IssueLinkPoller:
             if now < self._reconcile_backoff_until:
                 sleep_for = max(sleep_for, self._reconcile_backoff_until - now)
             time.sleep(sleep_for)
+
+    def _prune_merge_tombstones(self) -> None:
+        retention = int(getattr(self._config, "merge_tombstone_retention_days", 90))
+        max_entries = int(getattr(self._config, "merge_tombstone_max_entries", 10000))
+        stats = self._store.prune_merge_tombstones(
+            retention_days=retention,
+            max_entries=max_entries,
+        )
+        if stats.any_removed:
+            log(
+                "bot4",
+                "merge tombstones pruned "
+                f"by_age={stats.removed_by_age} by_cap={stats.removed_by_cap} "
+                f"protected_pending={stats.protected_pending} "
+                f"remaining_merged={stats.remaining_merged}",
+            )
 
     def poll_once(self) -> int:
         """Reconcile up to ``batch_size`` active mappings (round-robin).

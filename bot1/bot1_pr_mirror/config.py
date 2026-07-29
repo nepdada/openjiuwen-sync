@@ -85,7 +85,8 @@ class Bot1Config:
     issue_link_reconcile_interval_seconds: int = 600
     issue_link_reconcile_batch_size: int = 20
     issue_link_reconcile_429_backoff_seconds: int = 3600
-    # Cap concurrent webhook worker threads (serve mode); excess get 503 + Retry-After.
+    # Cap concurrent webhook workers (serve mode). Excess events still get 202
+    # and wait for a slot — GitHub does not auto-redeliver failed webhooks.
     webhook_max_concurrent: int = 10
     # Serve-mode closed-PR cleanup for active syncs (poll mode uses GitHub scan).
     # Background-only: does not affect open-PR latency; default is once per day.

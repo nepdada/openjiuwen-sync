@@ -154,9 +154,12 @@ def test_webhook_returns_202_before_slow_handler_finishes() -> None:
         thread.join(timeout=2)
 
 
-def test_webhook_rejects_when_concurrency_limit_reached() -> None:
+def test_webhook_queues_when_concurrency_limit_reached() -> None:
     started = threading.Event()
     release = threading.Event()
+    second_started = threading.Event()
+    handle_count = {"n": 0}
+    lock = threading.Lock()
 
     class BlockingHandler:
         def __enter__(self):
@@ -166,8 +169,14 @@ def test_webhook_rejects_when_concurrency_limit_reached() -> None:
             return None
 
         def handle(self, event: PullRequestEvent) -> ProcessResult:
-            started.set()
-            release.wait(timeout=2)
+            with lock:
+                handle_count["n"] += 1
+                count = handle_count["n"]
+            if count == 1:
+                started.set()
+                release.wait(timeout=2)
+            else:
+                second_started.set()
             return ProcessResult(
                 action=event.action,
                 state_key=event.state_key,
@@ -220,17 +229,21 @@ def test_webhook_rejects_when_concurrency_limit_reached() -> None:
             )
             response = conn.getresponse()
             body = json.loads(response.read().decode())
-            return response.status, body, response.getheader("Retry-After")
+            return response.status, body
 
-        first_status, first_body, _ = _post("delivery-1")
+        first_status, first_body = _post("delivery-1")
         assert first_status == 202
         assert first_body["status"] == "accepted"
         assert started.wait(timeout=1)
 
-        second_status, second_body, retry_after = _post("delivery-2")
-        assert second_status == 503
-        assert second_body["reason"] == "concurrency_limit"
-        assert retry_after == "30"
+        second_status, second_body = _post("delivery-2")
+        assert second_status == 202
+        assert second_body["status"] == "accepted"
+        # Second worker waits for the concurrency slot held by the first.
+        assert second_started.wait(timeout=0.2) is False
+
+        release.set()
+        assert second_started.wait(timeout=2)
     finally:
         release.set()
         server.shutdown()
