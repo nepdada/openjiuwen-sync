@@ -142,7 +142,10 @@ class PendingMirrorPoller:
                     )
 
         pending_after = store.list_pending_prs()
-        self._sync_conflicted_labels_for_synced_prs(store, pending_after)
+        # Use the pre-process pending snapshot so PRs that mirrored (and left
+        # the queue) this cycle are not conflicted-label'd again; they already
+        # ran `_sync_conflicted_label_safe` inside `_process_pending`.
+        self._sync_conflicted_labels_for_synced_prs(store, pending_list)
         self._reconcile_issue_links_for_active_syncs(store, pending_after)
 
         if not pending_list and not outcomes:
