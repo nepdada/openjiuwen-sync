@@ -10,6 +10,7 @@
 | `BOT_MIRROR_MAP` | **必填**；Bot5 **不读** `PROW_CONFIG` |
 | GitCode token | 默认复用 Secret `bot0-gitcode-token` |
 | 防重叠 | CronJob `concurrencyPolicy: Forbid`；`activeDeadlineSeconds: 21600` |
+| 大附件落盘 | `emptyDir` → `/tmp/bot5-assets`（`BOT5_TMP_DIR`），`sizeLimit: 3Gi`；内存 limit 1Gi |
 
 ## 1. 把代码弄到服务器（不用 git merge）
 

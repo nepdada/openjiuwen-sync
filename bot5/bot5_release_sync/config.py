@@ -37,6 +37,8 @@ class Bot5Config:
     sync_source_packages: bool = False
     require_tag_sha_match: bool = True
     skip_tags_older_than_days: int = 0
+    # Temp dir for streamed asset spool files (multi-GB releases).
+    tmp_dir: Path = Path("/tmp/bot5-assets")
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -117,4 +119,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot5Config:
             os.getenv("REQUIRE_TAG_SHA_MATCH", "1"), default=True
         ),
         skip_tags_older_than_days=int(os.getenv("SKIP_TAGS_OLDER_THAN_DAYS", "0") or "0"),
+        tmp_dir=Path(
+            os.getenv("BOT5_TMP_DIR", "").strip() or "/tmp/bot5-assets"
+        ),
     )

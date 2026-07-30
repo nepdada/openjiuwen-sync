@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from gitcode_api._exceptions import GitCodeHTTPStatusError
+
 from bot5_release_sync.sync_releases import (
     GcTagInfo,
+    _retry_transient,
     github_asset_upload_name,
     is_gc_auto_source_package,
     rewrite_release_body,
@@ -67,3 +71,36 @@ def test_should_skip_old_tag() -> None:
     assert should_skip_old_tag(old, max_age_days=10) is True
     assert should_skip_old_tag(old, max_age_days=0) is False
     assert should_skip_old_tag(GcTagInfo(sha="abc"), max_age_days=10) is False
+
+
+def test_retry_transient_retries_gitcode_http_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("bot5_release_sync.sync_releases.time.sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def flaky() -> str:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise GitCodeHTTPStatusError(
+                "rate limited", status_code=429, payload=None
+            )
+        return "ok"
+
+    assert _retry_transient(flaky, retries=3, label="download asset") == "ok"
+    assert calls["n"] == 3
+
+
+def test_retry_transient_does_not_retry_gitcode_4xx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("bot5_release_sync.sync_releases.time.sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def permanent() -> str:
+        calls["n"] += 1
+        raise GitCodeHTTPStatusError("forbidden", status_code=403, payload=None)
+
+    with pytest.raises(GitCodeHTTPStatusError):
+        _retry_transient(permanent, retries=3, label="download asset")
+    assert calls["n"] == 1

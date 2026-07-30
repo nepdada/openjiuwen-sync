@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import re
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
 from gitcode_api import GitCode, GitCodeError
+from gitcode_api._exceptions import GitCodeHTTPStatusError
 from gitcode_api._models import Release as GCRelease
 
 from shared.github_app import GitHubAppAuth
 
 from .config import Bot5Config
-from .gitcode_assets import download_asset
+from .gitcode_assets import download_asset_to_file
 from .github_client import GitHubRelease, GitHubReleaseClient
 from .notify import notify_if_configured
 
@@ -326,6 +329,9 @@ def _http_error_detail(exc: httpx.HTTPError) -> str:
     return str(exc)
 
 
+_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+
 def _retry_transient(action, *, retries: int, label: str):
     """Retry ``action`` on transient network / rate-limit errors; return its result."""
     last_exc: Optional[BaseException] = None
@@ -336,8 +342,12 @@ def _retry_transient(action, *, retries: int, label: str):
             last_exc = exc
             if exc.response.status_code == 422 and "already_exists" in exc.response.text:
                 return None
-            retryable = exc.response.status_code in (408, 429, 500, 502, 503, 504)
-            if not retryable or attempt >= retries:
+            if exc.response.status_code not in _RETRYABLE_HTTP_STATUS or attempt >= retries:
+                raise
+        except GitCodeHTTPStatusError as exc:
+            # Streamed GitCode downloads raise this instead of httpx.HTTPStatusError.
+            last_exc = exc
+            if exc.status_code not in _RETRYABLE_HTTP_STATUS or attempt >= retries:
                 raise
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError, OSError) as exc:
             last_exc = exc
@@ -362,7 +372,7 @@ def _upload_to_github(
     repo: str,
     gh_rel: GitHubRelease,
     file_name: str,
-    content: bytes,
+    file_path: Path,
     upload_timeout: float,
     *,
     gh_http_lock: threading.Lock,
@@ -375,7 +385,7 @@ def _upload_to_github(
                 gh_client.upload_asset(
                     gh_rel.upload_url,
                     file_name=file_name,
-                    content=content,
+                    content=file_path,
                     upload_timeout=upload_timeout,
                     owner=owner,
                     repo=repo,
@@ -559,77 +569,111 @@ def sync_repo_releases(
                         print(f"{Colors.BLUE}  >  existing: {upload_name}{Colors.END}", flush=True)
                         continue
 
+                    tmp_path: Optional[Path] = None
+                    try:
+                        cfg.tmp_dir.mkdir(parents=True, exist_ok=True)
+                        safe_suffix = re.sub(r"[^\w.\-]+", "_", file_name)[:80]
+                        tmp_file = tempfile.NamedTemporaryFile(
+                            prefix="bot5-asset-",
+                            suffix=f"-{safe_suffix}",
+                            dir=str(cfg.tmp_dir),
+                            delete=False,
+                        )
+                        tmp_path = Path(tmp_file.name)
+                        tmp_file.close()
+                    except OSError as exc:
+                        result.upload_failures += 1
+                        msg = (
+                            f"{gh_user}/{gh_repo} tag {tag}: fail to create spool for {file_name} "
+                            f"({exc})"
+                        )
+                        result.sync_errors.append(msg)
+                        print(
+                            f"{Colors.RED}  x fail to create spool for {file_name}:{Colors.END} {exc}",
+                            flush=True,
+                        )
+                        continue
+
                     try:
 
-                        def do_download() -> bytes:
-                            return download_asset(
+                        def do_download() -> int:
+                            return download_asset_to_file(
                                 gc_client,
+                                tmp_path,
                                 tag=tag,
                                 file_name=file_name,
                                 browser_download_url=release_asset_download_url(asset) or None,
                                 download_timeout=cfg.upload_timeout,
                             )
 
-                        content = _retry_transient(
-                            do_download,
-                            retries=cfg.upload_retries,
-                            label=f"download {file_name}",
-                        )
-                    except (GitCodeError, httpx.HTTPError, OSError) as exc:
-                        result.upload_failures += 1
-                        msg = (
-                            f"{gh_user}/{gh_repo} tag {tag}: fail to download {file_name} from GitCode "
-                            f"({_http_error_detail(exc) if isinstance(exc, httpx.HTTPError) else exc})"
-                        )
-                        result.sync_errors.append(msg)
-                        print(
-                            f"{Colors.RED}  x fail to download {file_name} from GitCode:{Colors.END} {exc}",
-                            flush=True,
-                        )
-                        continue
+                        try:
+                            file_size = _retry_transient(
+                                do_download,
+                                retries=cfg.upload_retries,
+                                label=f"download {file_name}",
+                            )
+                        except (GitCodeError, httpx.HTTPError, OSError) as exc:
+                            result.upload_failures += 1
+                            msg = (
+                                f"{gh_user}/{gh_repo} tag {tag}: fail to download {file_name} from GitCode "
+                                f"({_http_error_detail(exc) if isinstance(exc, httpx.HTTPError) else exc})"
+                            )
+                            result.sync_errors.append(msg)
+                            print(
+                                f"{Colors.RED}  x fail to download {file_name} from GitCode:{Colors.END} {exc}",
+                                flush=True,
+                            )
+                            continue
 
-                    release_lock = release_locks.setdefault(gh_rel.id, threading.Lock())
-                    file_size = len(content)
-                    start = time.time()
-                    if upload_name != file_name:
-                        print(
-                            f"{Colors.RED}  + uploading: {file_name} -> {upload_name}{Colors.END}",
-                            flush=True,
-                        )
-                    else:
-                        print(f"{Colors.RED}  + uploading: {upload_name}{Colors.END}", flush=True)
-                    try:
-                        _upload_to_github(
-                            gh_client,
-                            gh_user,
-                            gh_repo,
-                            gh_rel,
-                            upload_name,
-                            content,
-                            cfg.upload_timeout,
-                            gh_http_lock=gh_http_lock,
-                            release_lock=release_lock,
-                            upload_retries=cfg.upload_retries,
-                        )
-                        minutes = (time.time() - start) / 60
-                        size, unit = format_size(file_size)
-                        print(
-                            f"{Colors.GREEN}\t> uploaded: {upload_name} ({size} {unit}, {minutes:5g} min){Colors.END}",
-                            flush=True,
-                        )
-                    except (httpx.TimeoutException, GitCodeError, httpx.HTTPError, OSError) as exc:
-                        result.upload_failures += 1
-                        minutes = (time.time() - start) / 60
-                        size, unit = format_size(file_size)
-                        detail = _http_error_detail(exc) if isinstance(exc, httpx.HTTPError) else str(exc)
-                        msg = f"{gh_user}/{gh_repo}: fail to upload {upload_name} ({detail})"
-                        result.sync_errors.append(msg)
-                        print(
-                            f"{Colors.RED}\tx fail to upload {upload_name} ({size} {unit}, {minutes:5g} min):{Colors.END} {exc}",
-                            flush=True,
-                        )
+                        release_lock = release_locks.setdefault(gh_rel.id, threading.Lock())
+                        start = time.time()
+                        if upload_name != file_name:
+                            print(
+                                f"{Colors.RED}  + uploading: {file_name} -> {upload_name}{Colors.END}",
+                                flush=True,
+                            )
+                        else:
+                            print(f"{Colors.RED}  + uploading: {upload_name}{Colors.END}", flush=True)
+                        try:
+                            _upload_to_github(
+                                gh_client,
+                                gh_user,
+                                gh_repo,
+                                gh_rel,
+                                upload_name,
+                                tmp_path,
+                                cfg.upload_timeout,
+                                gh_http_lock=gh_http_lock,
+                                release_lock=release_lock,
+                                upload_retries=cfg.upload_retries,
+                            )
+                            minutes = (time.time() - start) / 60
+                            size, unit = format_size(int(file_size or tmp_path.stat().st_size))
+                            print(
+                                f"{Colors.GREEN}\t> uploaded: {upload_name} ({size} {unit}, {minutes:5g} min){Colors.END}",
+                                flush=True,
+                            )
+                        except (httpx.TimeoutException, GitCodeError, httpx.HTTPError, OSError) as exc:
+                            result.upload_failures += 1
+                            minutes = (time.time() - start) / 60
+                            try:
+                                actual = tmp_path.stat().st_size
+                            except OSError:
+                                actual = int(file_size or 0)
+                            size, unit = format_size(actual)
+                            detail = _http_error_detail(exc) if isinstance(exc, httpx.HTTPError) else str(exc)
+                            msg = f"{gh_user}/{gh_repo}: fail to upload {upload_name} ({detail})"
+                            result.sync_errors.append(msg)
+                            print(
+                                f"{Colors.RED}\tx fail to upload {upload_name} ({size} {unit}, {minutes:5g} min):{Colors.END} {exc}",
+                                flush=True,
+                            )
                     finally:
-                        del content
+                        if tmp_path is not None:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
     except httpx.HTTPError as exc:
         msg = f"{gc_user}/{gc_repo}: API error ({exc})"
         result.sync_errors.append(msg)

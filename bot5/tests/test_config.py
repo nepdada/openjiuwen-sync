@@ -50,6 +50,7 @@ def test_load_config_defaults(monkeypatch: pytest.MonkeyPatch, github_app_env) -
     assert cfg.sync_source_packages is False
     assert cfg.skip_tags_older_than_days == 0
     assert cfg.upload_timeout == 1800.0
+    assert cfg.tmp_dir == Path("/tmp/bot5-assets")
     target = cfg.mirror_map.entries["gh-org/repo"]
     assert target.gitcode_owner == "gc-org"
     assert target.gitcode_repo == "repo"

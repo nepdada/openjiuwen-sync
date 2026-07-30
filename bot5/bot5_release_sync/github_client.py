@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Union
 
 import httpx
@@ -191,13 +192,17 @@ class GitHubReleaseClient:
         upload_url: str,
         *,
         file_name: str,
-        content: bytes,
+        content: Union[bytes, Path],
         upload_timeout: float,
         owner: str = "",
         repo: str = "",
         release_id: int = 0,
     ) -> None:
-        """Upload a release asset via ``uploads.github.com``."""
+        """Upload a release asset via ``uploads.github.com``.
+
+        ``content`` may be ``bytes`` or a filesystem ``Path`` (streamed from disk
+        with an explicit ``Content-Length`` so large assets need not fit in RAM).
+        """
         self._ensure_auth()
         if release_id and owner and repo:
             url = self._release_asset_upload_url(owner, repo, release_id, file_name)
@@ -206,16 +211,29 @@ class GitHubReleaseClient:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}name={httpx.QueryParams({'name': file_name})['name']}"
 
-        response = self._http.post(
-            url,
-            content=content,
-            headers={
-                "Authorization": self._http.headers["Authorization"],
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/octet-stream",
-            },
-            timeout=upload_timeout,
-        )
+        headers = {
+            "Authorization": self._http.headers["Authorization"],
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/octet-stream",
+        }
+
+        if isinstance(content, Path):
+            file_size = content.stat().st_size
+            headers["Content-Length"] = str(file_size)
+            with content.open("rb") as body:
+                response = self._http.post(
+                    url,
+                    content=body,
+                    headers=headers,
+                    timeout=upload_timeout,
+                )
+        else:
+            response = self._http.post(
+                url,
+                content=content,
+                headers=headers,
+                timeout=upload_timeout,
+            )
         if response.status_code == 422 and "already_exists" in response.text:
             return
         response.raise_for_status()
