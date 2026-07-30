@@ -18,10 +18,17 @@ from gitcode_api._exceptions import GitCodeHTTPStatusError
 from gitcode_api._models import Release as GCRelease
 
 from shared.github_app import GitHubAppAuth
+from shared.cross_platform_links import (
+    GitcodeLookupFn,
+    GitcodePrLookupFn,
+    compose_gitcode_pr_lookups,
+    prepare_gitcode_to_github_body,
+)
 
 from .config import Bot5Config
 from .gitcode_assets import download_asset_to_file
 from .github_client import GitHubRelease, GitHubReleaseClient
+from .link_indexes import Bot1PrIndex, Bot3IssueIndex, Bot4PrIndex
 from .notify import notify_if_configured
 
 
@@ -85,9 +92,11 @@ _GITCODE_KEEP_ON_GITCODE_SUFFIXES = (
     "/issues/",
     "/merge_requests/",
     "/pulls/",
+    "/pull/",
     "/-/issues/",
     "/-/merge_requests/",
     "/-/pulls/",
+    "/-/pull/",
 )
 
 
@@ -100,8 +109,20 @@ def _gitcode_repo_url_pattern(gc_user: str, gc_repo: str) -> re.Pattern[str]:
     )
 
 
-def rewrite_release_body(body: str, *, gc_user: str, gc_repo: str, gh_user: str, gh_repo: str) -> str:
-    """Rewrite GitCode repo links to GitHub, except issue/MR links (not mirrored)."""
+def rewrite_release_body(
+    body: str,
+    *,
+    gc_user: str,
+    gc_repo: str,
+    gh_user: str,
+    gh_repo: str,
+    issue_lookup: Optional[GitcodeLookupFn] = None,
+    pr_lookup: Optional[GitcodePrLookupFn] = None,
+) -> str:
+    """Rewrite GitCode repo links to GitHub; map issue/PR links like Bot2 when lookups are set.
+
+    Always neutralize bare ``#N`` so GitHub does not autolink ordinal numbers in release notes.
+    """
     if not body:
         return body
 
@@ -116,7 +137,14 @@ def rewrite_release_body(body: str, *, gc_user: str, gc_repo: str, gh_user: str,
             return url
         return gh_prefix + suffix
 
-    return pattern.sub(repl, body)
+    text = pattern.sub(repl, body)
+    # Always neutralize; rewrite_gitcode_issue_links is a no-op without lookups.
+    return prepare_gitcode_to_github_body(
+        text,
+        github_repo=f"{gh_user}/{gh_repo}",
+        lookup=issue_lookup,
+        pr_lookup=pr_lookup,
+    )
 
 
 def gc_is_prerelease(release: GCRelease) -> bool:
@@ -403,6 +431,8 @@ def sync_repo_releases(
     gc_user: str,
     gc_repo: str,
     gh_client: GitHubReleaseClient,
+    issue_lookup: Optional[GitcodeLookupFn] = None,
+    pr_lookup: Optional[GitcodePrLookupFn] = None,
 ) -> SyncRepoResult:
     """Sync releases for one mirrored repo pair."""
     assets_re = re.compile(cfg.assets_pattern)
@@ -448,6 +478,8 @@ def sync_repo_releases(
                     gc_repo=gc_repo,
                     gh_user=gh_user,
                     gh_repo=gh_repo,
+                    issue_lookup=issue_lookup,
+                    pr_lookup=pr_lookup,
                 )
                 target_sha = tag_info.sha or gc_rel.target_commitish or ""
                 prerelease = gc_is_prerelease(gc_rel)
@@ -715,6 +747,23 @@ def run_sync(cfg: Bot5Config) -> int:
     pair_results: Dict[str, SyncRepoResult] = {}
     auth = GitHubAppAuth(cfg.github_app)
     print("[bot5] GitHub auth: GitHub App (shared with bot0)", flush=True)
+
+    issue_index = Bot3IssueIndex(cfg.bot3_state_file)
+    bot1_pr_index = Bot1PrIndex(cfg.bot1_state_file)
+    bot4_pr_index = Bot4PrIndex(cfg.bot4_state_file)
+    issue_lookup = issue_index.lookup if cfg.bot3_state_file is not None else None
+    pr_lookup = compose_gitcode_pr_lookups(
+        bot1_pr_index.lookup_by_gitcode if cfg.bot1_state_file is not None else None,
+        bot4_pr_index.lookup if cfg.bot4_state_file is not None else None,
+    )
+    print(
+        "[bot5] link rewrite state: "
+        f"bot3={cfg.bot3_state_file or 'none'} "
+        f"bot1={cfg.bot1_state_file or 'none'} "
+        f"bot4={cfg.bot4_state_file or 'none'}",
+        flush=True,
+    )
+
     try:
         with GitHubReleaseClient(auth.get_token) as gh_client:
             for github_full, target in sorted(cfg.mirror_map.entries.items()):
@@ -734,6 +783,8 @@ def run_sync(cfg: Bot5Config) -> int:
                     gc_user=gc_user,
                     gc_repo=gc_repo,
                     gh_client=gh_client,
+                    issue_lookup=issue_lookup,
+                    pr_lookup=pr_lookup,
                 )
     finally:
         auth.close()

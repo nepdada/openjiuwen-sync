@@ -69,6 +69,65 @@ def test_rewrite_gitcode_pr_link_via_lookup() -> None:
     assert out == "#9"
 
 
+def test_rewrite_gitcode_bare_issue_url_via_lookup() -> None:
+    def lookup(repo: str, number: int) -> MappedGithubIssue | None:
+        if repo == "openJiuwen/test-sync" and number == 18:
+            return MappedGithubIssue(
+                github_repo="openJiuwen-ai/test-sync",
+                github_issue_number=42,
+            )
+        return None
+
+    body = "See https://gitcode.com/openJiuwen/test-sync/issues/18 please"
+    out = rewrite_gitcode_issue_links(
+        body,
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=lookup,
+    )
+    assert out == "See #42 please"
+
+
+def test_rewrite_gitcode_issue_md_without_hash_in_label() -> None:
+    """GitCode UI often writes ``[25](…/issues/25)`` without ``#`` in the label."""
+
+    def lookup(repo: str, number: int) -> MappedGithubIssue | None:
+        if repo == "openJiuwen/test-sync" and number == 25:
+            return MappedGithubIssue(
+                github_repo="openJiuwen-ai/test-sync",
+                github_issue_number=82,
+            )
+        return None
+
+    body = "[25](https://gitcode.com/openJiuwen/test-sync/issues/25)"
+    out = rewrite_gitcode_issue_links(
+        body,
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=lookup,
+    )
+    assert out == "#82"
+
+
+def test_rewrite_gitcode_bare_issue_url_skips_markdown_inner_url() -> None:
+    """Unmapped markdown links must not become ``[#18](#42)`` via bare-URL pass."""
+
+    def lookup(repo: str, number: int) -> MappedGithubIssue | None:
+        if repo == "openJiuwen/test-sync" and number == 18:
+            return MappedGithubIssue(
+                github_repo="openJiuwen-ai/test-sync",
+                github_issue_number=42,
+            )
+        return None
+
+    # Mapped markdown is fully replaced in the markdown pass.
+    body = "[#18](https://gitcode.com/openJiuwen/test-sync/issues/18)"
+    out = rewrite_gitcode_issue_links(
+        body,
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=lookup,
+    )
+    assert out == "#42"
+
+
 def test_rewrite_github_keeps_unmapped() -> None:
     assert (
         rewrite_github_issue_refs(

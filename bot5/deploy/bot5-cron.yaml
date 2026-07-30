@@ -60,6 +60,13 @@ spec:
                   value: /secrets/gitcode-token/token
                 - name: BOT5_TMP_DIR
                   value: /tmp/bot5-assets
+                # Read-only Bot1/Bot3/Bot4 state for release-body link rewrite (same as bot2).
+                - name: BOT1_STATE_FILE
+                  value: /data/bot1/bot1-state.json
+                - name: BOT3_STATE_FILE
+                  value: /data/bot3/bot3-issue-state.json
+                - name: BOT4_STATE_FILE
+                  value: /data/bot4/bot4-pr-state.json
               envFrom:
                 - configMapRef:
                     name: bot5-env
@@ -73,6 +80,15 @@ spec:
                   readOnly: true
                 - name: bot5-tmp
                   mountPath: /tmp/bot5-assets
+                - name: bot1-state
+                  mountPath: /data/bot1
+                  readOnly: true
+                - name: bot3-state
+                  mountPath: /data/bot3
+                  readOnly: true
+                - name: bot4-state
+                  mountPath: /data/bot4
+                  readOnly: true
               resources:
                 requests:
                   cpu: 100m
@@ -94,3 +110,12 @@ spec:
             - name: bot5-tmp
               emptyDir:
                 sizeLimit: 3Gi
+            - name: bot1-state
+              persistentVolumeClaim:
+                claimName: bot1-data
+            - name: bot3-state
+              persistentVolumeClaim:
+                claimName: bot3-data
+            - name: bot4-state
+              persistentVolumeClaim:
+                claimName: bot4-data

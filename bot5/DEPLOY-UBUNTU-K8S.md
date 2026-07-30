@@ -4,13 +4,16 @@
 
 ## 0. 上线前须知
 
-| 已具备 | 说明 |
-|--------|------|
-| 与 Bot0 共用 GitHub App | Secret `bot0-github-app`（Contents 读写，创建 release / 上传附件） |
-| `BOT_MIRROR_MAP` | **必填**；Bot5 **不读** `PROW_CONFIG` |
-| GitCode token | 默认复用 Secret `bot0-gitcode-token` |
-| 防重叠 | CronJob `concurrencyPolicy: Forbid`；`activeDeadlineSeconds: 21600` |
-| 大附件落盘 | `emptyDir` → `/tmp/bot5-assets`（`BOT5_TMP_DIR`），`sizeLimit: 3Gi`；内存 limit 1Gi |
+
+| 已具备                  | 说明                                                                            |
+| -------------------- | ----------------------------------------------------------------------------- |
+| 与 Bot0 共用 GitHub App | Secret `bot0-github-app`（Contents 读写，创建 release / 上传附件）                       |
+| `BOT_MIRROR_MAP`     | **必填**；Bot5 **不读** `PROW_CONFIG`                                              |
+| GitCode token        | 默认复用 Secret `bot0-gitcode-token`                                              |
+| 防重叠                  | CronJob `concurrencyPolicy: Forbid`；`activeDeadlineSeconds: 21600`            |
+| 大附件落盘                | `emptyDir` → `/tmp/bot5-assets`（`BOT5_TMP_DIR`），`sizeLimit: 3Gi`；内存 limit 1Gi |
+| 正文链接转义               | CronJob **需**挂载 `bot1-data`/`bot3-data`/`bot4-data`（与 bot2 相同，否则 Pod 起不来）；卷内 state **文件**缺失时仍跑 sync（不做 Issue/PR 映射，但裸 `#N` 仍会 neutralize） |
+
 
 ## 1. 把代码弄到服务器（不用 git merge）
 
@@ -36,6 +39,8 @@ sudo tar xzf /opt/github-gitcode-pr-bot5.tgz -C /opt/github-gitcode-pr-src
 cd /opt/github-gitcode-pr-src
 ```
 
+
+
 ## 2. 构建镜像
 
 在服务器源码目录（`/opt/github-gitcode-pr-src`）：
@@ -45,6 +50,8 @@ cd /opt/github-gitcode-pr-src
 # 记下 export BOT5_IMAGE=bot5-release-sync:TIMESTAMP
 docker save "${BOT5_IMAGE}" | sudo k3s ctr images import -
 ```
+
+
 
 ## 3. ConfigMap `bot5-env`
 
@@ -77,11 +84,13 @@ export BOT5_IMAGE=bot5-release-sync:TAG
 sed "s|REPLACE_ME_IMAGE|${BOT5_IMAGE}|g" bot5/deploy/bot5-cron.yaml | kubectl apply -f -
 ```
 
-默认每 2 小时跑一次（`schedule: "0 */2 * * *"`）。改间隔编辑 [`bot5/deploy/bot5-cron.yaml`](./deploy/bot5-cron.yaml) 里的 `spec.schedule`，然后重新 apply，或：
+默认每 2 小时跑一次（`schedule: "0 */2 * * *"`）。改间隔编辑 `[bot5/deploy/bot5-cron.yaml](./deploy/bot5-cron.yaml)` 里的 `spec.schedule`，然后重新 apply，或：
 
 ```bash
 kubectl -n prow edit cronjob bot5-release-sync
 ```
+
+
 
 ## 5. 手动试跑
 
@@ -107,14 +116,19 @@ sudo tar xzf /opt/github-gitcode-pr-bot5.tgz -C /opt/github-gitcode-pr-src
 ./bot5/scripts/build-image.sh
 docker save "${BOT5_IMAGE}" | sudo k3s ctr images import -
 kubectl -n prow set image cronjob/bot5-release-sync bot5="${BOT5_IMAGE}"
-# 若改了 deploy yaml，再 apply：
+# 若改了 deploy yaml（emptyDir / state 卷 / 内存 / BOT*_STATE_FILE），必须再 apply：
 # sed "s|REPLACE_ME_IMAGE|${BOT5_IMAGE}|g" bot5/deploy/bot5-cron.yaml | kubectl apply -f -
 ```
 
+
+
 ## 7. 退出码
 
-| Code | 含义 |
-|------|------|
-| 0 | 全部成功 |
-| 1 | 配置错误 |
-| 2 | 同步失败 / tag SHA 阻塞 / 缺 commit（会触发通知渠道，若已配置） |
+
+| Code | 含义                                         |
+| ---- | ------------------------------------------ |
+| 0    | 全部成功                                       |
+| 1    | 配置错误                                       |
+| 2    | 同步失败 / tag SHA 阻塞 / 缺 commit（会触发通知渠道，若已配置） |
+
+

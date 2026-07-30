@@ -17,8 +17,9 @@ from shared.cross_platform_links.models import (
 from shared.gitcode_comments.format import neutralize_github_hash_autolinks
 
 # [#18](https://gitcode.com/openJiuwen/test-sync/issues/18)
+# or [18](...) without ``#`` in the label (common GitCode UI paste)
 _GITCODE_ISSUE_LINK_RE = re.compile(
-    r"\[#(\d+)\]\("
+    r"\[#?(\d+)\]\("
     r"https?://(?:www\.)?gitcode\.com/"
     r"([^/\s\)]+)/([^/\s\)]+)/issues/(\d+)"
     r"\)",
@@ -35,8 +36,9 @@ _GITCODE_MR_BANG_MD_RE = re.compile(
 )
 
 # [#9](https://gitcode.com/openJiuwen/test-sync/pulls/9) or /pull/9 or /merge_requests/9
+# Label may omit ``#`` (``[9](…/pulls/9)``).
 _GITCODE_PR_HASH_MD_RE = re.compile(
-    r"\[#(\d+)\]\("
+    r"\[#?(\d+)\]\("
     r"https?://(?:www\.)?gitcode\.com/"
     r"([^/\s\)]+)/([^/\s\)]+)/(?:pulls|pull|merge_requests)/(\d+)"
     r"\)",
@@ -54,6 +56,14 @@ _GITCODE_MR_URL_RE = re.compile(
 _GITCODE_PULLS_URL_RE = re.compile(
     r"https?://(?:www\.)?gitcode\.com/"
     r"([^/\s\)]+)/([^/\s\)]+)/(?:pulls|pull)/(\d+)/?",
+    re.IGNORECASE,
+)
+
+# Bare issue URL (not the target of a markdown link ``](url)``).
+_GITCODE_ISSUE_URL_RE = re.compile(
+    r"(?<!\]\()"
+    r"https?://(?:www\.)?gitcode\.com/"
+    r"([^/\s\)]+)/([^/\s\)]+)/issues/(\d+)/?",
     re.IGNORECASE,
 )
 
@@ -204,6 +214,23 @@ def rewrite_gitcode_issue_links(
         ref = _github_pr_ref(mapped, target_repo=target_repo)
         return ref or match.group(0)
 
+    def _replace_issue_url(match: re.Match[str]) -> str:
+        if lookup is None:
+            return match.group(0)
+        owner = match.group(1)
+        repo = match.group(2)
+        number = int(match.group(3))
+        mapped = lookup(f"{owner}/{repo}", number)
+        if mapped is None:
+            return match.group(0)
+        gh_repo = (mapped.github_repo or "").strip()
+        gh_num = int(mapped.github_issue_number)
+        if not gh_repo or gh_num <= 0:
+            return match.group(0)
+        if gh_repo == target_repo:
+            return f"#{gh_num}"
+        return f"{gh_repo}#{gh_num}"
+
     def _replace_pr_url(match: re.Match[str]) -> str:
         if pr_lookup is None:
             return match.group(0)
@@ -219,6 +246,8 @@ def rewrite_gitcode_issue_links(
     text = _GITCODE_ISSUE_LINK_RE.sub(_replace_issue, body)
     text = _GITCODE_MR_BANG_MD_RE.sub(_replace_pr, text)
     text = _GITCODE_PR_HASH_MD_RE.sub(_replace_pr, text)
+    # Bare URLs after markdown so mapped ``[#N](url)`` is already collapsed.
+    text = _GITCODE_ISSUE_URL_RE.sub(_replace_issue_url, text)
     text = _GITCODE_MR_URL_RE.sub(_replace_pr_url, text)
     text = _GITCODE_PULLS_URL_RE.sub(_replace_pr_url, text)
     return text

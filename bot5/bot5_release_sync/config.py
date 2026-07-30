@@ -22,6 +22,16 @@ DEFAULT_BOT5_ENV_FILES = (
     "/opt/prowx-deploy/bot5.env",
     "/root/bot5.env",
 )
+DEFAULT_BOT1_STATE_FILES = (
+    "/data/bot1/bot1-state.json",
+    "/data/bot1/state.json",
+)
+DEFAULT_BOT3_STATE_FILES = (
+    "/data/bot3/bot3-issue-state.json",
+)
+DEFAULT_BOT4_STATE_FILES = (
+    "/data/bot4/bot4-pr-state.json",
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +49,10 @@ class Bot5Config:
     skip_tags_older_than_days: int = 0
     # Temp dir for streamed asset spool files (multi-GB releases).
     tmp_dir: Path = Path("/tmp/bot5-assets")
+    # Optional Bot1/Bot3/Bot4 state for release-body issue/PR link rewrite.
+    bot1_state_file: Optional[Path] = None
+    bot3_state_file: Optional[Path] = None
+    bot4_state_file: Optional[Path] = None
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -83,6 +97,21 @@ def _load_mirror_map_from_env_only() -> MirrorMap:
     return MirrorMap(entries=entries, default=None, github_fork_repos=forks)
 
 
+def _resolve_optional_state_file(
+    env_key: str, defaults: tuple[str, ...]
+) -> Optional[Path]:
+    """Return a state path only when the file exists (missing → no link rewrite)."""
+    explicit = os.getenv(env_key, "").strip()
+    if explicit:
+        path = Path(explicit)
+        return path if _safe_is_file(path) else None
+    for candidate in defaults:
+        path = Path(candidate)
+        if _safe_is_file(path):
+            return path
+    return None
+
+
 def load_config(*, env_dir: Optional[Path] = None) -> Bot5Config:
     script_dir = env_dir or Path(__file__).resolve().parents[1]
     env_file = _resolve_bot5_env_file(script_dir)
@@ -121,5 +150,14 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot5Config:
         skip_tags_older_than_days=int(os.getenv("SKIP_TAGS_OLDER_THAN_DAYS", "0") or "0"),
         tmp_dir=Path(
             os.getenv("BOT5_TMP_DIR", "").strip() or "/tmp/bot5-assets"
+        ),
+        bot1_state_file=_resolve_optional_state_file(
+            "BOT1_STATE_FILE", DEFAULT_BOT1_STATE_FILES
+        ),
+        bot3_state_file=_resolve_optional_state_file(
+            "BOT3_STATE_FILE", DEFAULT_BOT3_STATE_FILES
+        ),
+        bot4_state_file=_resolve_optional_state_file(
+            "BOT4_STATE_FILE", DEFAULT_BOT4_STATE_FILES
         ),
     )

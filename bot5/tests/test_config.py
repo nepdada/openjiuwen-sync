@@ -51,6 +51,18 @@ def test_load_config_defaults(monkeypatch: pytest.MonkeyPatch, github_app_env) -
     assert cfg.skip_tags_older_than_days == 0
     assert cfg.upload_timeout == 1800.0
     assert cfg.tmp_dir == Path("/tmp/bot5-assets")
+    assert cfg.bot1_state_file is None
+    assert cfg.bot3_state_file is None
+    assert cfg.bot4_state_file is None
     target = cfg.mirror_map.entries["gh-org/repo"]
     assert target.gitcode_owner == "gc-org"
     assert target.gitcode_repo == "repo"
+
+
+def test_load_config_ignores_missing_explicit_state_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, github_app_env
+) -> None:
+    missing = tmp_path / "no-such-bot3-state.json"
+    monkeypatch.setenv("BOT3_STATE_FILE", str(missing))
+    cfg = load_config()
+    assert cfg.bot3_state_file is None
