@@ -1,0 +1,69 @@
+"""Unit tests for release sync helpers."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from bot5_release_sync.sync_releases import (
+    GcTagInfo,
+    github_asset_upload_name,
+    is_gc_auto_source_package,
+    rewrite_release_body,
+    should_skip_old_tag,
+    tag_sha_mismatch,
+)
+
+
+def test_rewrite_release_body_rewrites_repo_links() -> None:
+    body = "See https://gitcode.com/gc-org/repo/tree/main/README.md"
+    out = rewrite_release_body(
+        body, gc_user="gc-org", gc_repo="repo", gh_user="gh-org", gh_repo="repo"
+    )
+    assert out == "See https://github.com/gh-org/repo/tree/main/README.md"
+
+
+def test_rewrite_release_body_keeps_issue_links() -> None:
+    body = "Fixes https://gitcode.com/gc-org/repo/issues/12"
+    out = rewrite_release_body(
+        body, gc_user="gc-org", gc_repo="repo", gh_user="gh-org", gh_repo="repo"
+    )
+    assert "gitcode.com/gc-org/repo/issues/12" in out
+
+
+def test_tag_sha_mismatch_when_different() -> None:
+    msg = tag_sha_mismatch(gc_sha="aaa", gh_sha="bbb", require_match=True)
+    assert msg is not None
+    assert "aaa" in msg and "bbb" in msg
+
+
+def test_tag_sha_mismatch_ok_when_missing_on_github() -> None:
+    assert tag_sha_mismatch(gc_sha="aaa", gh_sha=None, require_match=True) is None
+
+
+def test_is_gc_auto_source_package_zip() -> None:
+    asset = {"name": "v1.0.0.zip", "browser_download_url": "https://gitcode.com/x/-/archive/v1.0.0.zip"}
+    assert is_gc_auto_source_package(asset, tag="v1.0.0", repo="repo") is True
+
+
+def test_is_gc_auto_source_package_keeps_wheel() -> None:
+    asset = {"name": "pkg-1.0.0-py3-none-any.whl", "browser_download_url": ""}
+    assert is_gc_auto_source_package(asset, tag="v1.0.0", repo="repo") is False
+
+
+def test_github_asset_upload_name_renames_tag_only_archive() -> None:
+    assert github_asset_upload_name("v1.0.0.zip", tag="v1.0.0", repo="myrepo") == "myrepo-v1.0.0.zip"
+
+
+def test_github_asset_upload_name_leaves_wheel() -> None:
+    name = "openjiuwen-0.1.12-py3-none-any.whl"
+    assert github_asset_upload_name(name, tag="v0.1.12", repo="agent-core") == name
+
+
+def test_should_skip_old_tag() -> None:
+    old = GcTagInfo(
+        sha="abc",
+        created_at=datetime.now(timezone.utc) - timedelta(days=20),
+    )
+    assert should_skip_old_tag(old, max_age_days=10) is True
+    assert should_skip_old_tag(old, max_age_days=0) is False
+    assert should_skip_old_tag(GcTagInfo(sha="abc"), max_age_days=10) is False

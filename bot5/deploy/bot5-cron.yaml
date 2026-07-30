@@ -1,0 +1,87 @@
+# Bot 5: GitCode → GitHub release sync (CronJob, one-shot).
+# Shares GitHub App with Bot 0: Secret `bot0-github-app` (openjiuwen-release-bot).
+# Does NOT read PROW_CONFIG — set BOT_MIRROR_MAP via ConfigMap `bot5-env`.
+#
+#   export BOT5_IMAGE=your-registry/bot5-release-sync:TAG
+#   sed "s|REPLACE_ME_IMAGE|${BOT5_IMAGE}|g" bot5/deploy/bot5-cron.yaml | kubectl apply -f -
+#
+# Manual run:
+#   kubectl -n prow create job --from=cronjob/bot5-release-sync "bot5-manual-$(date +%s)"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bot5-release-sync
+  namespace: prow
+  labels:
+    app: bot5-release-sync
+spec:
+  schedule: "0 */2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  startingDeadlineSeconds: 600
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 21600
+      template:
+        metadata:
+          labels:
+            app: bot5-release-sync
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: bot5
+              image: REPLACE_ME_IMAGE
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "bot5_release_sync"]
+              env:
+                - name: GITHUB_APP_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: bot0-github-app
+                      key: app-id
+                - name: GITHUB_APP_INSTALLATION_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: bot0-github-app
+                      key: installation-id
+                      optional: true
+                - name: GITHUB_APP_ACCOUNT
+                  valueFrom:
+                    secretKeyRef:
+                      name: bot0-github-app
+                      key: account
+                      optional: true
+                - name: GITHUB_APP_PRIVATE_KEY_FILE
+                  value: /secrets/github-app/private-key.pem
+                - name: GITCODE_TOKEN_FILE
+                  value: /secrets/gitcode-token/token
+              envFrom:
+                - configMapRef:
+                    name: bot5-env
+                    optional: false
+              volumeMounts:
+                - name: github-app
+                  mountPath: /secrets/github-app
+                  readOnly: true
+                - name: gitcode-token
+                  mountPath: /secrets/gitcode-token
+                  readOnly: true
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+                limits:
+                  memory: 4Gi
+          volumes:
+            - name: github-app
+              secret:
+                secretName: bot0-github-app
+                items:
+                  - key: private-key.pem
+                    path: private-key.pem
+            - name: gitcode-token
+              secret:
+                secretName: bot0-gitcode-token
