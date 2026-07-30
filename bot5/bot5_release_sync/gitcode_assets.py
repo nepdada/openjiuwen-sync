@@ -1,9 +1,7 @@
 """Download GitCode release assets with attachment vs archive URL routing.
 
-Upstream ``GitCode-API`` only exposes ``releases.download_attachment``. Vendored
-pair-sync used ``download_asset`` that also fetches ``/-/archive/...`` via the
-browser download URL. This module preserves that behavior without changing
-GitCode-API.
+Upstream ``GitCode-API`` only exposes ``releases.download_attachment``. This
+helper also fetches ``/-/archive/...`` via the browser download URL when needed.
 """
 
 from __future__ import annotations

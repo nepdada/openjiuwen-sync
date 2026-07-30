@@ -12,5 +12,3 @@ python -m bot5_release_sync
 ```
 
 配置见 [`bot5.env.example`](./bot5.env.example)。K8s 部署见 **[DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md)**。
-
-对照期仍保留仓库内 [`github-gitcode/`](../github-gitcode/) 旧脚本，便于与 bot5 行为对比；确认一致后再下线宿主 cron。
