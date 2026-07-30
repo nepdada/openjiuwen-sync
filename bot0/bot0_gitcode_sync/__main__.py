@@ -15,12 +15,12 @@ from bot0_gitcode_sync.models.events import parse_merge_event
 from bot0_gitcode_sync.poller import MergeSyncPoller
 from bot0_gitcode_sync.repo_queue import run_repo_merge
 from bot0_gitcode_sync.server import WebhookServer
-from bot0_gitcode_sync.state import StateStore
+from bot0_gitcode_sync.state import StateStore, get_state_store
 from shared.logging.console import log
 
 
-def _handler_factory(config: Bot0Config) -> MergeEventHandler:
-    return MergeEventHandler(config, StateStore(config.state_file))
+def _handler_factory(config: Bot0Config, store: StateStore | None = None) -> MergeEventHandler:
+    return MergeEventHandler(config, store or get_state_store(config.state_file))
 
 
 def _log_startup_config(config: Bot0Config) -> None:
@@ -46,10 +46,11 @@ def _log_startup_config(config: Bot0Config) -> None:
 def cmd_serve(args: argparse.Namespace) -> int:
     config = load_config()
     _log_startup_config(config)
-    CommentSyncWorker(config).start()
+    store = get_state_store(config.state_file)
+    CommentSyncWorker(config, store=store).start()
 
     def handler_factory() -> MergeEventHandler:
-        return _handler_factory(config)
+        return _handler_factory(config, store)
 
     server = WebhookServer(
         handler_factory,
@@ -69,10 +70,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_poll(args: argparse.Namespace) -> int:
     config = load_config()
     _log_startup_config(config)
-    CommentSyncWorker(config).start()
+    store = get_state_store(config.state_file)
+    CommentSyncWorker(config, store=store).start()
     health = HealthServer(host=config.listen_host, port=config.listen_port)
     health.start_background()
-    poller = MergeSyncPoller(config)
+    poller = MergeSyncPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: MergeEventHandler(config, store),
+    )
     try:
         poller.run_forever()
     except KeyboardInterrupt:
@@ -83,7 +89,12 @@ def cmd_poll(args: argparse.Namespace) -> int:
 
 def cmd_poll_once(args: argparse.Namespace) -> int:
     config = load_config()
-    outcomes = MergeSyncPoller(config).run_once()
+    store = get_state_store(config.state_file)
+    outcomes = MergeSyncPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: MergeEventHandler(config, store),
+    ).run_once()
     print(
         json.dumps(
             [item.to_audit_dict() for item in outcomes],

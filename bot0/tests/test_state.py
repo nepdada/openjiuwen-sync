@@ -88,3 +88,23 @@ def test_save_is_noop_and_does_not_clobber(tmp_path: Path) -> None:
     reloaded = StateStore(path)
     assert reloaded.is_processed(key_a)
     assert reloaded.is_processed(key_b)
+
+
+def test_get_state_store_returns_process_singleton(tmp_path: Path) -> None:
+    from bot0_gitcode_sync.state.store import get_state_store, reset_shared_state_stores
+
+    reset_shared_state_stores()
+    path = tmp_path / "shared-state.json"
+    a = get_state_store(path)
+    b = get_state_store(path)
+    assert a is b
+    key = StateStore.dedup_key(repo="r", mr_id=1, merge_sha="f" * 40)
+    a.mark_processed(
+        key,
+        SyncRecord(repo="r", mr_id=1, merge_sha="f" * 40, target_branch="main"),
+    )
+    assert b.is_processed(key)
+    reset_shared_state_stores()
+    c = get_state_store(path)
+    assert c is not a
+    assert c.is_processed(key)

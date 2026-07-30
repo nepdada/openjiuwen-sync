@@ -22,6 +22,7 @@ from bot0_gitcode_sync.state.store import (
     COMMENT_SYNC_STATUS_FAILED,
     CommentSyncJob,
     StateStore,
+    get_state_store,
 )
 from bot0_gitcode_sync.state_prune import prune_bot0_state
 from shared.gitcode_comments.loader import list_merge_request_comments
@@ -31,8 +32,14 @@ from shared.retry import is_transient_github_error, retry_call
 
 
 class CommentSyncWorker:
-    def __init__(self, config: Bot0Config) -> None:
+    def __init__(
+        self,
+        config: Bot0Config,
+        *,
+        store: Optional[StateStore] = None,
+    ) -> None:
         self._config = config
+        self._store = store
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -71,7 +78,7 @@ class CommentSyncWorker:
                 break
 
     def run_once(self) -> int:
-        store = StateStore(self._config.state_file)
+        store = self._store or get_state_store(self._config.state_file)
         prune_bot0_state(store, retention_days=self._config.state_prune_retention_days)
         jobs = store.list_pending_comment_sync_jobs(limit=50)
         if not jobs:

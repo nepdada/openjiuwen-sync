@@ -10,7 +10,7 @@ from bot0_gitcode_sync.config import Bot0Config
 from bot0_gitcode_sync.gitcode_scanner import GitCodeMergeScanner
 from bot0_gitcode_sync.handler import MergeEventHandler
 from bot0_gitcode_sync.models.result import SyncResult
-from bot0_gitcode_sync.state import StateStore
+from bot0_gitcode_sync.state import StateStore, get_state_store
 from bot0_gitcode_sync.state_prune import prune_bot0_state
 from shared.logging.console import log
 
@@ -25,7 +25,7 @@ class MergeSyncPoller:
         scanner: Optional[GitCodeMergeScanner] = None,
     ) -> None:
         self._config = config
-        self._store_factory = store_factory or (lambda: StateStore(config.state_file))
+        self._store_factory = store_factory or (lambda: get_state_store(config.state_file))
         self._handler_factory = handler_factory or (
             lambda: MergeEventHandler(config, self._store_factory())
         )

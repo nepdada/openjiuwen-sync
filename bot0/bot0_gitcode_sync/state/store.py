@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -25,6 +26,32 @@ _ACTIVE_COMMENT_SYNC_STATUSES = frozenset(
 _TERMINAL_COMMENT_SYNC_STATUSES = frozenset(
     {COMMENT_SYNC_STATUS_DONE, COMMENT_SYNC_STATUS_FAILED},
 )
+
+_shared_stores: dict[str, "StateStore"] = {}
+_shared_stores_guard = threading.Lock()
+
+
+def get_state_store(path: Path) -> "StateStore":
+    """Return a process-wide shared ``StateStore`` for ``path``.
+
+    Serve/poll handlers and the comment worker should use this so concurrent
+    work shares one in-memory snapshot slot instead of each constructing a
+    full ``Bot0State``. Disk RMW under flock is unchanged (still correct
+    across processes).
+    """
+    key = str(path.expanduser().resolve())
+    with _shared_stores_guard:
+        store = _shared_stores.get(key)
+        if store is None:
+            store = StateStore(path)
+            _shared_stores[key] = store
+        return store
+
+
+def reset_shared_state_stores() -> None:
+    """Drop process-wide store cache (tests only)."""
+    with _shared_stores_guard:
+        _shared_stores.clear()
 
 
 @dataclass
