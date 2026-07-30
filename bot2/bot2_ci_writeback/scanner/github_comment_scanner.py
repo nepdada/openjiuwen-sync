@@ -26,6 +26,25 @@ DEFAULT_GITHUB_BOT_LOGINS = frozenset(
     }
 )
 
+# Bot accounts that ARE reverse-synced (Copilot PR review comments).
+ALLOWED_GITHUB_BOT_LOGINS = frozenset(
+    {
+        "copilot",
+        "copilot-pull-request-reviewer[bot]",
+    }
+)
+
+
+def is_allowed_github_bot_author(author: str) -> bool:
+    """Return True when a Bot/[bot] login is explicitly allowlisted (e.g. Copilot)."""
+    lowered = (author or "").strip().lower()
+    if not lowered:
+        return False
+    if lowered in ALLOWED_GITHUB_BOT_LOGINS:
+        return True
+    # Future Copilot App login variants.
+    return "copilot" in lowered and lowered.endswith("[bot]")
+
 
 def is_github_bot_author(
     author: str,
@@ -36,6 +55,8 @@ def is_github_bot_author(
     login = (author or "").strip()
     if not login:
         return True
+    if is_allowed_github_bot_author(login):
+        return False
     if (author_type or "").strip().lower() == "bot":
         return True
     lowered = login.lower()

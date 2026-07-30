@@ -44,6 +44,46 @@ def test_skips_claassistant_by_default() -> None:
     assert reason == "bot_author"
 
 
+def test_allows_copilot_review_comment_author() -> None:
+    comment = GitHubPRComment(
+        comment_id=11,
+        body="Consider extracting this helper.",
+        author="Copilot",
+        author_type="Bot",
+        is_review=True,
+        path="src/a.py",
+        line=10,
+    )
+    ok, reason = should_sync_github_comment(comment, synced_ids=set())
+    assert ok is True
+    assert reason == "ok"
+
+
+def test_allows_copilot_pull_request_reviewer_bot() -> None:
+    comment = GitHubPRComment(
+        comment_id=12,
+        body="Nit: naming.",
+        author="copilot-pull-request-reviewer[bot]",
+        author_type="Bot",
+        is_review=True,
+    )
+    ok, reason = should_sync_github_comment(comment, synced_ids=set())
+    assert ok is True
+    assert reason == "ok"
+
+
+def test_still_skips_other_bots() -> None:
+    comment = GitHubPRComment(
+        comment_id=13,
+        body="deps bump",
+        author="dependabot[bot]",
+        author_type="Bot",
+    )
+    ok, reason = should_sync_github_comment(comment, synced_ids=set())
+    assert ok is False
+    assert reason == "bot_author"
+
+
 def test_skips_bot1_cla_guidance_marker() -> None:
     comment = GitHubPRComment(
         comment_id=10,
