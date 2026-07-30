@@ -2,7 +2,7 @@
 
 面向：**已有 Kubernetes**（与 Bot 0 / Bot 1 同一套集群）、**不想在服务器上 git merge**，用 **拷贝目录 + 构建镜像** 上线 Bot 2。
 
-Bot 2 生产与 Studio 均跑 **`serve`**（Webhook + 低频 reconcile）。Webhook Secret **共用** `bot2-webhook`（源文件见 §11B）。与 Bot 1 共用 `prow` 命名空间、Token / App Secret 与 `prow-config` ConfigMap。**Ingress URL 路径**生产与 Studio 必须分开。
+Bot 2 生产与 Studio 均跑 **`serve`**（Webhook + 低频 reconcile）。Webhook Secret **共用** `bot2-webhook`（源文件见 §11B）。与 Bot 1 共用 `prow` 命名空间、Token / App Secret 。**Ingress URL 路径**生产与 Studio 必须分开。
 
 ---
 
@@ -44,7 +44,7 @@ GitHub 源仓 PR  ← CI 回写 / 评论同步
 
 - **replicas 必须 1**：去重与 pending 队列在本地 JSON，多 Pod 会重复回写。
 - **需要 Ingress**：平台 webhook URL 指向本 Service；Secret 值可与 studio 相同，**路径不能撞车**。
-- 与 Bot 1 **共用** Token / App 与 `prow-config`，**独立** PVC `bot2-data`。
+- 与 Bot 1 **共用** Token / App ，**独立** PVC `bot2-data`。
 
 ---
 
@@ -126,10 +126,9 @@ sudo nano /opt/prowx-deploy/bot2.env
 必改项示例：
 
 ```bash
-# 与 Bot 1 相同的镜像仓（或靠 prow-config 解析）
+# 与 Bot 1 相同的镜像仓
 GITCODE_OWNER=your-gitcode-org
 GITCODE_REPO=your-ci-mirror-repo
-PROW_CONFIG=/config/config.yaml
 
 BOT2_DATA_DIR=/data/bot2
 BOT2_POLL_INTERVAL_SECONDS=60
@@ -647,7 +646,6 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 | 命名空间                  | `prow`                  | `prow`                 | `prow`          |
 | replicas              | **必须 1**                | **必须 1**               | **必须 1**        |
 | github/gitcode Secret | 需要                      | **复用**                 | **复用**          |
-| prow-config           | 可选                      | 可选                     | 可选              |
 | 对外 Ingress            | **必须**（GitCode Webhook） | **必须**（GitHub Webhook） | **必须**（与 studio 分路径） |
 | 持久化                   | PVC `bot0-data`         | PVC `bot1-data`        | PVC `bot2-data` |
 
@@ -681,7 +679,7 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 | 现象                                         | 处理                                                                   |
 | ------------------------------------------ | -------------------------------------------------------------------- |
 | CrashLoop `ValueError: token`              | Secret 未挂载或 `GITHUB_TOKEN_FILE` 路径错误                                 |
-| CrashLoop `GITCODE_OWNER and GITCODE_REPO` | 在 `bot2-env` 写明镜像仓，或挂载可用 `prow-config`                               |
+| CrashLoop `GITCODE_OWNER and GITCODE_REPO` | 在 `bot2-env` 写明镜像仓，                               |
 | 一直 `no_ci_comment`                         | CodeArts 尚未在 GitCode MR 写入 CI 结果评论（见 `check.py`）                     |
 | 一直 `no_ci_status`                          | 有 CI 评论但尚未打 `ci-successful` / `ci-failed` 标签                         |
 | `stale: true` + `writeback_ok: true`       | 正常：GitHub PR 已前进，旧 commit 的 CI 结果仍写回（不改 `ci-running`），GitCode MR 会关闭 |

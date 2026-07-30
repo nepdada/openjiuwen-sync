@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Optional
 
 from shared.config import (
-    DEFAULT_CONFIG_FILE,
     DEFAULT_GITHUB_TOKEN_FILES,
     DEFAULT_GITCODE_TOKEN_FILES,
     MirrorMap,
@@ -232,8 +231,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
     if env_file:
         load_env_file_into_os(env_file)
 
-    prow_path = Path(os.getenv("PROW_CONFIG", DEFAULT_CONFIG_FILE))
-    mirror_map = load_mirror_map(prow_path=prow_path if _safe_is_file(prow_path) else None)
+    mirror_map = load_mirror_map()
 
     github_app = load_github_app_credentials_from_env()
     if github_app is not None and not github_app.installation_id and not github_app.account_login:

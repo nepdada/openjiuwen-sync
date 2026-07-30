@@ -8,7 +8,7 @@
 | 已具备                  | 说明                                                                            |
 | -------------------- | ----------------------------------------------------------------------------- |
 | 与 Bot0 共用 GitHub App | Secret `bot0-github-app`（Contents 读写，创建 release / 上传附件）                       |
-| `BOT_MIRROR_MAP`     | **必填**；Bot5 **不读** `PROW_CONFIG`                                              |
+| `BOT_MIRROR_MAP`     | **必填**；Bot5                                              |
 | GitCode token        | 默认复用 Secret `bot0-gitcode-token`                                              |
 | 防重叠                  | CronJob `concurrencyPolicy: Forbid`；`activeDeadlineSeconds: 21600`            |
 | 大附件落盘                | `emptyDir` → `/tmp/bot5-assets`（`BOT5_TMP_DIR`），`sizeLimit: 3Gi`；内存 limit 1Gi |

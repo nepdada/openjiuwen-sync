@@ -2,7 +2,7 @@
 
 面向：**已有 Kubernetes**（与 Bot 1 / Bot 2 同一套集群）、**不想在服务器上 git merge**，用 **拷贝目录 + 构建镜像** 上线 Bot 0 Webhook 服务。
 
-Bot 0 与 Bot 1 类似，**必须** 公网 HTTPS 供 GitCode 投递 Merge Request webhook；与 Bot 1 / Bot 2 共用 `prow` 命名空间、`github-token` / `gitcode-token` Secret 与 `prow-config` ConfigMap。
+Bot 0 与 Bot 1 类似，**必须** 公网 HTTPS 供 GitCode 投递 Merge Request webhook；与 Bot 1 / Bot 2 共用 `prow` 命名空间、`github-token` / `gitcode-token` Secret 。
 
 ---
 
@@ -174,7 +174,6 @@ BOT_MIRROR_MAP=openJiuwen-ai/test-sync:openJiuwen/test-sync openJiuwen-ai/agent-
 
 BOT0_DATA_DIR=/data/bot0
 BOT0_FORCE_PUSH=true
-PROW_CONFIG=/config/config.yaml
 
 # GitHub PR：push 前 Merge API（需与仓库允许的 merge method 一致）
 BOT0_MERGE_GITHUB_PR=true

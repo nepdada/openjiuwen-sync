@@ -12,8 +12,8 @@ from shared.config import (
     MirrorMap,
     first_existing_file,
     load_env_file_into_os,
+    load_mirror_map,
     parse_env_bool,
-    parse_mirror_map_raw,
     read_token_file,
 )
 from shared.github_app import GitHubAppCredentials, load_github_app_credentials_from_env
@@ -86,17 +86,6 @@ def _resolve_gitcode_token() -> str:
     return token
 
 
-def _load_mirror_map_from_env_only() -> MirrorMap:
-    """Load repo pairs from BOT_MIRROR_MAP only (never PROW_CONFIG / prow YAML)."""
-    env_raw = os.getenv("BOT_MIRROR_MAP", "").strip()
-    if not env_raw:
-        raise ValueError("BOT_MIRROR_MAP is required (Bot5 does not read PROW_CONFIG)")
-    entries, forks = parse_mirror_map_raw(env_raw)
-    if not entries:
-        raise ValueError("BOT_MIRROR_MAP must contain at least one github:gitcode mapping")
-    return MirrorMap(entries=entries, default=None, github_fork_repos=forks)
-
-
 def _resolve_optional_state_file(
     env_key: str, defaults: tuple[str, ...]
 ) -> Optional[Path]:
@@ -126,7 +115,9 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot5Config:
             "(same App / Secret as Bot0: bot0-github-app)"
         )
 
-    mirror_map = _load_mirror_map_from_env_only()
+    mirror_map = load_mirror_map()
+    if not mirror_map.entries:
+        raise ValueError("BOT_MIRROR_MAP is required (at least one github:gitcode mapping)")
     gitcode_token = _resolve_gitcode_token()
     if not gitcode_token:
         raise ValueError("set GITCODE_TOKEN or GITCODE_TOKEN_FILE")

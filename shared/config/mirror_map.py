@@ -5,17 +5,9 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Optional
 
 from .env import strip_quotes
-
-
-def _safe_is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
 
 
 @dataclass(frozen=True)
@@ -226,35 +218,13 @@ def parse_mirror_map_raw(raw: str) -> tuple[dict[str, MirrorTarget], dict[str, s
     return mapping, forks
 
 
-def parse_ci_mirror_from_prow(path: Path) -> dict[str, MirrorTarget]:
-    """Parse optional ``ci_mirror:`` block from prow-config.yaml."""
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    mapping: dict[str, MirrorTarget] = {}
-    in_block = False
-    block_indent = 0
+def load_mirror_map() -> MirrorMap:
+    """Load mirror map from env only (never reads ``PROW_CONFIG`` / prow YAML).
 
-    for line in lines:
-        if re.match(r"^\s*ci_mirror:\s*$", line):
-            in_block = True
-            block_indent = len(line) - len(line.lstrip(" "))
-            continue
-        if not in_block:
-            continue
-        if line.strip() and (len(line) - len(line.lstrip(" "))) <= block_indent:
-            break
-        match = re.match(r"^\s+([^#:\s][^:]*):\s*(.+?)\s*(#.*)?$", line)
-        if not match:
-            continue
-        github_key = normalize_github_repo(strip_quotes(match.group(1)))
-        target = parse_mirror_target_with_branch(strip_quotes(match.group(2)))
-        if github_key:
-            mapping[github_key] = target
-    return mapping
-
-
-def load_mirror_map(*, prow_path: Optional[Path] = None) -> MirrorMap:
-    """Load mirror map from env and optional prow-config."""
+    Preference order:
+    1. ``BOT_MIRROR_MAP``
+    2. Legacy single target ``GITCODE_OWNER`` + ``GITCODE_REPO``
+    """
     entries: dict[str, MirrorTarget] = {}
     github_forks: dict[str, str] = {}
 
@@ -263,11 +233,6 @@ def load_mirror_map(*, prow_path: Optional[Path] = None) -> MirrorMap:
         parsed_entries, parsed_forks = parse_mirror_map_raw(env_raw)
         entries.update(parsed_entries)
         github_forks.update(parsed_forks)
-
-    prow = prow_path or Path(os.getenv("PROW_CONFIG", ""))
-    if _safe_is_file(prow):
-        for key, target in parse_ci_mirror_from_prow(prow).items():
-            entries.setdefault(key, target)
 
     if entries:
         applied_entries = _apply_global_branch_repo(entries)
@@ -280,13 +245,6 @@ def load_mirror_map(*, prow_path: Optional[Path] = None) -> MirrorMap:
 
     gitcode_owner = os.getenv("GITCODE_OWNER", "").strip()
     gitcode_repo = os.getenv("GITCODE_REPO", "").strip()
-    if (not gitcode_owner or not gitcode_repo) and _safe_is_file(prow):
-        from .prow import parse_prow_config
-
-        _gh_org, gc_org, repos = parse_prow_config(prow)
-        gitcode_owner = gitcode_owner or gc_org
-        gitcode_repo = gitcode_repo or (repos[0] if repos else "")
-
     if gitcode_owner and gitcode_repo:
         default = MirrorTarget(gitcode_owner=gitcode_owner, gitcode_repo=gitcode_repo)
         applied = _apply_global_branch_repo({"__default__": default})
@@ -294,5 +252,5 @@ def load_mirror_map(*, prow_path: Optional[Path] = None) -> MirrorMap:
         return MirrorMap(entries={}, default=applied["__default__"], github_fork_repos=forks)
 
     raise ValueError(
-        "Configure BOT_MIRROR_MAP or GITCODE_OWNER/GITCODE_REPO (legacy single mirror)"
+        "Configure BOT_MIRROR_MAP (or GITCODE_OWNER/GITCODE_REPO for legacy single mirror)"
     )

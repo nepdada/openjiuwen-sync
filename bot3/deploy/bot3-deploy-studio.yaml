@@ -44,8 +44,6 @@ spec:
               value: "0.0.0.0"
             - name: BOT3_PORT
               value: "8086"
-            - name: PROW_CONFIG
-              value: /config/config.yaml
             # Same GitHub App as Bot2 / production Bot3 (openjiuwen-ai-bot.pem)
             - name: GITHUB_APP_ID
               valueFrom:
@@ -102,9 +100,6 @@ spec:
             - name: gitcode-web-token
               mountPath: /secrets/gitcode-web-token
               readOnly: true
-            - name: prow-config
-              mountPath: /config
-              readOnly: true
           livenessProbe:
             httpGet:
               path: /healthz
@@ -144,10 +139,6 @@ spec:
         - name: gitcode-web-token
           secret:
             secretName: bot3-gitcode-web-token
-            optional: true
-        - name: prow-config
-          configMap:
-            name: config
             optional: true
 ---
 apiVersion: v1

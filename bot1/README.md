@@ -51,14 +51,13 @@ bot1/
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `GITCODE_OWNER` / `GITCODE_REPO` | 单仓 legacy 镜像目标 | 可从 `PROW_CONFIG` 解析 |
+| `GITCODE_OWNER` / `GITCODE_REPO` | 单仓 legacy 镜像目标 | 需在 env 中配置 `BOT_MIRROR_MAP` |
 | `BOT_MIRROR_MAP` | 多仓映射：`github_org/repo:gitcode_org/repo`（空格分隔） | 推荐 |
 | `BOT1_SKIP_BOT0_EXPORT_PRS` | 跳过 Bot 0 native export PR（`gitcode-mr-*` 分支或 PR body 内隐藏标记） | `true` |
 | `BOT1_BOT0_EXPORT_BRANCH_PREFIX` | Bot 0 导出分支前缀 | `gitcode-mr-` |
 | `CODEARTS_TEST_ENV` | `pulls.request_test` 的 `env`（仅 `BOT1_TRIGGER_CODEARTS_CI=1`） | `ci` |
 | `BOT1_TRIGGER_CODEARTS_CI` | 是否调用 `pulls.request_test` 显式触发 CI | `0`（流水线监听 MR 创建时无需开启） |
 | `GITCODE_TESTERS` | MR 测试员 login（仅显式触发时需要） | 自动 `users.me()` |
-| `PROW_CONFIG` | prow-config 路径 | `/opt/prowx-deploy/prow-config.yaml` |
 
 镜像 MR 的 **target 分支**取自 GitHub PR 的 base branch（webhook `pull_request.base.ref`），无需单独配置。
 

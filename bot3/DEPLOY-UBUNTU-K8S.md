@@ -196,7 +196,6 @@ BOT3_GITHUB_APP_BOT_LOGIN=
 BOT3_IGNORE_GITHUB_ACTORS=
 
 # 可选：从 prow-config 解析 org/repo
-PROW_CONFIG=/config/config.yaml
 ```
 
 **不要**在 `bot3.env` 里写明文 App PEM、token 或 webhook secret（会进明文 ConfigMap）。  
@@ -834,7 +833,7 @@ kubectl -n prow logs -l app=bot3-issue-sync-studio -f
 | 现象                                     | 处理                                                                                          |
 | -------------------------------------- | ------------------------------------------------------------------------------------------- |
 | CrashLoop `GitHub App auth required`   | 未挂载 `bot2-studio-github-app`，或 PEM/`app-id` 缺失；确认 Secret 用的是 `openjiuwen-ai-bot.pem`        |
-| CrashLoop `BOT_MIRROR_MAP`             | `bot3-env` 未写映射，且无可用 `prow-config`                                                          |
+| CrashLoop `BOT_MIRROR_MAP`             | `bot3-env` 未写映射，                                                          |
 | 401 unauthorized                       | GitCode Webhook Secret 与 `bot0-webhook` / `gitcode-webhook-secret` 不一致；检查 `X-GitCode-Token` |
 | 一直 `action=skipped`                    | 事件类型未识别，或 payload 缺 issue number；看日志                                                        |
 | `action=ambiguous`                     | 多个 GitHub 仓映射到同一 GitCode 仓；改成 1:1                                                           |

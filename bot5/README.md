@@ -4,7 +4,7 @@ Bot 5 定时把 GitCode Release（标题、描述、附件）同步到对应的 
 
 - **调度**：K8s CronJob（默认每 2 小时），`concurrencyPolicy: Forbid`
 - **鉴权**：与 **Bot 0** 共用 GitHub App（`openjiuwen-release-bot` / Secret `bot0-github-app`）
-- **仓库列表**：只读 **`BOT_MIRROR_MAP`**（不读 `PROW_CONFIG`）
+- **仓库列表**：只读 **`BOT_MIRROR_MAP`**
 - **无 webhook / 无 studio**；一次性进程，跑完退出
 
 ```bash

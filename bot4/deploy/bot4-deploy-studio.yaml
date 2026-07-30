@@ -73,8 +73,6 @@ spec:
               value: /data/bot1/bot1-state.json
             - name: BOT0_STATE_FILE
               value: /data/bot0-studio/bot0-state.json
-            - name: PROW_CONFIG
-              value: /config/config.yaml
             - name: GITHUB_APP_ID
               valueFrom:
                 secretKeyRef:
@@ -129,9 +127,6 @@ spec:
             - name: gitcode-token
               mountPath: /secrets/gitcode-token
               readOnly: true
-            - name: prow-config
-              mountPath: /config
-              readOnly: true
           livenessProbe:
             httpGet:
               path: /healthz
@@ -183,10 +178,6 @@ spec:
           secret:
             # From host file /opt/prowx-secrets/bot4-gitcode-token (not bot0's token).
             secretName: bot4-gitcode-token
-            optional: true
-        - name: prow-config
-          configMap:
-            name: config
             optional: true
 ---
 apiVersion: v1

@@ -77,8 +77,6 @@ spec:
                   optional: true
             - name: GITHUB_APP_PRIVATE_KEY_FILE
               value: /secrets/github-app/private-key.pem
-            - name: PROW_CONFIG
-              value: /config/config.yaml
             - name: BOT1_LISTEN_HOST
               value: "0.0.0.0"
             - name: BOT1_LISTEN_PORT
@@ -118,9 +116,6 @@ spec:
               readOnly: true
             - name: gitcode-branch-token
               mountPath: /secrets/gitcode-branch-token
-              readOnly: true
-            - name: prow-config
-              mountPath: /config
               readOnly: true
           livenessProbe:
             httpGet:
@@ -177,9 +172,6 @@ spec:
           secret:
             secretName: bot1-gitcode-branch-token
             optional: true
-        - name: prow-config
-          configMap:
-            name: config
 ---
 apiVersion: v1
 kind: Service

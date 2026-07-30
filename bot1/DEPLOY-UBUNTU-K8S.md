@@ -171,7 +171,6 @@ BOT1_TRIGGER_CODEARTS_CI=0
 BOT1_DATA_DIR=/data/bot1
 GITHUB_WEBHOOK_SECRET=与GitHub后台一致
 # 若共用 prow-config ConfigMap，可不写 OWNER/REPO，只保留：
-PROW_CONFIG=/config/config.yaml
 ```
 
 **不要**在 `bot1.env` 里写明文 token（Pod 内用挂载文件，见第 7 节）。测试仓请用 §11.1 Studio。
@@ -680,7 +679,7 @@ kubectl -n prow rollout restart deployment/bot1-pr-mirror-studio
 | GitHub Webhook 超时 / 202 后无镜像                            | 后台任务失败：看 `kubectl -n prow logs deployment/bot1-pr-mirror` 中 `webhook handler failed`               |
 | CrashLoop `Permission denied: /root/check-main-sha.env` | 容器非 root 无法读宿主机路径；更新代码后**重建镜像**并 rollout（见 §11）                                                    |
 | CrashLoop `ValueError: token`                           | Secret 未挂载或 `GITHUB_TOKEN_FILE` 路径错误                                                               |
-| CrashLoop `GITCODE_OWNER and GITCODE_REPO`              | 在 `bot1-env` ConfigMap 中写明镜像仓，或挂载可用的 `prow-config`                                                 |
+| CrashLoop `GITCODE_OWNER and GITCODE_REPO`              | 在 `bot1-env` ConfigMap 中写明镜像仓，                                                 |
 | 重复创建 MR                                                 | 是否误设 `replicas > 1`；或 PVC 未挂载导致状态丢失                                                                |
 | `Must be a tester of this merge request`                | 默认已跳过 `request_test`（`BOT1_TRIGGER_CODEARTS_CI=0`）；若必须 API 触发则设 `GITCODE_TESTERS` 为 token 账号 login |
 | GitHub 无 `ci-running` 但有 CI 结果                          | 旧版把 label 与 `request_test` 绑定；更新镜像后 MR 创建即打 `ci-running`，与 CI 触发方式无关                               |

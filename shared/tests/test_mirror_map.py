@@ -7,7 +7,6 @@ from shared.config.mirror_map import (
     MirrorTarget,
     load_mirror_map,
     parse_mirror_map_raw,
-    parse_ci_mirror_from_prow,
     parse_mirror_target,
 )
 
@@ -118,17 +117,22 @@ def test_load_mirror_map_legacy_single_target(monkeypatch) -> None:
     assert mirror_map.resolve("any/repo") == MirrorTarget("openJiuwen", "test-sync")
 
 
-def test_parse_ci_mirror_from_prow(tmp_path: Path) -> None:
+def test_load_mirror_map_ignores_prow_config_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     prow = tmp_path / "config.yaml"
     prow.write_text(
-        "org: openJiuwen-ai\n"
-        "ci_mirror:\n"
-        "  openJiuwen-ai/test-sync: openJiuwen/test-sync\n"
-        "  openJiuwen-ai/agent-core: openJiuwen/agent-core\n",
+        "ci_mirror:\n  other-gh/other: other-gc/other\n",
         encoding="utf-8",
     )
-    mapping = parse_ci_mirror_from_prow(prow)
-    assert mapping["openJiuwen-ai/test-sync"].gitcode_repo == "test-sync"
+    monkeypatch.setenv("PROW_CONFIG", str(prow))
+    monkeypatch.setenv(
+        "BOT_MIRROR_MAP",
+        "openJiuwen-ai/test-sync:openJiuwen/test-sync",
+    )
+    mirror_map = load_mirror_map()
+    assert list(mirror_map.entries.keys()) == ["openJiuwen-ai/test-sync"]
+    assert "other-gh/other" not in mirror_map.entries
 
 
 def test_parse_mirror_target_invalid() -> None:

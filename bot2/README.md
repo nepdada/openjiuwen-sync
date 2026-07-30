@@ -158,7 +158,7 @@ python -m bot2_ci_writeback poll
 |------|------|------|
 | `GITHUB_TOKEN` / `GITHUB_TOKEN_FILE` | GitHub API | — |
 | `GITCODE_ACCESS_TOKEN` / `GITCODE_TOKEN_FILE` | GitCode API | — |
-| `GITCODE_OWNER` / `GITCODE_REPO` | CI 镜像仓 | 可从 `PROW_CONFIG` 解析 |
+| `GITCODE_OWNER` / `GITCODE_REPO` | CI 镜像仓 | 需在 env 中配置 `BOT_MIRROR_MAP` |
 | `BOT2_DATA_DIR` | 状态目录（去重 + pending） | `data/bot2` |
 | `BOT2_POLL_INTERVAL_SECONDS` | 轮询间隔 | `60` |
 | `BOT2_WRITEBACK_RETRY_ATTEMPTS` | GitHub 回写重试次数 | `3` |

@@ -1,6 +1,5 @@
 """Default production paths for mirror bots."""
 
-DEFAULT_CONFIG_FILE = "/opt/prowx-deploy/prow-config.yaml"
 DEFAULT_GITHUB_TOKEN_FILES = (
     "/opt/prowx-secrets/github-token",
     "/opt/prowx-secrets/github-token/token",
