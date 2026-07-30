@@ -1,6 +1,6 @@
 # 贡献指南
 
-[View English](./CONTRIBUTING.md)
+[View English](./CONTRIBUTING_en.md)
 
 欢迎参与 openJiuwen 社区贡献。openJiuwen 作为开源 Agent 平台，致力于提供灵活、强大且易用的 AI Agent 开发与运行能力。我们鼓励开发者以各种方式参与，包括但不限于代码贡献、文档改进、问题反馈与功能建议。
 
@@ -18,8 +18,8 @@ GitHub 与 [GitCode 上的 openJiuwen](https://gitcode.com/openJiuwen) 保持双
 
 ## 开始之前
 
-- 参与贡献前，请阅读并遵守 [openJiuwen 社区行为准则](https://github.com/openJiuwen-ai/community)。
-- 您需要先签署 openJiuwen 社区「开发者贡献协议」（CLA），才能参与社区贡献。签署入口：[签署 CLA](https://clasign.osinfra.cn/sign/68ee0908765718ad08bab9ee)。
+- 参与贡献前，请阅读并遵守 [openJiuwen 社区行为准则](https://github.com/openJiuwen-ai/community/blob/main/openJiuwen社区行为准则.md)。
+- 您需要签署 openJiuwen 社区「开发者贡献协议」（CLA），才能参与社区贡献。GitHub 仓库已接入 [CLA Assistant](https://github.com/cla-assistant/cla-assistant)：首次向仓库提交 Pull Request 时，CLA Assistant 会在 PR 下留言并附上签署链接，按提示完成签署即可；签署通过后，后续 PR 一般无需重复签署。
 - 在 [openJiuwen-ai](https://github.com/openJiuwen-ai) 中找到您感兴趣的仓库，并先阅读该仓库的 `README` 与相关说明。
 
 ## License
