@@ -25,7 +25,7 @@ from .events import (
 from shared.gitcode_comments.rules import denylist_block_reason
 
 from .field_sync import github_issue_fields
-from .filters import is_github_pull_request_issue
+from .filters import is_github_pull_request_issue, is_security_issue
 from .metadata import (
     format_github_comment_body,
     format_github_issue_body,
@@ -278,10 +278,25 @@ class IssueSyncProcessor:
             if not self._has_title(event):
                 return self._finish(event, "skipped", "partial issue content")
             if mapping:
+                if self._should_halt_existing_sync(event):
+                    self._sync_security_issue_type(event, mapping)
+                    return self._finish(
+                        event, "updated", "security issue type synced; content halted"
+                    )
                 if self._update_issue(event, mapping) == "skipped":
                     return self._finish(event, "skipped", "edit echo")
                 return self._finish(event, "updated", "updated existing issue")
-            mapping = self._create_issue(event, github_repo)
+            skip, detail, detail_loaded = self._prepare_issue_create(event)
+            if skip == "skip":
+                return self._finish(event, "skipped", "skipped issue type")
+            if skip == "defer":
+                return self._finish(event, "skipped", "issue type lookup failed")
+            mapping = self._create_issue(
+                event,
+                github_repo,
+                gitcode_detail=detail,
+                gitcode_detail_loaded=detail_loaded,
+            )
             return self._finish(event, "created", "created issue")
 
         if isinstance(event, IssueUpdated):
@@ -291,8 +306,23 @@ class IssueSyncProcessor:
             if ambiguous_recovery:
                 return self._finish(event, "skipped", "ambiguous recovery match")
             if mapping is None:
-                self._create_issue(event, github_repo)
+                skip, detail, detail_loaded = self._prepare_issue_create(event)
+                if skip == "skip":
+                    return self._finish(event, "skipped", "skipped issue type")
+                if skip == "defer":
+                    return self._finish(event, "skipped", "issue type lookup failed")
+                self._create_issue(
+                    event,
+                    github_repo,
+                    gitcode_detail=detail,
+                    gitcode_detail_loaded=detail_loaded,
+                )
                 return self._finish(event, "created", "created issue from update")
+            if self._should_halt_existing_sync(event):
+                self._sync_security_issue_type(event, mapping)
+                return self._finish(
+                    event, "updated", "security issue type synced; content halted"
+                )
             if self._update_issue(event, mapping) == "skipped":
                 return self._finish(event, "skipped", "edit echo")
             return self._finish(event, "updated", "updated issue")
@@ -303,6 +333,7 @@ class IssueSyncProcessor:
                 return self._finish(event, "skipped", "ambiguous recovery match")
             if mapping is None:
                 return self._finish(event, "skipped", "missing issue mapping")
+            # Close/reopen still sync for security issues; only content/comments halt.
             self._client.close_issue(mapping.github_repo, mapping.github_issue_number)
             return self._finish(event, "closed", "closed issue")
 
@@ -332,6 +363,8 @@ class IssueSyncProcessor:
         github_repo: str,
     ) -> str:
         if isinstance(event, IssueCommentDeleted):
+            if self._should_halt_existing_sync(event):
+                return self._finish(event, "skipped", "security issue content sync halted")
             return self._delete_comment(event)
 
         if isinstance(event, IssueCommentCreated):
@@ -354,6 +387,8 @@ class IssueSyncProcessor:
         parent = self._ensure_parent_issue(event, github_repo)
         if parent is None:
             return self._finish(event, "skipped", "missing parent issue mapping")
+        if self._should_halt_existing_sync(event):
+            return self._finish(event, "skipped", "security issue content sync halted")
 
         mapping = self._state.get_comment(
             event.gitcode_repo, event.gitcode_issue_number, event.gitcode_comment_id
@@ -413,7 +448,29 @@ class IssueSyncProcessor:
                 f"{event.gitcode_issue_number} incomplete embedded parent issue",
             )
             return None
-        return self._create_issue(event, github_repo)
+        skip, detail, detail_loaded = self._prepare_issue_create(event)
+        if skip == "skip":
+            log(
+                "bot3",
+                f"action=skipped event={type(event).__name__} "
+                f"gitcode_repo={event.gitcode_repo} gitcode_issue="
+                f"{event.gitcode_issue_number} skipped issue type",
+            )
+            return None
+        if skip == "defer":
+            log(
+                "bot3",
+                f"action=skipped event={type(event).__name__} "
+                f"gitcode_repo={event.gitcode_repo} gitcode_issue="
+                f"{event.gitcode_issue_number} issue type lookup failed",
+            )
+            return None
+        return self._create_issue(
+            event,
+            github_repo,
+            gitcode_detail=detail,
+            gitcode_detail_loaded=detail_loaded,
+        )
 
     def _recover_comment(
         self,
@@ -552,7 +609,226 @@ class IssueSyncProcessor:
         self._persist_mapping(mapping)
         return mapping, True, False
 
-    def _create_issue(self, event: IssueEvent, github_repo: str) -> IssueMapping:
+    def _try_fetch_gitcode_issue(self, event: IssueEvent) -> dict[str, Any] | None:
+        """Best-effort GitCode issue detail; ``None`` on failure (caller may retry)."""
+        if self._gitcode_client is None:
+            return None
+        try:
+            detail = self._gitcode_client.get_issue(
+                event.gitcode_repo, event.gitcode_issue_number
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort pre-create lookup
+            log(
+                "bot3",
+                f"gitcode issue detail fetch failed "
+                f"{event.gitcode_repo}#{event.gitcode_issue_number}: {exc}",
+            )
+            return None
+        return detail if isinstance(detail, dict) else None
+
+    def _should_halt_existing_sync(self, event: IssueEvent) -> bool:
+        """Halt content/comment sync using a sticky flag driven by webhooks.
+
+        When the webhook clearly shows a security type / security_hole /
+        confidential signal, set ``mapping.security_sync_halted`` and persist.
+        When it clearly shows a non-security type or explicit non-hole, clear
+        the flag. Ambiguous webhooks (no type/hole) keep the previous flag —
+        no GitCode ``get_issue`` on the hot path.
+        """
+        mapping = self._state.get_issue(
+            event.gitcode_repo, event.gitcode_issue_number
+        )
+        if mapping is None and event.gitcode_issue_id:
+            mapping = self._state.get_issue_by_id(
+                event.gitcode_repo, event.gitcode_issue_id
+            )
+        if mapping is None:
+            return False
+
+        decision = self._webhook_security_decision(event)
+        if decision is True:
+            if not mapping.security_sync_halted:
+                mapping.security_sync_halted = True
+                self._persist_mapping(mapping)
+                log(
+                    "bot3",
+                    "security sync halt ON "
+                    f"issue_type={event.issue_type!r} "
+                    f"security_hole={event.security_hole!r} "
+                    f"{event.gitcode_repo}#{event.gitcode_issue_number}",
+                )
+            return True
+        if decision is False:
+            if mapping.security_sync_halted:
+                mapping.security_sync_halted = False
+                self._persist_mapping(mapping)
+                log(
+                    "bot3",
+                    "security sync halt OFF "
+                    f"issue_type={event.issue_type!r} "
+                    f"security_hole={event.security_hole!r} "
+                    f"{event.gitcode_repo}#{event.gitcode_issue_number}",
+                )
+            return False
+        return mapping.security_sync_halted
+
+    def _webhook_security_decision(self, event: IssueEvent) -> bool | None:
+        """Return True/False when webhook is conclusive; None if ambiguous."""
+        if is_security_issue(
+            issue_type=event.issue_type,
+            skip_types=self._config.skip_issue_types,
+            security_hole=event.security_hole,
+        ):
+            return True
+        if event.security_hole is False:
+            return False
+        webhook_type = (event.issue_type or "").strip()
+        if webhook_type and not is_security_issue(
+            issue_type=webhook_type,
+            skip_types=self._config.skip_issue_types,
+        ):
+            # Explicit non-security type → resume (until a later security signal).
+            return False
+        return None
+
+    def _sync_security_issue_type(
+        self,
+        event: IssueEvent,
+        mapping: IssueMapping,
+        *,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Push native issue type only so GitHub admins can see Security-Bug etc.
+
+        Uses webhook/type from ``detail`` when provided. Does not fetch GitCode
+        on the sticky-halt hot path (avoids an API call on every ambiguous update).
+        """
+        issue_type = (event.issue_type or "").strip() or None
+        if not issue_type and isinstance(detail, dict):
+            issue_type = _field_text_from_detail(
+                detail, "issue_type_detail", "issue_type"
+            )
+        if not issue_type:
+            return
+        _, native_type = github_issue_fields(
+            labels=None, priority=None, issue_type=issue_type
+        )
+        if native_type is None:
+            return
+        try:
+            self._update_issue_resilient(
+                mapping.github_repo,
+                mapping.github_issue_number,
+                type=native_type,
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort type-only sync
+            log(
+                "bot3",
+                "security issue type sync failed "
+                f"{mapping.github_repo}#{mapping.github_issue_number} "
+                f"type={native_type!r}: {exc}",
+            )
+
+    def _prepare_issue_create(
+        self, event: IssueEvent
+    ) -> tuple[str, dict[str, Any] | None, bool]:
+        """Decide create/skip/defer + prefetch detail for enrich.
+
+        Returns ``(outcome, detail, detail_loaded)`` where outcome is:
+        - ``"ok"``: safe to create (reuse ``detail`` in enrich when loaded)
+        - ``"skip"``: security issue (type / security_hole / confidential) —
+          do not create
+        - ``"defer"``: security filter is on, webhook has no type/hole signal,
+          and GitCode lookup failed — do not create (fail closed). A later
+          update event can retry once the API is healthy.
+
+        When ``detail_loaded`` is True, enrich must not call ``get_issue``
+        again. Fetch failures leave ``detail_loaded`` False so enrich can
+        retry on the ``"ok"`` path (webhook already carried a non-skip type).
+        """
+        if is_security_issue(
+            issue_type=event.issue_type,
+            skip_types=self._config.skip_issue_types,
+            security_hole=event.security_hole,
+        ):
+            log(
+                "bot3",
+                "skipping GitHub create for security issue "
+                f"issue_type={event.issue_type!r} "
+                f"security_hole={event.security_hole!r} "
+                f"{event.gitcode_repo}#{event.gitcode_issue_number}",
+            )
+            return "skip", None, False
+
+        webhook_type = (event.issue_type or "").strip()
+        webhook_hole_known = event.security_hole is not None
+        detail: dict[str, Any] | None = None
+        detail_loaded = False
+        if self._gitcode_client is not None:
+            detail = self._try_fetch_gitcode_issue(event)
+            if detail is not None:
+                detail_loaded = True
+                api_type = _field_text_from_detail(
+                    detail, "issue_type_detail", "issue_type"
+                )
+                if is_security_issue(
+                    issue_type=webhook_type or api_type,
+                    skip_types=self._config.skip_issue_types,
+                    security_hole=(
+                        True
+                        if event.security_hole is True
+                        else detail.get("security_hole")
+                    ),
+                    visibility_reason=detail.get("visibility_reason")
+                    or detail.get("visibility"),
+                ):
+                    log(
+                        "bot3",
+                        "skipping GitHub create for security issue "
+                        f"issue_type={(webhook_type or api_type)!r} "
+                        f"security_hole={event.security_hole!r}/"
+                        f"{detail.get('security_hole')!r} "
+                        f"visibility_reason="
+                        f"{detail.get('visibility_reason')!r} "
+                        f"{event.gitcode_repo}#{event.gitcode_issue_number}",
+                    )
+                    return "skip", detail, detail_loaded
+            elif (
+                not webhook_type
+                and not webhook_hole_known
+                and self._config.skip_issue_types
+            ):
+                # Cannot verify type/hole; refuse create rather than leak a
+                # security issue during a transient GitCode outage.
+                log(
+                    "bot3",
+                    "deferring GitHub create until security lookup succeeds "
+                    f"{event.gitcode_repo}#{event.gitcode_issue_number}",
+                )
+                return "defer", None, False
+        return "ok", detail, detail_loaded
+
+    def _create_issue(
+        self,
+        event: IssueEvent,
+        github_repo: str,
+        *,
+        gitcode_detail: dict[str, Any] | None = None,
+        gitcode_detail_loaded: bool = False,
+    ) -> IssueMapping:
+        # Callers must pre-check via ``_prepare_issue_create`` (may API-fetch).
+        # Guard here only when the webhook already carried a security signal.
+        if is_security_issue(
+            issue_type=event.issue_type,
+            skip_types=self._config.skip_issue_types,
+            security_hole=event.security_hole,
+        ):
+            raise RuntimeError(
+                f"refusing to create GitHub issue for security issue "
+                f"{event.gitcode_repo}#{event.gitcode_issue_number} "
+                f"issue_type={event.issue_type!r} "
+                f"security_hole={event.security_hole!r}"
+            )
         lock = _issue_create_lock(event.gitcode_repo, event.gitcode_issue_number)
         with lock:
             mapping, _, ambiguous_recovery = self._get_or_recover(event, github_repo)
@@ -599,35 +875,53 @@ class IssueSyncProcessor:
             self._set_issue_sync_meta(event)
             if self._gitcode_is_closed(event):
                 self._client.close_issue(github_repo, number)
-            self._enrich_from_gitcode(event, mapping)
+            self._enrich_from_gitcode(
+                event,
+                mapping,
+                gitcode_detail=gitcode_detail,
+                gitcode_detail_loaded=gitcode_detail_loaded,
+            )
             return mapping
 
-    def _enrich_from_gitcode(self, event: IssueEvent, mapping: IssueMapping) -> None:
+    def _enrich_from_gitcode(
+        self,
+        event: IssueEvent,
+        mapping: IssueMapping,
+        *,
+        gitcode_detail: dict[str, Any] | None = None,
+        gitcode_detail_loaded: bool = False,
+    ) -> None:
         """Best-effort enrichment from the GitCode API after first create.
 
-        Issue ``open`` webhooks often omit labels/priority/type. Fetch the
-        authoritative issue detail and apply fields. Comment history backfill is
-        opt-in (``enable_comment_backfill``). Failures never roll back the
+        Issue ``open`` webhooks often omit labels/priority/type. Prefer a
+        prefetched detail from ``_prepare_issue_create`` so create paths only
+        pay one ``get_issue``. Comment history backfill is opt-in
+        (``enable_comment_backfill``). Failures never roll back the
         already-created GitHub issue.
         """
         if self._gitcode_client is None:
             return
-        self._enrich_issue_fields(event, mapping)
+        self._enrich_issue_fields(
+            event,
+            mapping,
+            gitcode_detail=gitcode_detail,
+            gitcode_detail_loaded=gitcode_detail_loaded,
+        )
         if self._config.enable_comment_backfill:
             self._backfill_comments(event, mapping)
 
-    def _enrich_issue_fields(self, event: IssueEvent, mapping: IssueMapping) -> None:
-        try:
-            detail = self._gitcode_client.get_issue(
-                event.gitcode_repo, event.gitcode_issue_number
-            )
-        except Exception as exc:  # noqa: BLE001 - best-effort enrichment
-            log(
-                "bot3",
-                f"gitcode issue detail fetch failed gitcode_repo={event.gitcode_repo} "
-                f"gitcode_issue={event.gitcode_issue_number}: {exc}",
-            )
-            return
+    def _enrich_issue_fields(
+        self,
+        event: IssueEvent,
+        mapping: IssueMapping,
+        *,
+        gitcode_detail: dict[str, Any] | None = None,
+        gitcode_detail_loaded: bool = False,
+    ) -> None:
+        if gitcode_detail_loaded:
+            detail = gitcode_detail
+        else:
+            detail = self._try_fetch_gitcode_issue(event)
         if not isinstance(detail, dict) or not detail:
             return
 

@@ -31,6 +31,18 @@ def test_load_config_defaults(monkeypatch, tmp_path: Path, github_app_env) -> No
     assert cfg.github_webhook_secret == ""
     assert cfg.ignore_github_actors == frozenset()
     assert cfg.github_app_bot_login == ""
+    assert "Security-Bug" in cfg.skip_issue_types
+    assert "安全漏洞" in cfg.skip_issue_types
+
+
+def test_load_config_skip_issue_types_env(
+    monkeypatch, tmp_path: Path, github_app_env
+) -> None:
+    monkeypatch.setenv("BOT_MIRROR_MAP", "gh-org/repo:gc-org/repo")
+    monkeypatch.setenv("BOT3_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BOT3_SKIP_ISSUE_TYPES", "安全漏洞, Custom-Type ,")
+    cfg = load_config()
+    assert cfg.skip_issue_types == frozenset({"安全漏洞", "Custom-Type"})
 
 
 def test_load_config_reads_reverse_sync_settings(

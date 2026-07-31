@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from .filters import is_confidential_visibility, is_security_hole_flag
+
 
 @dataclass(frozen=True)
 class IssueEvent:
@@ -20,6 +22,8 @@ class IssueEvent:
     labels: tuple[str, ...] | None = None
     priority: str | None = None
     issue_type: str | None = None
+    # None = webhook omitted the field; True/False when present.
+    security_hole: bool | None = None
     gitcode_author: str | None = None
     gitcode_closed: bool = False
 
@@ -75,9 +79,18 @@ def parse_gitcode_webhook(
         if not isinstance(payload, Mapping):
             return None
 
-        object_kind = _string(
-            payload.get("object_kind") or payload.get("event_type") or ""
-        ).lower()
+        object_kind_raw = _string(payload.get("object_kind") or "").lower()
+        event_type_raw = _string(payload.get("event_type") or "").lower()
+        # Do not use confidential_* event_type as object_kind — those are still
+        # issue/note hooks (X-GitCode-Event: Confidential Issue/Note Hook).
+        if object_kind_raw:
+            object_kind = object_kind_raw
+        elif event_type_raw in {"confidential_issue", "issue"}:
+            object_kind = "issue"
+        elif event_type_raw in {"confidential_note", "note"}:
+            object_kind = "note"
+        else:
+            object_kind = event_type_raw
         attrs = _first_mapping(payload, "object_attributes")
         issue = _first_mapping(payload, "issue") or (
             attrs if object_kind in {"", "issue"} and attrs is not None else None
@@ -164,11 +177,18 @@ def parse_gitcode_webhook(
             common["issue_type"] = _extract_issue_type(
                 attrs, extend, parent_issue, changes, payload
             )
+            common["security_hole"] = _extract_security_hole(
+                attrs, extend, parent_issue, changes, payload
+            )
             common["gitcode_closed"] = _extract_gitcode_closed(
                 action, attrs, extend, parent_issue, changes, payload
             )
             return event_type(**common)
 
+        # Comment events: pull parent type/hole so halt-sync can run without a
+        # mandatory API fetch when the webhook already carries the signal.
+        common["issue_type"] = _extract_issue_type(attrs, parent_issue, payload)
+        common["security_hole"] = _extract_security_hole(attrs, parent_issue, payload)
         comment_id = _string(
             _first_value(comment, payload, "id", "comment_id", "note_id")
         )
@@ -417,6 +437,57 @@ def _extract_issue_type(
                 "pull_request",
             }:
                 return text
+    return None
+
+
+def _extract_security_hole(
+    *sources: Mapping[str, Any] | None,
+) -> bool | None:
+    """Return True/False when a security/confidential signal is present.
+
+    Recognizes:
+    - ``confidential: true/false`` on Confidential Issue/Note hooks
+    - ``event_type`` of ``confidential_issue`` / ``confidential_note``
+    - ``security_hole`` form/API flags
+    - ``visibility_reason`` / ``visibility`` of confidential/private (REST GET)
+    """
+    seen_explicit = False
+    explicit_true = False
+    explicit_false = False
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        event_type = _string(source.get("event_type")).lower()
+        if event_type in {"confidential_issue", "confidential_note"}:
+            seen_explicit = True
+            explicit_true = True
+        if "confidential" in source:
+            seen_explicit = True
+            conf = source.get("confidential")
+            if conf is True or is_security_hole_flag(conf):
+                explicit_true = True
+            elif conf is False:
+                explicit_false = True
+        if "security_hole" in source:
+            seen_explicit = True
+            if is_security_hole_flag(source.get("security_hole")):
+                explicit_true = True
+            else:
+                explicit_false = True
+        for key in ("visibility_reason", "visibility"):
+            if key not in source:
+                continue
+            seen_explicit = True
+            if is_confidential_visibility(source.get(key)):
+                explicit_true = True
+            elif str(source.get(key) or "").strip().lower() == "public":
+                explicit_false = True
+    if not seen_explicit:
+        return None
+    if explicit_true:
+        return True
+    if explicit_false:
+        return False
     return None
 
 

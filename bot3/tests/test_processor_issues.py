@@ -593,7 +593,7 @@ def test_updated_event_replaces_labels_and_type(
             **opened_event().__dict__,
             "labels": (),
             "priority": None,
-            "issue_type": "安全漏洞",
+            "issue_type": "需求",
         }
     )
 
@@ -602,7 +602,7 @@ def test_updated_event_replaces_labels_and_type(
     assert number == 21
     # GitCode is authoritative: empty label set clears GitHub labels.
     assert kwargs["labels"] == []
-    assert kwargs["type"] == "安全漏洞"
+    assert kwargs["type"] == "需求"
     mapping = state.get_issue("gc/repo", 7)
     assert mapping is not None
     assert mapping.body_hash == hash_user_body(event.body)
@@ -654,3 +654,309 @@ def test_event_without_field_data_does_not_touch_labels(
     _, _, kwargs = fake_gh.updated[-1]
     assert "labels" not in kwargs
     assert "type" not in kwargs
+
+
+def test_halts_update_when_mapped_issue_becomes_security_bug(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    event = IssueUpdated(
+        **{
+            **opened_event(
+                issue_type="Security-Bug",
+                title="now secret",
+                body="secret body",
+            ).__dict__
+        }
+    )
+
+    assert processor.process(event) == "updated"
+    # Type still synced; title/body must not be.
+    assert fake_gh.updated == [("gh/repo", 21, {"type": "Security-Bug"})]
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.security_sync_halted is True
+
+
+def test_sticky_halt_skips_later_updates_without_gitcode_fetch(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping("gc/repo", 7, "gh/repo", 21, security_sync_halted=True)
+    )
+
+    class CountingGitCode:
+        calls = 0
+
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            type(self).calls += 1
+            raise AssertionError("halt path must not fetch GitCode")
+
+    CountingGitCode.calls = 0
+    processor = IssueSyncProcessor(
+        cfg, state, fake_gh, gitcode_client=CountingGitCode()
+    )
+    # Ambiguous webhook (no type / hole): sticky flag keeps content halted.
+    event = IssueUpdated(
+        **{
+            **opened_event(
+                issue_type=None,
+                security_hole=None,
+                title="still secret",
+                body="still secret body",
+            ).__dict__
+        }
+    )
+
+    assert processor.process(event) == "updated"
+    assert CountingGitCode.calls == 0
+    # No title/body write; type unknown so no type write either.
+    assert fake_gh.updated == []
+
+
+def test_resume_sync_when_webhook_clears_security_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping("gc/repo", 7, "gh/repo", 21, security_sync_halted=True)
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{
+            **opened_event(
+                issue_type="需求",
+                security_hole=False,
+                title="back to normal",
+                body="public body",
+            ).__dict__
+        }
+    )
+
+    assert processor.process(event) == "updated"
+    assert any("back to normal" in str(item) for item in fake_gh.updated) or any(
+        kwargs.get("title") == "back to normal" for _, _, kwargs in fake_gh.updated
+    )
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.security_sync_halted is False
+
+
+def test_halts_update_when_mapped_issue_becomes_confidential(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    # Confidential arrives via webhook security_hole (from visibility_reason).
+    event = IssueUpdated(
+        **{
+            **opened_event(
+                issue_type="需求",
+                security_hole=True,
+                title="now private",
+                body="private body",
+            ).__dict__
+        }
+    )
+
+    assert processor.process(event) == "updated"
+    assert fake_gh.updated == [("gh/repo", 21, {"type": "需求"})]
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.security_sync_halted is True
+
+
+def test_close_still_syncs_for_security_issue(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(IssueMapping("gc/repo", 7, "gh/repo", 21))
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert (
+        processor.process(
+            IssueClosed(**opened_event(issue_type="Security-Bug").__dict__)
+        )
+        == "closed"
+    )
+    assert fake_gh.updated == [("gh/repo", 21, {"state": "closed"})]
+    assert state.get_issue("gc/repo", 7) is not None
+
+
+def test_skips_create_for_confidential_issue_hook_without_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    # Confidential Issue Hook often has confidential=true but no issue_type.
+    event = opened_event(issue_type=None, security_hole=True)
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.created == []
+
+
+def test_skips_create_for_security_bug_issue_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    event = opened_event(issue_type="Security-Bug", delivery_id="d-sec-1")
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.created == []
+
+
+def test_skips_create_for_security_hole_flag(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    event = opened_event(issue_type="需求", security_hole=True)
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.created == []
+
+
+def test_skips_create_when_visibility_confidential_from_api(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    class FakeGitCode:
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            return {
+                "issue_type": "需求",
+                "visibility_reason": "confidential",
+                "state": "open",
+            }
+
+    processor = IssueSyncProcessor(
+        cfg,
+        StateStore(tmp_path / "state.json"),
+        fake_gh,
+        gitcode_client=FakeGitCode(),
+    )
+
+    assert processor.process(opened_event(issue_type=None)) == "skipped"
+    assert fake_gh.created == []
+
+
+def test_skips_create_for_chinese_security_issue_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    event = opened_event(issue_type="安全漏洞")
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.created == []
+
+
+def test_skips_create_from_update_for_security_bug(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), fake_gh)
+    event = IssueUpdated(
+        **{**opened_event(issue_type="security-bug").__dict__}
+    )
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.created == []
+
+
+class _FakeGitCodeTypeLookup:
+    def __init__(self, issue_type: str) -> None:
+        self.issue_type = issue_type
+        self.calls: list[tuple[str, int]] = []
+
+    def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+        self.calls.append((repo, number))
+        return {
+            "issue_type": self.issue_type,
+            "issue_type_detail": {"title": self.issue_type, "id": 1},
+        }
+
+
+def test_skips_create_when_type_fetched_from_gitcode_api(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    gitcode = _FakeGitCodeTypeLookup("Security-Bug")
+    processor = IssueSyncProcessor(
+        cfg, StateStore(tmp_path / "state.json"), fake_gh, gitcode_client=gitcode
+    )
+    # Open webhooks often omit issue_type — look up before creating.
+    event = opened_event(issue_type=None)
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.created == []
+    assert gitcode.calls == [("gc/repo", 7)]
+
+
+def test_defers_create_when_type_lookup_fails_and_webhook_has_no_type(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    class FailingGitCode:
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            raise RuntimeError("gitcode unavailable")
+
+    processor = IssueSyncProcessor(
+        cfg,
+        StateStore(tmp_path / "state.json"),
+        fake_gh,
+        gitcode_client=FailingGitCode(),
+    )
+
+    assert processor.process(opened_event(issue_type=None)) == "skipped"
+    assert fake_gh.created == []
+
+
+def test_create_proceeds_when_lookup_fails_but_webhook_type_is_safe(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    class FailingGitCode:
+        calls = 0
+
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            type(self).calls += 1
+            raise RuntimeError("gitcode unavailable")
+
+    FailingGitCode.calls = 0
+    processor = IssueSyncProcessor(
+        cfg,
+        StateStore(tmp_path / "state.json"),
+        fake_gh,
+        gitcode_client=FailingGitCode(),
+    )
+
+    assert processor.process(opened_event(issue_type="需求")) == "created"
+    assert len(fake_gh.created) == 1
+    # Prefetch failed; enrich retries once more (still fails) — no GitHub leak.
+    assert FailingGitCode.calls == 2
+
+
+def test_create_reuses_prefetched_detail_for_enrich(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    class CountingGitCode:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            self.calls += 1
+            return {
+                "labels": [{"name": "api"}],
+                "issue_type": "需求",
+                "issue_type_detail": {"title": "需求", "id": 1},
+                "state": "open",
+            }
+
+    gitcode = CountingGitCode()
+    processor = IssueSyncProcessor(
+        cfg, StateStore(tmp_path / "state.json"), fake_gh, gitcode_client=gitcode
+    )
+
+    assert processor.process(opened_event()) == "created"
+    assert len(fake_gh.created) == 1
+    assert gitcode.calls == 1
+    field_updates = [kw for _, _, kw in fake_gh.updated if "labels" in kw]
+    assert field_updates[-1]["labels"] == ["api"]
+    assert field_updates[-1]["type"] == "需求"

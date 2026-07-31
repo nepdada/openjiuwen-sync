@@ -28,15 +28,41 @@ def test_put_issue_roundtrip_atomic(tmp_path: Path) -> None:
             gitcode_issue_number=1,
             github_repo="gh/r",
             github_issue_number=10,
+            security_sync_halted=True,
         )
     )
     store.save()
     raw = json.loads(path.read_text())
     assert "gc/r#1" in raw["issues"]
+    assert raw["issues"]["gc/r#1"]["security_sync_halted"] is True
     assert raw["issue_id_index"]["gc/r#9"] == "gc/r#1"
     reloaded = StateStore(path)
     assert reloaded.get_issue("gc/r", 1).github_issue_number == 10
+    assert reloaded.get_issue("gc/r", 1).security_sync_halted is True
     assert reloaded.get_issue_by_id("gc/r", "9").gitcode_issue_number == 1
+
+
+def test_loads_legacy_issue_mapping_without_security_flag(tmp_path: Path) -> None:
+    path = tmp_path / "bot3-issue-state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "issues": {
+                    "gc/r#1": {
+                        "gitcode_repo": "gc/r",
+                        "gitcode_issue_number": 1,
+                        "github_repo": "gh/r",
+                        "github_issue_number": 10,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = StateStore(path)
+    mapping = store.get_issue("gc/r", 1)
+    assert mapping is not None
+    assert mapping.security_sync_halted is False
 
 
 def test_corrupt_state_fails_loudly(tmp_path: Path) -> None:

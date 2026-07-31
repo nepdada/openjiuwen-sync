@@ -36,6 +36,10 @@ class IssueMapping:
     body_hash: str = ""
     last_write_source: str = ""
     last_write_at: str = ""
+    # Sticky: set from webhook when issue becomes security/confidential; cleared
+    # when webhook shows a non-security type or explicit non-hole. While True,
+    # content/comment sync is halted (type + close/reopen still sync).
+    security_sync_halted: bool = False
 
 
 @dataclass
@@ -189,12 +193,26 @@ class StateStore:
                 f"Corrupted state file: {self._path}"
             )
         issues = {
-            key: IssueMapping(**value)
+            key: IssueMapping(
+                **{
+                    field_name: value[field_name]
+                    for field_name in IssueMapping.__dataclass_fields__
+                    if field_name in value
+                }
+            )
             for key, value in (raw.get("issues") or {}).items()
+            if isinstance(value, dict)
         }
         comments = {
-            key: CommentMapping(**value)
+            key: CommentMapping(
+                **{
+                    field_name: value[field_name]
+                    for field_name in CommentMapping.__dataclass_fields__
+                    if field_name in value
+                }
+            )
             for key, value in (raw.get("comments") or {}).items()
+            if isinstance(value, dict)
         }
         issue_id_index = dict(raw.get("issue_id_index") or {})
         github_issue_index = dict(raw.get("github_issue_index") or {})

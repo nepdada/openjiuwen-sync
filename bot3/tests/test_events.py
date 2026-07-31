@@ -232,6 +232,109 @@ def test_parses_issue_labels_priority_and_type() -> None:
     assert event.labels == ("api", "urgent", "plain-string")
     assert event.priority == "P0"
     assert event.issue_type == "缺陷"
+    assert event.security_hole is None
+
+
+def test_parses_security_hole_and_confidential_visibility() -> None:
+    hole_event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 401,
+                "iid": 4,
+                "title": "sec",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/4",
+                "action": "open",
+                "security_hole": "true",
+            },
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+    assert isinstance(hole_event, IssueOpened)
+    assert hole_event.security_hole is True
+
+    conf_event = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 402,
+                "iid": 5,
+                "title": "sec2",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync/issues/5",
+                "action": "open",
+                "visibility_reason": "confidential",
+            },
+            "project": {"path_with_namespace": "openJiuwen/test-sync"},
+        }
+    )
+    assert isinstance(conf_event, IssueOpened)
+    assert conf_event.security_hole is True
+
+
+def test_parses_confidential_issue_hook() -> None:
+    """Real GitCode Confidential Issue Hook shape (no issue_type in payload)."""
+    event = parse_gitcode_webhook(
+        {
+            "event_type": "confidential_issue",
+            "object_kind": "issue",
+            "object_attributes": {
+                "iid": 2832,
+                "id": 4210346,
+                "title": "<安全漏洞>:test lxf",
+                "description": "vuln body",
+                "url": "https://gitcode.com/openJiuwen/jiuwenswarm/issues/2832",
+                "action": "open",
+                "state": "opened",
+                "confidential": True,
+            },
+            "changes": {"confidential": {"current": True}},
+            "project": {"path_with_namespace": "openJiuwen/jiuwenswarm"},
+            "labels": [],
+        },
+        headers={
+            "X-GitCode-Event": "Confidential Issue Hook",
+            "X-GitCode-Delivery": "efc2a00a-178e-46d7-93b6-6e9a076985ce",
+        },
+    )
+    assert isinstance(event, IssueOpened)
+    assert event.gitcode_repo == "openJiuwen/jiuwenswarm"
+    assert event.gitcode_issue_number == 2832
+    assert event.security_hole is True
+    assert event.issue_type is None
+    assert event.delivery_id == "efc2a00a-178e-46d7-93b6-6e9a076985ce"
+
+
+def test_parses_confidential_note_hook() -> None:
+    event = parse_gitcode_webhook(
+        {
+            "object_kind": "note",
+            "event_type": "confidential_note",
+            "object_attributes": {
+                "id": 182716402,
+                "note": "welcome",
+                "noteable_type": "Issue",
+                "url": "https://gitcode.com/openJiuwen/jiuwenswarm/issues/2832#note_1",
+            },
+            "action": "create",
+            "issue": {
+                "id": 4210346,
+                "iid": 2832,
+                "title": "<安全漏洞>:test lxf",
+                "description": "vuln body",
+                "url": "https://gitcode.com/openJiuwen/jiuwenswarm/issues/2832",
+                "confidential": True,
+                "state": "opened",
+            },
+            "project": {"path_with_namespace": "openJiuwen/jiuwenswarm"},
+        },
+        headers={"X-GitCode-Event": "Confidential Note Hook"},
+    )
+    assert isinstance(event, IssueCommentCreated)
+    assert event.gitcode_issue_number == 2832
+    assert event.security_hole is True
+    assert event.comment_body == "welcome"
 
 
 def test_parses_priority_and_type_from_extend_attributes() -> None:

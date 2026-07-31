@@ -19,6 +19,8 @@ from shared.config import (
 )
 from shared.github_app import GitHubAppCredentials, load_github_app_credentials_from_env
 
+from .filters import DEFAULT_SKIP_ISSUE_TYPES
+
 DEFAULT_BOT3_ENV_FILES = (
     "/opt/prowx-deploy/bot3.env",
     "/root/bot3.env",
@@ -46,6 +48,8 @@ class Bot3Config:
     github_webhook_secret: str = ""
     ignore_github_actors: frozenset[str] = frozenset()
     github_app_bot_login: str = ""
+    # GitCode issue_type titles that must not be created on GitHub.
+    skip_issue_types: frozenset[str] = DEFAULT_SKIP_ISSUE_TYPES
 
 
 def _resolve_gitcode_token() -> str:
@@ -158,6 +162,14 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
 
     data_dir = _resolve_data_dir()
 
+    skip_raw = os.getenv("BOT3_SKIP_ISSUE_TYPES")
+    if skip_raw is None:
+        skip_issue_types = DEFAULT_SKIP_ISSUE_TYPES
+    else:
+        skip_issue_types = frozenset(
+            part.strip() for part in skip_raw.split(",") if part.strip()
+        )
+
     return Bot3Config(
         github_app=github_app,
         mirror_map=mirror_map,
@@ -187,4 +199,5 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
             if actor.strip()
         ),
         github_app_bot_login=os.getenv("BOT3_GITHUB_APP_BOT_LOGIN", "").strip(),
+        skip_issue_types=skip_issue_types,
     )

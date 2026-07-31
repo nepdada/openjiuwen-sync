@@ -63,8 +63,10 @@ class FakeGitCode:
         self._comments = comments or []
         self._detail_error = detail_error
         self._comments_error = comments_error
+        self.get_issue_calls = 0
 
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+        self.get_issue_calls += 1
         if self._detail_error:
             raise self._detail_error
         return self._detail
@@ -129,6 +131,8 @@ def test_enriches_fields_from_gitcode_when_webhook_had_none(
     assert field_updates
     assert field_updates[-1]["labels"] == ["sig/jiuwenswarm", "priority/normal"]
     assert field_updates[-1]["type"] == "需求"
+    # Prefetch for skip+enrich shares one get_issue.
+    assert gitcode.get_issue_calls == 1
 
 
 def test_enriches_maps_all_gitcode_priority_codes(
@@ -259,7 +263,9 @@ def test_backfill_failure_does_not_break_issue_creation(
     )
     processor = IssueSyncProcessor(cfg, StateStore(tmp_path / "state.json"), gh, gitcode)
 
-    assert processor.process(opened_event()) == "created"
+    # Webhook already carries a non-skip type, so a detail-fetch failure must
+    # not block create (unlike the no-type fail-closed path).
+    assert processor.process(opened_event(issue_type="需求")) == "created"
     assert len(gh.created) == 1
     assert gh.comments == []
 
