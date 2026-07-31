@@ -17,7 +17,8 @@ from shared.config import MirrorMap, MirrorTarget
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def _config(tmp_path) -> Bot0Config:
+def _config(tmp_path, *, poll_merged_max_age_seconds: int = 0) -> Bot0Config:
+    """Default max_age=0 disables age filter so fixture timestamps stay valid."""
     mirror = MirrorMap(
         entries={
             "openJiuwen-ai/test-sync": MirrorTarget(
@@ -48,6 +49,7 @@ def _config(tmp_path) -> Bot0Config:
         github_pr_merge_method="merge",
         poll_interval_seconds=60,
         poll_merged_limit=50,
+        poll_merged_max_age_seconds=poll_merged_max_age_seconds,
         export_gitcode_native_pr=False,
         native_pr_branch_prefix="gitcode-mr-",
         native_pr_merge_method="merge",
@@ -157,6 +159,25 @@ def test_scanner_skips_already_processed(tmp_path) -> None:
     )
     store.save()
 
+    mock_client = MagicMock()
+    mock_client.pulls.list.return_value = [payload["object_attributes"]]
+
+    scanner = GitCodeMergeScanner(
+        config,
+        client_factory=lambda _target: mock_client,
+    )
+    results = scanner.scan(handler, store)
+
+    assert results == []
+
+
+def test_scanner_skips_stale_merged_mr(tmp_path) -> None:
+    config = _config(tmp_path, poll_merged_max_age_seconds=86400)
+    store = StateStore(config.state_file)
+    handler = MergeEventHandler(config, store)
+
+    payload = json.loads((FIXTURES / "merge_request_merged.json").read_text())
+    # Fixture merged_at is 2026-06-16 — older than 24h relative to "now".
     mock_client = MagicMock()
     mock_client.pulls.list.return_value = [payload["object_attributes"]]
 

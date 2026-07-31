@@ -9,7 +9,7 @@ from gitcode_api._exceptions import GitCodeAPIError
 
 from bot0_gitcode_sync.config import Bot0Config
 from bot0_gitcode_sync.handler import MergeEventHandler
-from bot0_gitcode_sync.models.events import merge_event_from_pull
+from bot0_gitcode_sync.models.events import is_pull_merged_within, merge_event_from_pull
 from bot0_gitcode_sync.models.result import SyncResult
 from bot0_gitcode_sync.repo_queue import run_repo_merge
 from bot0_gitcode_sync.state import StateStore
@@ -81,6 +81,16 @@ class GitCodeMergeScanner:
         log("bot0", f"gitcode scan {target.full_name}: {len(pulls)} merged MR(s)")
 
         for pull in pulls:
+            if not is_pull_merged_within(
+                pull,
+                max_age_seconds=self._config.poll_merged_max_age_seconds,
+            ):
+                log(
+                    "bot0",
+                    f"gitcode scan skip stale merged MR in {target.full_name} "
+                    f"(max_age={self._config.poll_merged_max_age_seconds}s)",
+                )
+                continue
             try:
                 event = merge_event_from_pull(
                     pull,

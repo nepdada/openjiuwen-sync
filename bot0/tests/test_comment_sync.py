@@ -60,6 +60,7 @@ def bot0_test_config(tmp_path, **overrides: object) -> Bot0Config:
         github_pr_merge_method="merge",
         poll_interval_seconds=60,
         poll_merged_limit=50,
+        poll_merged_max_age_seconds=86400,
         export_gitcode_native_pr=True,
         native_pr_branch_prefix="gitcode-mr-",
         native_pr_merge_method="merge",

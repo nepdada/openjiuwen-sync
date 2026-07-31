@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from shared.utils.sha import normalize_sha
@@ -135,33 +136,37 @@ def _source_branch_from_attrs(attrs: dict[str, Any]) -> str:
 
 
 def _is_merged_event(payload: dict[str, Any]) -> bool:
-    object_kind = str(payload.get("object_kind") or payload.get("event_type") or "").lower()
-    if object_kind in {"merge_request", "pull_request"}:
-        attrs = payload.get("object_attributes") or payload.get("pull_request") or {}
-        action = str(attrs.get("action") or payload.get("action") or "").lower()
-        state = str(attrs.get("state") or "").lower()
-        merged = attrs.get("merged")
-        if action in {"merge", "merged"}:
-            return True
-        if state == "merged":
-            return True
-        if merged is True:
-            return True
-        if action == "close" and state == "merged":
-            return True
-        if action == "closed" and attrs.get("merged_at"):
-            return True
-        return False
+    """True only for real merge transitions — not updates on already-merged MRs.
 
-    action = str(payload.get("action") or "").lower()
+    GitCode may re-deliver MR webhooks (link issues, edit description, labels)
+    with ``state=merged``. Those must not re-run branch sync / native export.
+    Accept explicit merge actions, or close/closed when the MR is already marked
+    merged (some platforms encode squash/merge that way).
+    """
+    object_kind = str(payload.get("object_kind") or payload.get("event_type") or "").lower()
+    attrs: dict[str, Any]
+    if object_kind in {"merge_request", "pull_request"}:
+        raw_attrs = payload.get("object_attributes") or payload.get("pull_request") or {}
+        attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+        action = str(attrs.get("action") or payload.get("action") or "").lower()
+    else:
+        action = str(payload.get("action") or "").lower()
+        raw_attrs = (
+            payload.get("object_attributes")
+            or payload.get("merge_request")
+            or payload.get("pull_request")
+            or {}
+        )
+        attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+
     if action in {"merge", "merged"}:
         return True
 
-    attrs = payload.get("object_attributes") or payload.get("merge_request") or {}
-    if attrs:
+    if action in {"close", "closed"}:
         state = str(attrs.get("state") or "").lower()
-        if state == "merged":
+        if state == "merged" or attrs.get("merged") is True or attrs.get("merged_at"):
             return True
+
     return False
 
 
@@ -185,6 +190,48 @@ def is_merged_pull(pull: object) -> bool:
         return True
     state = str(_pull_field(pull, "state", default="") or "").strip().lower()
     return state in {"merged", "merge"}
+
+
+def pull_merged_age_seconds(pull: object, *, now: Optional[datetime] = None) -> Optional[float]:
+    """Seconds since ``merged_at``, or None when missing / unparseable."""
+    raw = _pull_field(pull, "merged_at")
+    if raw is None or raw == "":
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    # GitCode uses "+08:00"; webhook fixtures use "Z".
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        merged_at = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if merged_at.tzinfo is None:
+        merged_at = merged_at.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    return max(0.0, (current - merged_at.astimezone(timezone.utc)).total_seconds())
+
+
+def is_pull_merged_within(
+    pull: object,
+    *,
+    max_age_seconds: int,
+    now: Optional[datetime] = None,
+) -> bool:
+    """True when the pull looks merged and ``merged_at`` is within ``max_age_seconds``.
+
+    ``max_age_seconds <= 0`` disables the age check (any merged pull passes).
+    Missing ``merged_at`` fails closed for poll safety.
+    """
+    if not is_merged_pull(pull):
+        return False
+    if max_age_seconds <= 0:
+        return True
+    age = pull_merged_age_seconds(pull, now=now)
+    if age is None:
+        return False
+    return age <= float(max_age_seconds)
 
 
 def _mr_lookup_numbers_from_pull(pull: object) -> tuple[int, ...]:

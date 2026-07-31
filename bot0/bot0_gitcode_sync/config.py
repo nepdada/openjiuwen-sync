@@ -57,6 +57,7 @@ class Bot0Config:
     github_pr_merge_method: str
     poll_interval_seconds: int
     poll_merged_limit: int
+    poll_merged_max_age_seconds: int
     export_gitcode_native_pr: bool
     native_pr_branch_prefix: str
     native_pr_merge_method: str
@@ -289,6 +290,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot0Config:
         github_pr_merge_method=os.getenv("BOT0_GITHUB_PR_MERGE_METHOD", "merge").strip() or "merge",
         poll_interval_seconds=int(os.getenv("BOT0_POLL_INTERVAL_SECONDS", "60")),
         poll_merged_limit=int(os.getenv("BOT0_POLL_MERGED_LIMIT", "50")),
+        poll_merged_max_age_seconds=int(os.getenv("BOT0_POLL_MERGED_MAX_AGE_SECONDS", "86400")),
         export_gitcode_native_pr=_env_bool("BOT0_EXPORT_GITCODE_NATIVE_PR", False),
         native_pr_branch_prefix=os.getenv("BOT0_NATIVE_PR_BRANCH_PREFIX", "gitcode-mr-").strip()
         or "gitcode-mr-",
