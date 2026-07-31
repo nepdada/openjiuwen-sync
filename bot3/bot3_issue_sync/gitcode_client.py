@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 import httpx
 
-from shared.logging.console import log
+from .logutil import log
 from shared.retry import retry_call
 
 GITCODE_API_BASE = "https://api.gitcode.com/api/v5"
@@ -196,7 +196,17 @@ class GitCodeIssuesClient:
             raise ValueError("update_issue requires at least one field")
         return result
 
-    def list_issue_types(self, repo: str) -> list[tuple[int, str]]:
+    def invalidate_issue_type_cache(self, repo: str | None = None) -> None:
+        """Drop cached type catalog (process-lifetime; new UI types otherwise stick)."""
+        if repo is None:
+            self._issue_type_cache.clear()
+            return
+        owner, repo_name = self._split_repo(repo)
+        self._issue_type_cache.pop(f"{owner}/{repo_name}", None)
+
+    def list_issue_types(
+        self, repo: str, *, force_refresh: bool = False
+    ) -> list[tuple[int, str]]:
         """Return ``[(type_id, title), ...]`` available for this repository.
 
         Merges:
@@ -206,12 +216,17 @@ class GitCodeIssuesClient:
            ``Experience-Feedback``).
         2. Types observed on existing repo issues (always useful as a fallback
            when catalog endpoints 404).
+
+        Note: GitCode's OpenAPI catalogs are often incomplete relative to the
+        issue-type dropdown in the UI. Callers that need to *set* a type should
+        still attempt write-by-name when this list misses.
         """
         owner, repo_name = self._split_repo(repo)
         cache_key = f"{owner}/{repo_name}"
-        cached = self._issue_type_cache.get(cache_key)
-        if cached is not None:
-            return list(cached)
+        if not force_refresh:
+            cached = self._issue_type_cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
 
         catalog: list[tuple[int, str]] = []
 
@@ -256,13 +271,13 @@ class GitCodeIssuesClient:
         return list(catalog)
 
     def resolve_issue_category(
-        self, repo: str, name: str
+        self, repo: str, name: str, *, force_refresh: bool = False
     ) -> tuple[int, str] | None:
         """Map a type title to ``(type_id, canonical_title)`` on this repo."""
         text = name.strip()
         if not text:
             return None
-        catalog = self.list_issue_types(repo)
+        catalog = self.list_issue_types(repo, force_refresh=force_refresh)
         if text.isdigit():
             type_id = int(text)
             for cid, title in catalog:
@@ -303,21 +318,35 @@ class GitCodeIssuesClient:
 
         canonical: str | None = None
         type_id: int | None = None
+        catalog_miss = False
         if issue_category is not None and str(issue_category).strip():
-            resolved = self.resolve_issue_category(repo, str(issue_category))
+            requested = str(issue_category).strip()
+            resolved = self.resolve_issue_category(repo, requested)
             if resolved is None:
-                known = [title for _, title in self.list_issue_types(repo)]
-                raise LookupError(
-                    f"no GitCode issue type matching {issue_category!r} on "
-                    f"{repo}; known={known!r}. Create a same-named type on "
-                    f"GitCode (or rename the GitHub type) to enable sync."
+                # Types created after boot (or missing from incomplete OpenAPI
+                # catalogs) stay invisible forever without a refresh.
+                resolved = self.resolve_issue_category(
+                    repo, requested, force_refresh=True
                 )
-            type_id, canonical = resolved
-            log(
-                "bot3",
-                f"resolved GitCode issue type {issue_category!r} -> "
-                f"id={type_id} title={canonical!r} on {repo}",
-            )
+            if resolved is None:
+                catalog_miss = True
+                canonical = requested
+                log(
+                    "bot3",
+                    f"GitCode issue type {requested!r} not in API catalog on "
+                    f"{repo} (known="
+                    f"{[title for _, title in self.list_issue_types(repo)]!r}); "
+                    f"trying web-api change_type by name",
+                    verbose=True,
+                )
+            else:
+                type_id, canonical = resolved
+                log(
+                    "bot3",
+                    f"resolved GitCode issue type {requested!r} -> "
+                    f"id={type_id} title={canonical!r} on {repo}",
+                    verbose=True,
+                )
 
         detail = self.get_issue(repo, number)
         project_id = _positive_int((detail.get("repository") or {}).get("id"))
@@ -338,11 +367,26 @@ class GitCodeIssuesClient:
                 log(
                     "bot3",
                     f"GitCode issue type already {current!r} on {repo}#{number}; skip",
+                    verbose=True,
                 )
             else:
-                result = self._change_issue_type(
-                    repo, number, project_id=project_id, type_name=canonical
-                )
+                try:
+                    result = self._change_issue_type(
+                        repo, number, project_id=project_id, type_name=canonical
+                    )
+                except Exception as exc:
+                    if catalog_miss:
+                        known = [title for _, title in self.list_issue_types(repo)]
+                        raise LookupError(
+                            f"no GitCode issue type matching {canonical!r} on "
+                            f"{repo}; known={known!r}. Create a same-named type "
+                            f"on GitCode (or rename the GitHub type) to enable "
+                            f"sync. write-by-name failed: {exc}"
+                        ) from exc
+                    raise
+                if catalog_miss:
+                    # Successful write — remember the title for later resolves.
+                    self.invalidate_issue_type_cache(repo)
         if issue_priority is not None and str(issue_priority).strip() != "":
             try:
                 self._change_issue_priority(
@@ -356,6 +400,7 @@ class GitCodeIssuesClient:
                 log(
                     "bot3",
                     f"issue priority update skipped {repo}#{number}: {exc}",
+                    verbose=True,
                 )
         return result if isinstance(result, dict) else {}
 
@@ -392,6 +437,7 @@ class GitCodeIssuesClient:
                     "bot3",
                     f"GitCode issue type already {type_name!r} on "
                     f"{repo}#{number} (api no-op)",
+                    verbose=True,
                 )
                 return self.get_issue(repo, number)
             raise
@@ -411,6 +457,7 @@ class GitCodeIssuesClient:
             "bot3",
             f"set GitCode issue type {repo}#{number} -> {actual!r} "
             f"via web-api change_type",
+            verbose=True,
         )
         return verified
 
@@ -435,6 +482,7 @@ class GitCodeIssuesClient:
             log(
                 "bot3",
                 f"GitCode issue priority already {current!r} on {repo}#{number}; skip",
+                verbose=True,
             )
             return
 
@@ -449,6 +497,7 @@ class GitCodeIssuesClient:
             "bot3",
             f"set GitCode issue priority {repo}#{number} -> {target!r} "
             f"via web-api change_priority",
+            verbose=True,
         )
 
     def _load_web_auth_store(self) -> None:

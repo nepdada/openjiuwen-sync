@@ -9,17 +9,42 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Optional, TypeVar
+from typing import TYPE_CHECKING, Iterator, Optional, TypeVar
+
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
 
 MAX_PROCESSED_DELIVERIES = 2000
+DEFAULT_PENDING_WEBHOOK_MAX = 5000
 
 T = TypeVar("T")
+
+_STATE_STORE_GUARD = threading.Lock()
+_STATE_STORES: dict[str, "StateStore"] = {}
 
 
 class StateCorruptedError(Exception):
     """Raised when the state file exists but cannot be parsed."""
+
+
+@dataclass
+class PendingWebhook:
+    """Durable webhook acceptance record (Phase 1)."""
+
+    pending_id: str
+    source: str  # gitcode | github
+    lane_key: str
+    delivery_id: str = ""
+    payload: dict = field(default_factory=dict)
+    headers: dict = field(default_factory=dict)
+    created_at: str = ""
+    attempts: int = 0
+    # pending = accepted not done; scheduled = in memory queue; done = finished
+    status: str = "pending"
+    # ISO-8601 UTC; empty means eligible immediately.
+    next_retry_at: str = ""
 
 
 @dataclass
@@ -36,6 +61,10 @@ class IssueMapping:
     body_hash: str = ""
     last_write_source: str = ""
     last_write_at: str = ""
+    # Fingerprint of labels/priority/type last written by reverse sync; used to
+    # suppress GitCode→GitHub field echoes of our own reverse writes.
+    field_hash: str = ""
+    field_write_at: str = ""
     # Sticky: set from webhook when issue becomes security/confidential; cleared
     # when webhook shows a non-security type or explicit non-hole. While True,
     # content/comment sync is halted (type + close/reopen still sync).
@@ -66,6 +95,7 @@ class _Bot3State:
     comments: dict[str, CommentMapping] = field(default_factory=dict)
     github_comment_index: dict[str, str] = field(default_factory=dict)
     processed_deliveries: list[str] = field(default_factory=list)
+    pending_webhooks: dict[str, PendingWebhook] = field(default_factory=dict)
 
 
 def issue_key(gitcode_repo: str, number: int) -> str:
@@ -125,7 +155,13 @@ def _prefer_newer(disk_item: T, memory_item: T) -> T:
     return memory_item if memory_updated >= disk_updated else disk_item
 
 
-def _merge_states(disk: _Bot3State, memory: _Bot3State, *, deleted_comments: set[str]) -> _Bot3State:
+def _merge_states(
+    disk: _Bot3State,
+    memory: _Bot3State,
+    *,
+    deleted_comments: set[str],
+    deleted_pendings: set[str] | None = None,
+) -> _Bot3State:
     """Union disk + in-memory mutations for cross-process save safety."""
     issues = dict(disk.issues)
     for key, mapping in memory.issues.items():
@@ -154,18 +190,115 @@ def _merge_states(disk: _Bot3State, memory: _Bot3State, *, deleted_comments: set
         issues=issues,
         comments=comments,
         processed_deliveries=deliveries,
+        pending_webhooks=_merge_pending(
+            disk.pending_webhooks,
+            memory.pending_webhooks,
+            deleted_pendings=deleted_pendings or set(),
+        ),
     )
     _rebuild_indexes(merged)
     return merged
 
 
+def _pending_retry_at(item: PendingWebhook) -> str:
+    return str(item.next_retry_at or "")
+
+
+def _prefer_pending(disk_item: PendingWebhook, memory_item: PendingWebhook) -> PendingWebhook:
+    """Pick the fresher pending row when both sides have the same id."""
+    if memory_item.attempts != disk_item.attempts:
+        return (
+            memory_item
+            if memory_item.attempts > disk_item.attempts
+            else disk_item
+        )
+    if memory_item.status == "scheduled" and disk_item.status != "scheduled":
+        return memory_item
+    if disk_item.status == "scheduled" and memory_item.status != "scheduled":
+        return disk_item
+    # Later backoff window usually means a newer requeue.
+    if _pending_retry_at(memory_item) >= _pending_retry_at(disk_item):
+        return memory_item
+    return disk_item
+
+
+def _merge_pending(
+    disk: dict[str, PendingWebhook],
+    memory: dict[str, PendingWebhook],
+    *,
+    deleted_pendings: set[str],
+) -> dict[str, PendingWebhook]:
+    out = dict(disk)
+    for key, item in memory.items():
+        existing = out.get(key)
+        if existing is None:
+            out[key] = item
+            continue
+        out[key] = _prefer_pending(existing, item)
+    for key in deleted_pendings:
+        out.pop(key, None)
+    return {k: v for k, v in out.items() if v.status != "done"}
+
+
 class StateStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        reload_on_save: bool = True,
+        pretty_json: bool = False,
+        pending_webhook_max: int = DEFAULT_PENDING_WEBHOOK_MAX,
+    ) -> None:
         self._path = path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._lock_path = path.with_suffix(path.suffix + ".lock")
         self._deleted_comments: set[str] = set()
+        self._deleted_pendings: set[str] = set()
+        self._reload_on_save = bool(reload_on_save)
+        self._pretty_json = bool(pretty_json)
+        self._pending_webhook_max = max(1, int(pending_webhook_max))
+        self._dirty = False
+        self._loaded_mtime: float | None = None
         self._state = self._load_unlocked()
+        self._refresh_mtime_unlocked()
+
+    def owns_pending(
+        self,
+        item: PendingWebhook,
+        *,
+        mirror_map: "MirrorMap | None" = None,
+    ) -> bool:
+        """True when this process should execute the pending (via mirror map)."""
+        from .pending_owner import is_local_pending
+
+        return is_local_pending(item, mirror_map=mirror_map)
+
+    def _refresh_mtime_unlocked(self) -> None:
+        try:
+            self._loaded_mtime = self._path.stat().st_mtime if self._path.is_file() else None
+        except OSError:
+            self._loaded_mtime = None
+
+    def _mtime_changed_unlocked(self) -> bool:
+        try:
+            if not self._path.is_file():
+                return self._loaded_mtime is not None
+            return self._path.stat().st_mtime != self._loaded_mtime
+        except OSError:
+            return False
+
+    def _sync_from_disk_if_stale_unlocked(self) -> None:
+        """Reload+merge when another process (e.g. studio/prod peer) wrote the file."""
+        if not self._mtime_changed_unlocked():
+            return
+        disk = self._load_unlocked()
+        self._state = _merge_states(
+            disk,
+            self._state,
+            deleted_comments=self._deleted_comments,
+            deleted_pendings=self._deleted_pendings,
+        )
+        self._refresh_mtime_unlocked()
 
     @contextmanager
     def _exclusive(self) -> Iterator[None]:
@@ -218,6 +351,30 @@ class StateStore:
         github_issue_index = dict(raw.get("github_issue_index") or {})
         processed_deliveries = list(raw.get("processed_deliveries") or [])
         github_comment_index = dict(raw.get("github_comment_index") or {})
+        pending_webhooks: dict[str, PendingWebhook] = {}
+        for key, value in (raw.get("pending_webhooks") or {}).items():
+            if not isinstance(value, dict):
+                continue
+            try:
+                pending_webhooks[str(key)] = PendingWebhook(
+                    pending_id=str(value.get("pending_id") or key),
+                    source=str(value.get("source") or ""),
+                    lane_key=str(value.get("lane_key") or ""),
+                    delivery_id=str(value.get("delivery_id") or ""),
+                    payload=dict(value.get("payload") or {})
+                    if isinstance(value.get("payload"), dict)
+                    else {},
+                    headers={
+                        str(hk): str(hv)
+                        for hk, hv in dict(value.get("headers") or {}).items()
+                    },
+                    created_at=str(value.get("created_at") or ""),
+                    attempts=int(value.get("attempts") or 0),
+                    status=str(value.get("status") or "pending"),
+                    next_retry_at=str(value.get("next_retry_at") or ""),
+                )
+            except (TypeError, ValueError):
+                continue
         state = _Bot3State(
             issues=issues,
             issue_id_index=issue_id_index,
@@ -225,6 +382,9 @@ class StateStore:
             comments=comments,
             github_comment_index=github_comment_index,
             processed_deliveries=processed_deliveries,
+            pending_webhooks={
+                k: v for k, v in pending_webhooks.items() if v.status != "done"
+            },
         )
         _rebuild_indexes(state)
         return state
@@ -242,14 +402,22 @@ class StateStore:
             },
             "github_comment_index": dict(state.github_comment_index),
             "processed_deliveries": list(state.processed_deliveries),
+            "pending_webhooks": {
+                key: asdict(item) for key, item in state.pending_webhooks.items()
+                if item.status != "done"
+            },
         }
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{self._path.name}.", suffix=".tmp", dir=self._path.parent
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
-                json.dump(payload, tmp_file, indent=2, ensure_ascii=False)
+                if self._pretty_json:
+                    json.dump(payload, tmp_file, indent=2, ensure_ascii=False)
+                else:
+                    json.dump(payload, tmp_file, separators=(",", ":"), ensure_ascii=False)
             os.replace(tmp_name, self._path)
+            self._refresh_mtime_unlocked()
         except BaseException:
             try:
                 os.unlink(tmp_name)
@@ -259,15 +427,32 @@ class StateStore:
 
     def save(self) -> None:
         with self._exclusive():
-            disk = self._load_unlocked()
-            self._state = _merge_states(
-                disk, self._state, deleted_comments=self._deleted_comments
-            )
+            if self._reload_on_save or self._mtime_changed_unlocked():
+                disk = self._load_unlocked()
+                self._state = _merge_states(
+                    disk,
+                    self._state,
+                    deleted_comments=self._deleted_comments,
+                    deleted_pendings=self._deleted_pendings,
+                )
             self._deleted_comments.clear()
+            self._deleted_pendings.clear()
             self._write_unlocked(self._state)
+            self._dirty = False
+
+    def mark_dirty(self) -> None:
+        with self._lock:
+            self._dirty = True
+
+    def save_if_dirty(self) -> None:
+        with self._lock:
+            dirty = self._dirty
+        if dirty:
+            self.save()
 
     def get_issue(self, gitcode_repo: str, number: int) -> Optional[IssueMapping]:
         with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
             return self._state.issues.get(issue_key(gitcode_repo, number))
 
     def put_issue(self, mapping: IssueMapping) -> None:
@@ -288,20 +473,18 @@ class StateStore:
                     mapping.github_repo, mapping.github_issue_number
                 )
                 self._state.github_issue_index[gh_key] = key
+            self._dirty = True
 
     def get_issue_by_github(
         self, github_repo: str, github_issue_number: int
     ) -> Optional[IssueMapping]:
-        with self._exclusive():
-            disk = self._load_unlocked()
-            view = _merge_states(
-                disk, self._state, deleted_comments=self._deleted_comments
-            )
+        with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
             gh_key = github_issue_index_key(github_repo, github_issue_number)
-            primary_key = view.github_issue_index.get(gh_key)
+            primary_key = self._state.github_issue_index.get(gh_key)
             if primary_key is None:
                 return None
-            return view.issues.get(primary_key)
+            return self._state.issues.get(primary_key)
 
     def set_issue_sync_meta(
         self,
@@ -311,6 +494,7 @@ class StateStore:
         body_hash: str,
         last_write_source: str,
         last_write_at: str,
+        field_hash: str | None = None,
     ) -> None:
         with self._lock:
             mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
@@ -319,26 +503,48 @@ class StateStore:
             mapping.body_hash = body_hash
             mapping.last_write_source = last_write_source
             mapping.last_write_at = last_write_at
+            if field_hash is not None:
+                mapping.field_hash = field_hash
+                mapping.field_write_at = _utc_now()
             mapping.updated_at = _utc_now()
+            self._dirty = True
+
+    def set_issue_field_hash(
+        self,
+        gitcode_repo: str,
+        gitcode_issue_number: int,
+        field_hash: str,
+        *,
+        touch_reverse_write: bool = False,
+    ) -> None:
+        with self._lock:
+            mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
+            if mapping is None:
+                return
+            mapping.field_hash = field_hash
+            if touch_reverse_write:
+                # Do not flip last_write_source (field-only reverse must keep
+                # body-echo semantics). Stamp field_write_at for storm window.
+                mapping.field_write_at = _utc_now()
+            mapping.updated_at = _utc_now()
+            self._dirty = True
 
     def get_issue_by_id(
         self, gitcode_repo: str, issue_id: str
     ) -> Optional[IssueMapping]:
-        with self._exclusive():
-            disk = self._load_unlocked()
-            view = _merge_states(
-                disk, self._state, deleted_comments=self._deleted_comments
-            )
+        with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
             index_key = _issue_id_index_key(gitcode_repo, issue_id)
-            primary_key = view.issue_id_index.get(index_key)
+            primary_key = self._state.issue_id_index.get(index_key)
             if primary_key is None:
                 return None
-            return view.issues.get(primary_key)
+            return self._state.issues.get(primary_key)
 
     def get_comment(
         self, gitcode_repo: str, issue_number: int, comment_id: str
     ) -> Optional[CommentMapping]:
         with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
             return self._state.comments.get(
                 comment_key(gitcode_repo, issue_number, comment_id)
             )
@@ -376,20 +582,18 @@ class StateStore:
                     mapping.github_repo, mapping.github_comment_id
                 )
                 self._state.github_comment_index[gh_key] = key
+            self._dirty = True
 
     def get_comment_by_github(
         self, github_repo: str, github_comment_id: int
     ) -> Optional[CommentMapping]:
-        with self._exclusive():
-            disk = self._load_unlocked()
-            view = _merge_states(
-                disk, self._state, deleted_comments=self._deleted_comments
-            )
+        with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
             gh_key = github_comment_index_key(github_repo, github_comment_id)
-            primary_key = view.github_comment_index.get(gh_key)
+            primary_key = self._state.github_comment_index.get(gh_key)
             if primary_key is None:
                 return None
-            return view.comments.get(primary_key)
+            return self._state.comments.get(primary_key)
 
     def delete_comment(
         self, gitcode_repo: str, issue_number: int, comment_id: str
@@ -406,6 +610,7 @@ class StateStore:
                 )
                 if self._state.github_comment_index.get(gh_key) == key:
                     del self._state.github_comment_index[gh_key]
+            self._dirty = True
 
     def set_comment_sync_meta(
         self,
@@ -427,6 +632,7 @@ class StateStore:
             mapping.last_write_source = last_write_source
             mapping.last_write_at = last_write_at
             mapping.updated_at = _utc_now()
+            self._dirty = True
 
     def mark_delivery(self, delivery_id: str) -> None:
         with self._lock:
@@ -439,13 +645,155 @@ class StateStore:
             overflow = len(deliveries) - MAX_PROCESSED_DELIVERIES
             if overflow > 0:
                 del deliveries[:overflow]
+            self._dirty = True
 
     def seen_delivery(self, delivery_id: str) -> bool:
-        with self._exclusive():
+        with self._lock:
             if not delivery_id:
                 return False
-            disk = self._load_unlocked()
-            view = _merge_states(
-                disk, self._state, deleted_comments=self._deleted_comments
-            )
-            return delivery_id in view.processed_deliveries
+            self._sync_from_disk_if_stale_unlocked()
+            return delivery_id in self._state.processed_deliveries
+
+    def pending_count(
+        self,
+        *,
+        local_only: bool = False,
+        mirror_map: "MirrorMap | None" = None,
+    ) -> int:
+        return len(
+            self.list_open_pendings(local_only=local_only, mirror_map=mirror_map)
+        )
+
+    def pending_is_full(self, *, mirror_map: "MirrorMap | None" = None) -> bool:
+        """True when this instance's local pending budget is exhausted.
+
+        On a shared PVC, only count pendings whose repo is in ``mirror_map`` so
+        peer backlog cannot 503 an idle environment.
+        """
+        return (
+            self.pending_count(local_only=True, mirror_map=mirror_map)
+            >= self._pending_webhook_max
+        )
+
+    def add_pending_webhook(self, item: PendingWebhook) -> None:
+        with self._lock:
+            if not item.created_at:
+                item.created_at = _utc_now()
+            self._state.pending_webhooks[item.pending_id] = item
+            self._dirty = True
+
+    def get_pending_webhook(self, pending_id: str) -> Optional[PendingWebhook]:
+        with self._lock:
+            return self._state.pending_webhooks.get(pending_id)
+
+    def list_open_pendings(
+        self,
+        *,
+        local_only: bool = False,
+        mirror_map: "MirrorMap | None" = None,
+    ) -> list[PendingWebhook]:
+        with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
+            items = [
+                item
+                for item in self._state.pending_webhooks.values()
+                if item.status in {"pending", "scheduled"}
+            ]
+            if local_only:
+                items = [
+                    item
+                    for item in items
+                    if self.owns_pending(item, mirror_map=mirror_map)
+                ]
+            return items
+
+    def mark_pending_scheduled(self, pending_id: str) -> None:
+        with self._lock:
+            item = self._state.pending_webhooks.get(pending_id)
+            if item is None:
+                return
+            item.status = "scheduled"
+            item.next_retry_at = ""
+            self._dirty = True
+
+    def mark_pending_done(self, pending_id: str) -> None:
+        with self._lock:
+            item = self._state.pending_webhooks.pop(pending_id, None)
+            if item is not None:
+                self._deleted_pendings.add(pending_id)
+                self._dirty = True
+            elif pending_id:
+                # Memory already dropped it; still tombstone so merge-on-save
+                # does not resurrect the durable copy from disk.
+                self._deleted_pendings.add(pending_id)
+                self._dirty = True
+
+    def bump_pending_attempt(self, pending_id: str) -> None:
+        with self._lock:
+            item = self._state.pending_webhooks.get(pending_id)
+            if item is None:
+                return
+            item.attempts += 1
+            self._dirty = True
+
+    def pending_is_ready(
+        self, item: PendingWebhook, *, now: datetime | None = None
+    ) -> bool:
+        """True when status is open and any backoff window has elapsed."""
+        if item.status not in {"pending", "scheduled"}:
+            return False
+        raw = (item.next_retry_at or "").strip()
+        if not raw:
+            return True
+        try:
+            retry_at = datetime.fromisoformat(raw)
+        except ValueError:
+            return True
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        current = now or datetime.now(timezone.utc)
+        return current >= retry_at
+
+    def requeue_pending(
+        self, pending_id: str, *, delay_seconds: float = 0.0
+    ) -> None:
+        with self._lock:
+            item = self._state.pending_webhooks.get(pending_id)
+            if item is None:
+                return
+            item.status = "pending"
+            delay = max(0.0, float(delay_seconds))
+            if delay > 0:
+                item.next_retry_at = (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay)
+                ).isoformat()
+            else:
+                item.next_retry_at = ""
+            self._dirty = True
+
+
+def get_state_store(
+    path: Path,
+    *,
+    reload_on_save: bool = True,
+    pretty_json: bool = False,
+    pending_webhook_max: int = DEFAULT_PENDING_WEBHOOK_MAX,
+) -> StateStore:
+    key = str(path.resolve())
+    with _STATE_STORE_GUARD:
+        existing = _STATE_STORES.get(key)
+        if existing is not None:
+            return existing
+        store = StateStore(
+            path,
+            reload_on_save=reload_on_save,
+            pretty_json=pretty_json,
+            pending_webhook_max=pending_webhook_max,
+        )
+        _STATE_STORES[key] = store
+        return store
+
+
+def reset_state_stores() -> None:
+    with _STATE_STORE_GUARD:
+        _STATE_STORES.clear()

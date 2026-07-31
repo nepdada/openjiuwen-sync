@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 PRIORITY_LABEL_PREFIX = "priority/"
 
 # Canonical GitHub priority label suffixes (English).
@@ -133,6 +136,27 @@ def gitcode_issue_fields_from_github(
 
     native_type = issue_type.strip() if issue_type and issue_type.strip() else None
     return gitcode_labels, native_type, priority_name
+
+
+def issue_field_fingerprint(
+    *,
+    labels: list[str] | tuple[str, ...] | None,
+    priority: str | None,
+    issue_type: str | None,
+) -> str:
+    """Stable hash of synced issue fields (both directions use this shape)."""
+    norm_labels: list[str] | None
+    if labels is None:
+        norm_labels = None
+    else:
+        norm_labels = sorted({str(item).strip() for item in labels if str(item).strip()})
+    payload = {
+        "labels": norm_labels,
+        "priority": _normalize_priority(priority),
+        "issue_type": (issue_type or "").strip() or None,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _normalize_priority(priority: str | None) -> str | None:

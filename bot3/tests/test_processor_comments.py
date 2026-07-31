@@ -349,3 +349,21 @@ def test_comment_updated_recreates_when_github_comment_404(
     assert mapping is not None
     assert mapping.github_comment_id == 100
     assert mapping.body_hash == hash_user_body(event.comment_body)
+
+
+def test_comment_defers_when_parent_type_lookup_fails(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    class FailingGitCode:
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            raise RuntimeError("gitcode unavailable")
+
+    store = StateStore(tmp_path / "state.json")
+    processor = IssueSyncProcessor(
+        cfg, store, fake_gh, gitcode_client=FailingGitCode()
+    )
+    event = comment_event(issue_type=None, delivery_id="d-comment-defer")
+    assert processor.process(event) == "deferred"
+    assert fake_gh.created_issues == []
+    assert fake_gh.created_comments == []
+    assert store.seen_delivery("d-comment-defer") is False

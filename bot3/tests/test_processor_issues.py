@@ -898,15 +898,18 @@ def test_defers_create_when_type_lookup_fails_and_webhook_has_no_type(
         def get_issue(self, repo: str, number: int) -> dict[str, Any]:
             raise RuntimeError("gitcode unavailable")
 
+    store = StateStore(tmp_path / "state.json")
     processor = IssueSyncProcessor(
         cfg,
-        StateStore(tmp_path / "state.json"),
+        store,
         fake_gh,
         gitcode_client=FailingGitCode(),
     )
 
-    assert processor.process(opened_event(issue_type=None)) == "skipped"
+    event = opened_event(issue_type=None, delivery_id="d-defer-1")
+    assert processor.process(event) == "deferred"
     assert fake_gh.created == []
+    assert store.seen_delivery("d-defer-1") is False
 
 
 def test_create_proceeds_when_lookup_fails_but_webhook_type_is_safe(

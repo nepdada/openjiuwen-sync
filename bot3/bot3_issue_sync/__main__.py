@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from shared.logging.console import log
+from .logutil import log
 
 from .config import load_config
 from .gitcode_client import GitCodeIssuesClient
@@ -13,7 +13,7 @@ from .github_client import GitHubIssuesClient
 from .processor import IssueSyncProcessor
 from .reverse_processor import ReverseIssueSyncProcessor
 from .server import start_server
-from .state import StateStore
+from .state import StateStore, get_state_store
 
 
 def _log_reconcile_todo(command: str) -> int:
@@ -31,7 +31,12 @@ def cmd_poll(_: argparse.Namespace) -> int:
 
 def cmd_serve(_: argparse.Namespace) -> int:
     config = load_config()
-    store = StateStore(config.state_file)
+    store = get_state_store(
+        config.state_file,
+        reload_on_save=config.state_reload_on_save,
+        pretty_json=config.state_pretty_json,
+        pending_webhook_max=config.pending_webhook_max,
+    )
     auth = GitHubAppAuth(config.github_app)
     client = GitHubIssuesClient(
         auth.get_token,

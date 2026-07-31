@@ -4,6 +4,8 @@ import json
 import hashlib
 import hmac
 import threading
+import time
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -11,6 +13,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from bot3_issue_sync.server import start_server
+from bot3_issue_sync.state import StateStore
 from bot3_issue_sync.webhook import (
     verify_github_signature,
     verify_gitcode_webhook_secret,
@@ -38,14 +41,21 @@ class _Processor:
 
 
 @pytest.fixture
-def running_server():
+def running_server(tmp_path: Path):
     processor = _Processor()
-    config = SimpleNamespace(host="127.0.0.1", port=0, webhook_secret="")
-    server = start_server(config, None, processor)
+    config = SimpleNamespace(
+        host="127.0.0.1",
+        port=0,
+        webhook_secret="",
+        webhook_max_concurrent=4,
+        webhook_queue_max_size=50,
+    )
+    store = StateStore(tmp_path / "state.json")
+    server = start_server(config, store, processor)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield server, processor
+        yield server, processor, store
     finally:
         server.shutdown()
         thread.join(timeout=2)
@@ -76,7 +86,7 @@ def test_verify_github_signature_requires_valid_sha256_digest() -> None:
 
 
 def test_unsupported_webhook_returns_skipped_without_processing(running_server) -> None:
-    server, processor = running_server
+    server, processor, _store = running_server
 
     status, payload = _request(
         server,
@@ -92,16 +102,17 @@ def test_unsupported_webhook_returns_skipped_without_processing(running_server) 
 
 
 def test_healthz_returns_ok(running_server) -> None:
-    server, _ = running_server
+    server, _processor, _store = running_server
 
     status, payload = _request(server, "GET", "/healthz")
 
     assert status == 200
     assert payload["ok"] is True
+    assert "webhook_max_concurrent" in payload
 
 
 def test_prefixed_health_paths_return_ok(running_server) -> None:
-    server, _ = running_server
+    server, _processor, _store = running_server
 
     for path in ("/bot3/healthz", "/bot3/health", "/studio/healthz"):
         status, payload = _request(server, "GET", path)
@@ -109,10 +120,17 @@ def test_prefixed_health_paths_return_ok(running_server) -> None:
         assert payload["ok"] is True
 
 
-def test_bad_webhook_secret_returns_unauthorized() -> None:
+def test_bad_webhook_secret_returns_unauthorized(tmp_path: Path) -> None:
     processor = _Processor()
-    config = SimpleNamespace(host="127.0.0.1", port=0, webhook_secret="shared-secret")
-    server = start_server(config, None, processor)
+    config = SimpleNamespace(
+        host="127.0.0.1",
+        port=0,
+        webhook_secret="shared-secret",
+        webhook_max_concurrent=2,
+        webhook_queue_max_size=10,
+    )
+    store = StateStore(tmp_path / "state.json")
+    server = start_server(config, store, processor)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -130,7 +148,9 @@ def test_bad_webhook_secret_returns_unauthorized() -> None:
         server.server_close()
 
 
-def test_github_webhook_verifies_signature_and_dispatches_reverse_processor() -> None:
+def test_github_webhook_verifies_signature_and_dispatches_reverse_processor(
+    tmp_path: Path,
+) -> None:
     reverse_processor = _Processor()
     secret = "github-secret"
     config = SimpleNamespace(
@@ -138,8 +158,11 @@ def test_github_webhook_verifies_signature_and_dispatches_reverse_processor() ->
         port=0,
         webhook_secret="",
         github_webhook_secret=secret,
+        webhook_max_concurrent=2,
+        webhook_queue_max_size=10,
     )
-    server = start_server(config, None, _Processor(), reverse_processor)
+    store = StateStore(tmp_path / "state.json")
+    server = start_server(config, store, _Processor(), reverse_processor)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     body = json.dumps(
@@ -180,8 +203,11 @@ def test_github_webhook_verifies_signature_and_dispatches_reverse_processor() ->
                 "X-Hub-Signature-256": signature,
             },
         )
-        assert status == 200
-        assert payload == {"ok": True, "action": "created"}
+        assert status == 202
+        assert payload["action"] == "accepted"
+        deadline = time.time() + 2
+        while time.time() < deadline and not reverse_processor.events:
+            time.sleep(0.05)
         assert reverse_processor.events[0].github_repo == "gh/repo"
         assert reverse_processor.events[0].github_issue_number == 7
     finally:

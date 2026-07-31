@@ -46,6 +46,8 @@ spec:
               value: "0.0.0.0"
             - name: BOT3_PORT
               value: "8086"
+            - name: BOT3_STATE_RELOAD_ON_SAVE
+              value: "true"
             - name: BOT3_BOT1_STATE_FILE
               value: /data/bot1/bot1-state.json
             - name: BOT3_BOT4_STATE_FILE
@@ -132,9 +134,9 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 128Mi
-            limits:
               memory: 256Mi
+            limits:
+              memory: 512Mi
       volumes:
         - name: data
           persistentVolumeClaim:

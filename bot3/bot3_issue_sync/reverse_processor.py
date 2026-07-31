@@ -6,12 +6,12 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
-from shared.logging.console import log
+from .logutil import log
 
 from .body_rewrite import BodyRewriter
 from .config import Bot3Config
 from .echo import hash_user_body, is_create_echo, is_edit_echo, normalize_user_body
-from .field_sync import gitcode_issue_fields_from_github
+from .field_sync import gitcode_issue_fields_from_github, issue_field_fingerprint
 from .github_events import (
     GitHubCommentCreated,
     GitHubCommentDeleted,
@@ -183,7 +183,6 @@ class ReverseIssueSyncProcessor:
             mapping.gitcode_issue_number,
             mapping.gitcode_comment_id,
         )
-        self._state.save()
         return self._finish(event, "deleted", "deleted GitCode comment")
 
     def _ensure_comment_parent(
@@ -264,7 +263,6 @@ class ReverseIssueSyncProcessor:
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
-        self._state.save()
         return self._finish(event, "updated", "updated GitCode comment")
 
     def _process_opened(
@@ -340,10 +338,11 @@ class ReverseIssueSyncProcessor:
             issue_type=issue_type,
             priority=priority,
         )
-        # Field-only must not touch body_hash / last_write_source. Flipping
-        # last_write_source to gitcode while body_hash still reflects the
-        # GitHub-rendered body (post link-rewrite) makes the next GitCode
-        # webhook miss edit-echo and spuriously re-PATCH the GitHub body.
+        field_hash = issue_field_fingerprint(
+            labels=labels, priority=priority, issue_type=issue_type
+        )
+        # Field-only must not rewrite body_hash. Still record field_hash + a
+        # fresh last_write_at so forward sync can suppress echo storms.
         if not field_only and user_body is not None:
             self._state.set_issue_sync_meta(
                 mapping.gitcode_repo,
@@ -351,6 +350,14 @@ class ReverseIssueSyncProcessor:
                 body_hash=hash_user_body(user_body),
                 last_write_source="gitcode",
                 last_write_at=datetime.now(timezone.utc).isoformat(),
+                field_hash=field_hash,
+            )
+        else:
+            self._state.set_issue_field_hash(
+                mapping.gitcode_repo,
+                mapping.gitcode_issue_number,
+                field_hash,
+                touch_reverse_write=True,
             )
             self._state.save()
         return self._finish(event, "updated", "updated GitCode issue")
@@ -480,6 +487,7 @@ class ReverseIssueSyncProcessor:
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
+        # Checkpoint: GitCode issue already exists; survive crash before _finish.
         self._state.save()
 
         self._gitcode_client.update_issue(
@@ -503,6 +511,15 @@ class ReverseIssueSyncProcessor:
         self._apply_type_priority_best_effort(
             gitcode_repo, gitcode_number, issue_type=issue_type, priority=priority
         )
+        self._state.set_issue_field_hash(
+            gitcode_repo,
+            gitcode_number,
+            issue_field_fingerprint(
+                labels=labels, priority=priority, issue_type=issue_type
+            ),
+            touch_reverse_write=True,
+        )
+        self._state.save()
         if (event.state or "").lower() == "closed":
             try:
                 self._gitcode_client.update_issue(
@@ -618,11 +635,12 @@ class ReverseIssueSyncProcessor:
         # state but only one maps the repository.
         if event.delivery_id and message != "unmapped GitHub repository":
             self._state.mark_delivery(event.delivery_id)
-            self._state.save()
+        self._state.save_if_dirty()
         log(
             "bot3",
             f"action={action} event={type(event).__name__} "
             f"github_repo={event.github_repo} github_issue={event.github_issue_number} "
             f"{message}",
+            verbose=action == "skipped",
         )
         return action

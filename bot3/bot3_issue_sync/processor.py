@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from shared.logging.console import log
+from .logutil import log
 
 from .body_rewrite import BodyRewriter
 from .config import Bot3Config
@@ -25,7 +25,7 @@ from .events import (
 )
 from shared.gitcode_comments.rules import denylist_block_reason
 
-from .field_sync import github_issue_fields
+from .field_sync import github_issue_fields, issue_field_fingerprint
 from .filters import is_github_pull_request_issue, is_security_issue
 from .metadata import (
     format_github_comment_body,
@@ -297,7 +297,7 @@ class IssueSyncProcessor:
             if skip == "skip":
                 return self._finish(event, "skipped", "skipped issue type")
             if skip == "defer":
-                return self._finish(event, "skipped", "issue type lookup failed")
+                return self._finish(event, "deferred", "issue type lookup failed")
             mapping = self._create_issue(
                 event,
                 github_repo,
@@ -317,7 +317,7 @@ class IssueSyncProcessor:
                 if skip == "skip":
                     return self._finish(event, "skipped", "skipped issue type")
                 if skip == "defer":
-                    return self._finish(event, "skipped", "issue type lookup failed")
+                    return self._finish(event, "deferred", "issue type lookup failed")
                 self._create_issue(
                     event,
                     github_repo,
@@ -362,7 +362,8 @@ class IssueSyncProcessor:
         resolution = resolve_github_repo(self._config.mirror_map, event.gitcode_repo)
         if resolution.status != "ok":
             return None
-        return self._ensure_parent_issue(event, resolution.github_repo)
+        mapping, _outcome = self._ensure_parent_issue(event, resolution.github_repo)
+        return mapping
 
     def _process_comment(
         self,
@@ -391,8 +392,10 @@ class IssueSyncProcessor:
         if deny_reason:
             return self._finish(event, "skipped", deny_reason)
 
-        parent = self._ensure_parent_issue(event, github_repo)
+        parent, parent_outcome = self._ensure_parent_issue(event, github_repo)
         if parent is None:
+            if parent_outcome == "deferred":
+                return self._finish(event, "deferred", "issue type lookup failed")
             return self._finish(event, "skipped", "missing parent issue mapping")
         if self._should_halt_existing_sync(event):
             return self._finish(event, "skipped", "security issue content sync halted")
@@ -428,33 +431,35 @@ class IssueSyncProcessor:
         self._state.delete_comment(
             event.gitcode_repo, event.gitcode_issue_number, event.gitcode_comment_id
         )
-        self._state.save()
         return self._finish(event, "deleted", "deleted GitHub comment")
 
     def _ensure_parent_issue(
         self,
         event: IssueCommentCreated | IssueCommentUpdated,
         github_repo: str,
-    ) -> IssueMapping | None:
+    ) -> tuple[IssueMapping | None, str]:
+        """Return ``(mapping, outcome)`` with outcome ok|deferred|skipped."""
         mapping, _, ambiguous_recovery = self._get_or_recover(event, github_repo)
         if mapping is not None:
-            return mapping
+            return mapping, "ok"
         if ambiguous_recovery:
             log(
                 "bot3",
                 f"action=skipped event={type(event).__name__} "
                 f"gitcode_repo={event.gitcode_repo} gitcode_issue="
                 f"{event.gitcode_issue_number} ambiguous parent recovery match",
+                verbose=True,
             )
-            return None
+            return None, "skipped"
         if not self._has_title(event):
             log(
                 "bot3",
                 f"action=skipped event={type(event).__name__} "
                 f"gitcode_repo={event.gitcode_repo} gitcode_issue="
                 f"{event.gitcode_issue_number} incomplete embedded parent issue",
+                verbose=True,
             )
-            return None
+            return None, "skipped"
         skip, detail, detail_loaded = self._prepare_issue_create(event)
         if skip == "skip":
             log(
@@ -462,21 +467,25 @@ class IssueSyncProcessor:
                 f"action=skipped event={type(event).__name__} "
                 f"gitcode_repo={event.gitcode_repo} gitcode_issue="
                 f"{event.gitcode_issue_number} skipped issue type",
+                verbose=True,
             )
-            return None
+            return None, "skipped"
         if skip == "defer":
             log(
                 "bot3",
-                f"action=skipped event={type(event).__name__} "
+                f"action=deferred event={type(event).__name__} "
                 f"gitcode_repo={event.gitcode_repo} gitcode_issue="
                 f"{event.gitcode_issue_number} issue type lookup failed",
             )
-            return None
-        return self._create_issue(
-            event,
-            github_repo,
-            gitcode_detail=detail,
-            gitcode_detail_loaded=detail_loaded,
+            return None, "deferred"
+        return (
+            self._create_issue(
+                event,
+                github_repo,
+                gitcode_detail=detail,
+                gitcode_detail_loaded=detail_loaded,
+            ),
+            "ok",
         )
 
     def _recover_comment(
@@ -965,6 +974,7 @@ class IssueSyncProcessor:
             f"raw_issue_type={issue_type!r} "
             f"github_labels={kwargs.get('labels')!r} "
             f"github_type={kwargs.get('type')!r}",
+            verbose=True,
         )
         if kwargs:
             try:
@@ -1066,6 +1076,7 @@ class IssueSyncProcessor:
                 "gitcode backfilled comments "
                 f"gitcode_repo={event.gitcode_repo} "
                 f"gitcode_issue={event.gitcode_issue_number} count={created}",
+                verbose=True,
             )
 
     @staticmethod
@@ -1093,9 +1104,10 @@ class IssueSyncProcessor:
         nested meta.
 
         Field-only changes (labels/priority/type) are invisible to body-hash
-        echo detection. When the body is an echo but the event carries field
-        data, still apply those fields without rewriting title/body or flipping
-        ``last_write_source`` (so subsequent pure body echoes still skip).
+        echo detection. When the body is an echo but fields match the fingerprint
+        we last wrote (or arrive inside a short reverse-write storm window),
+        skip so GitHub is not rewritten with intermediate GitCode states.
+        Human field edits after the window still sync when the fingerprint differs.
         """
         body_is_echo = is_edit_echo(
             inbound_hash=hash_user_body(event.body),
@@ -1108,6 +1120,16 @@ class IssueSyncProcessor:
                 return "skipped"
             field_kwargs = self._field_kwargs(event)
             if not field_kwargs:
+                return "skipped"
+            inbound_fp = issue_field_fingerprint(
+                labels=list(event.labels) if event.labels is not None else None,
+                priority=event.priority,
+                issue_type=event.issue_type,
+            )
+            if mapping.field_hash and inbound_fp == mapping.field_hash:
+                return "skipped"
+            if self._recent_field_write(mapping, within_seconds=60):
+                # Intermediate GitCode webhooks right after reverse create/update.
                 return "skipped"
             self._update_issue_resilient(
                 mapping.github_repo,
@@ -1132,6 +1154,20 @@ class IssueSyncProcessor:
             self._persist_mapping(mapping)
         return "updated"
 
+    @staticmethod
+    def _recent_field_write(mapping: IssueMapping, *, within_seconds: float) -> bool:
+        raw = (mapping.field_write_at or mapping.last_write_at or "").strip()
+        if not raw:
+            return False
+        try:
+            written = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        if written.tzinfo is None:
+            written = written.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - written).total_seconds()
+        return 0 <= age <= within_seconds
+
     def _update_issue_resilient(
         self, repo: str, number: int, **kwargs: Any
     ) -> None:
@@ -1154,6 +1190,7 @@ class IssueSyncProcessor:
                 "bot3",
                 f"github issue type applied={applied!r} requested={kwargs['type']!r} "
                 f"on {repo}#{number}",
+                verbose=True,
             )
 
     @staticmethod
@@ -1169,7 +1206,7 @@ class IssueSyncProcessor:
             kwargs["labels"] = labels
         if native_type is not None:
             kwargs["type"] = native_type
-        # Always log so missing issue_type is visible in ops.
+        # Field dumps are verbose-only; missing types still show on action= lines.
         log(
             "bot3",
             "fields "
@@ -1177,6 +1214,7 @@ class IssueSyncProcessor:
             f"raw_issue_type={event.issue_type!r} "
             f"github_labels={kwargs.get('labels')!r} "
             f"github_type={kwargs.get('type')!r}",
+            verbose=True,
         )
         return kwargs
 
@@ -1211,6 +1249,8 @@ class IssueSyncProcessor:
 
     def _persist_mapping(self, mapping: IssueMapping) -> None:
         self._state.put_issue(mapping)
+        # Checkpoint immediately: API may already have succeeded; survive crash
+        # before _finish (mapping + security_sync_halted must hit disk).
         self._state.save()
 
     def _persist_comment_mapping(self, mapping: CommentMapping) -> None:
@@ -1328,7 +1368,6 @@ class IssueSyncProcessor:
             last_write_source="github",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
-        self._state.save()
 
     def _set_comment_sync_meta(
         self,
@@ -1350,14 +1389,14 @@ class IssueSyncProcessor:
             last_write_source="github",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
-        self._state.save()
 
     def _finish(self, event: IssueEvent, action: str, message: str) -> str:
         # Unmapped/ambiguous must not consume the delivery id: production and
         # studio may share state while only one maps the repository.
-        if event.delivery_id and action not in {"unmapped", "ambiguous"}:
+        # Deferred (transient API failure) must stay retryable via pending.
+        if event.delivery_id and action not in {"unmapped", "ambiguous", "deferred"}:
             self._state.mark_delivery(event.delivery_id)
-            self._state.save()
+        self._state.save_if_dirty()
         log(
             "bot3",
             (
@@ -1365,5 +1404,6 @@ class IssueSyncProcessor:
                 f"gitcode_repo={event.gitcode_repo} "
                 f"gitcode_issue={event.gitcode_issue_number} {message}"
             ),
+            verbose=action == "skipped",
         )
         return action

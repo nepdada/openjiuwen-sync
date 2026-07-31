@@ -282,6 +282,8 @@ def test_update_issue_category_refreshes_web_jwt_on_401() -> None:
 
 
 def test_update_issue_category_raises_when_type_missing() -> None:
+    """Catalog miss + failed write-by-name still surfaces LookupError."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path.endswith("/issues"):
             return httpx.Response(
@@ -296,9 +298,27 @@ def test_update_issue_category_raises_when_type_missing() -> None:
                     }
                 ],
             )
+        if request.method == "GET" and "/issues/7" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 90007,
+                    "number": 7,
+                    "issue_type": "Experience-Feedback",
+                    "issue_type_detail": {
+                        "id": 10,
+                        "title": "Experience-Feedback",
+                    },
+                    "repository": {"id": 9984653},
+                },
+            )
+        if request.method == "PUT" and "change_type" in request.url.path:
+            return httpx.Response(400, json={"message": "type not found"})
         return httpx.Response(404, json={"message": "no"})
 
-    client = _client(httpx.MockTransport(handler))
+    client = GitCodeIssuesClient(
+        "tok", web_token="web-jwt", transport=httpx.MockTransport(handler), retry_attempts=1
+    )
     try:
         client.update_issue_category_priority(
             "openJiuwen/test-sync", 7, issue_category="Feature"
@@ -307,6 +327,60 @@ def test_update_issue_category_raises_when_type_missing() -> None:
     except LookupError as exc:
         assert "Feature" in str(exc)
         assert "Experience-Feedback" in str(exc)
+        assert "write-by-name failed" in str(exc)
+
+
+def test_update_issue_category_write_by_name_when_catalog_incomplete() -> None:
+    """UI may expose a type that OpenAPI catalogs omit — still PUT by name."""
+    calls: list[tuple[str, str, object]] = []
+    current_type = {"title": "Experience-Feedback", "id": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal current_type
+        body: object = None
+        if request.content:
+            ctype = request.headers.get("content-type", "")
+            if "application/json" in ctype:
+                body = json.loads(request.content)
+        calls.append((request.method, request.url.path, body))
+        if request.method == "GET" and request.url.path.endswith("/issues"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 1,
+                        "issue_type_detail": {
+                            "id": 1,
+                            "title": "Experience-Feedback",
+                        },
+                    }
+                ],
+            )
+        if request.method == "GET" and "/issues/89" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 90089,
+                    "number": 89,
+                    "issue_type": current_type["title"],
+                    "issue_type_detail": dict(current_type),
+                    "repository": {"id": 9984653},
+                },
+            )
+        if request.method == "PUT" and "change_type" in request.url.path:
+            assert body == {"new_type_name": "Competition-Feedback"}
+            current_type = {"title": "Competition-Feedback", "id": 99}
+            return httpx.Response(200, json={"action": "ok"})
+        return httpx.Response(404, json={"message": "no catalog"})
+
+    client = GitCodeIssuesClient(
+        "tok", web_token="web-jwt", transport=httpx.MockTransport(handler), retry_attempts=1
+    )
+    out = client.update_issue_category_priority(
+        "openJiuwen/test-sync", 89, issue_category="Competition-Feedback"
+    )
+    assert out["issue_type"] == "Competition-Feedback"
+    assert any("change_type" in path for _, path, _ in calls)
 
 
 def test_normalize_type_key_matches_github_and_gitcode_titles() -> None:

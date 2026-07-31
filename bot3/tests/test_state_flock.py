@@ -16,7 +16,7 @@ class _SlowSaveStore(StateStore):
 
 
 def _worker(path: str, gitcode_n: int, github_n: int, ready: Queue, go: Queue) -> None:
-    store = _SlowSaveStore(Path(path))
+    store = _SlowSaveStore(Path(path), reload_on_save=True)
     store.put_issue(
         IssueMapping(
             gitcode_repo="openJiuwen/test-sync",
@@ -33,7 +33,7 @@ def _worker(path: str, gitcode_n: int, github_n: int, ready: Queue, go: Queue) -
 
 def test_concurrent_saves_from_two_processes_preserve_both(tmp_path: Path) -> None:
     path = tmp_path / "bot3-issue-state.json"
-    StateStore(path).save()
+    StateStore(path, reload_on_save=True).save()
 
     ready: Queue = Queue()
     go: Queue = Queue()

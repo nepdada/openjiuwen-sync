@@ -52,6 +52,8 @@ spec:
               value: "0.0.0.0"
             - name: BOT3_PORT
               value: "8085"
+            - name: BOT3_STATE_RELOAD_ON_SAVE
+              value: "true"
             # GitHub App (required) — share Bot2 studio App secret / openjiuwen-ai-bot.pem
             - name: GITHUB_APP_ID
               valueFrom:
@@ -124,9 +126,9 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 128Mi
-            limits:
               memory: 256Mi
+            limits:
+              memory: 512Mi
       volumes:
         - name: data
           persistentVolumeClaim:

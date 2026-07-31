@@ -54,6 +54,15 @@ class Bot3Config:
     bot1_state_file: Optional[Path] = None
     bot4_state_file: Optional[Path] = None
     bot0_state_file: Optional[Path] = None
+    webhook_max_concurrent: int = 10
+    webhook_queue_max_size: int = 500
+    pending_webhook_max: int = 5000
+    state_reload_on_save: bool = True
+    state_pretty_json: bool = False
+    deferred_retry_base_seconds: float = 1.0
+    deferred_retry_max_seconds: float = 60.0
+    deferred_retry_max_attempts: int = 20
+    log_verbose: bool = False
 
 
 def _resolve_gitcode_token() -> str:
@@ -181,6 +190,11 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
             part.strip() for part in skip_raw.split(",") if part.strip()
         )
 
+    from .logutil import configure_log_verbose
+
+    log_verbose = parse_env_bool(os.getenv("BOT3_LOG_VERBOSE", ""), default=False)
+    configure_log_verbose(verbose=log_verbose)
+
     return Bot3Config(
         github_app=github_app,
         mirror_map=mirror_map,
@@ -214,4 +228,29 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
         bot1_state_file=_optional_state_file("BOT3_BOT1_STATE_FILE"),
         bot4_state_file=_optional_state_file("BOT3_BOT4_STATE_FILE"),
         bot0_state_file=_optional_state_file("BOT3_BOT0_STATE_FILE"),
+        webhook_max_concurrent=max(
+            1, int(os.getenv("BOT3_WEBHOOK_MAX_CONCURRENT", "10"))
+        ),
+        webhook_queue_max_size=max(
+            1, int(os.getenv("BOT3_WEBHOOK_QUEUE_MAX_SIZE", "500"))
+        ),
+        pending_webhook_max=max(
+            1, int(os.getenv("BOT3_PENDING_WEBHOOK_MAX", "5000"))
+        ),
+        state_reload_on_save=parse_env_bool(
+            os.getenv("BOT3_STATE_RELOAD_ON_SAVE", ""), default=True
+        ),
+        state_pretty_json=parse_env_bool(
+            os.getenv("BOT3_STATE_PRETTY_JSON", ""), default=False
+        ),
+        deferred_retry_base_seconds=max(
+            0.05, float(os.getenv("BOT3_DEFERRED_RETRY_BASE_SECONDS", "1") or "1")
+        ),
+        deferred_retry_max_seconds=max(
+            0.05, float(os.getenv("BOT3_DEFERRED_RETRY_MAX_SECONDS", "60") or "60")
+        ),
+        deferred_retry_max_attempts=max(
+            1, int(os.getenv("BOT3_DEFERRED_RETRY_MAX_ATTEMPTS", "20") or "20")
+        ),
+        log_verbose=log_verbose,
     )
