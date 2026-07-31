@@ -478,7 +478,10 @@ def test_label_only_event_syncs_fields_even_when_body_hash_matches(
     assert "title" not in gitcode.updated[0][2]
     mapping = state.get_issue_by_github("gh/repo", 7)
     assert mapping is not None
-    assert mapping.last_write_source == "gitcode"
+    # Preserve prior body sync meta so forward edit-echo still matches after
+    # link rewrite (do not flip last_write_source to gitcode).
+    assert mapping.last_write_source == "github"
+    assert mapping.body_hash == hash_user_body("Unchanged body")
 
 
 def test_priority_only_labeled_does_not_clear_ordinary_labels(
@@ -560,6 +563,10 @@ def test_typed_event_syncs_issue_type_without_rewriting_body(
     assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(typed) == "updated"
     assert any(u[2].get("issue_type") == "Feature" for u in gitcode.updated)
     assert all("body" not in u[2] for u in gitcode.updated)
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.last_write_source == "github"
+    assert mapping.body_hash == hash_user_body("Unchanged body")
 
 
 def test_duplicate_delivery_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:

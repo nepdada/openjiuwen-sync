@@ -10,6 +10,7 @@ import httpx
 
 from shared.logging.console import log
 
+from .body_rewrite import BodyRewriter
 from .config import Bot3Config
 from .echo import hash_user_body, is_create_echo, is_edit_echo, normalize_user_body
 from .events import (
@@ -247,6 +248,12 @@ class IssueSyncProcessor:
         self._state = state
         self._client = client
         self._gitcode_client = gitcode_client
+        self._rewriter = BodyRewriter(
+            state,
+            bot1_state_file=config.bot1_state_file,
+            bot4_state_file=config.bot4_state_file,
+            bot0_state_file=config.bot0_state_file,
+        )
 
     def process(self, event: IssueEvent) -> str:
         if event.delivery_id and self._state.seen_delivery(event.delivery_id):
@@ -507,7 +514,7 @@ class IssueSyncProcessor:
         created = self._client.create_comment(
             parent.github_repo,
             parent.github_issue_number,
-            self._render_comment_body(event),
+            self._render_comment_body(event, parent.github_repo),
         )
         mapping = CommentMapping(
             gitcode_repo=event.gitcode_repo,
@@ -518,12 +525,13 @@ class IssueSyncProcessor:
             github_comment_id=int(created["id"]),
         )
         self._persist_comment_mapping(mapping)
-        self._set_comment_sync_meta(event)
+        self._set_comment_sync_meta(event, github_repo=parent.github_repo)
         return mapping
 
     def _update_comment(
         self, event: IssueCommentCreated | IssueCommentUpdated, mapping: CommentMapping
     ) -> None:
+        rewritten = self._github_user_body(event.comment_body, mapping.github_repo)
         if is_edit_echo(
             inbound_hash=hash_user_body(event.comment_body),
             stored_hash=mapping.body_hash or None,
@@ -531,7 +539,7 @@ class IssueSyncProcessor:
             inbound_side="gitcode",
         ):
             return
-        body = self._render_comment_body(event)
+        body = self._render_comment_body(event, mapping.github_repo, user_body=rewritten)
         try:
             self._client.update_comment(
                 mapping.github_repo,
@@ -556,14 +564,24 @@ class IssueSyncProcessor:
                 f"gitcode_comment={event.gitcode_comment_id} "
                 f"github_comment={mapping.github_comment_id}",
             )
-        self._set_comment_sync_meta(event)
+        self._set_comment_sync_meta(
+            event, github_repo=mapping.github_repo, user_body=rewritten
+        )
 
-    @staticmethod
     def _render_comment_body(
+        self,
         event: IssueCommentCreated | IssueCommentUpdated,
+        github_repo: str,
+        *,
+        user_body: str | None = None,
     ) -> str:
+        body = (
+            user_body
+            if user_body is not None
+            else self._github_user_body(event.comment_body, github_repo)
+        )
         return format_github_comment_body(
-            body=normalize_user_body(event.comment_body),
+            body=body,
             gitcode_repo=event.gitcode_repo,
             gitcode_issue_number=event.gitcode_issue_number,
             gitcode_comment_id=event.gitcode_comment_id,
@@ -872,7 +890,7 @@ class IssueSyncProcessor:
                 ),
                 **self._field_kwargs(event),
             )
-            self._set_issue_sync_meta(event)
+            self._set_issue_sync_meta(event, github_repo=github_repo)
             if self._gitcode_is_closed(event):
                 self._client.close_issue(github_repo, number)
             self._enrich_from_gitcode(
@@ -1108,7 +1126,7 @@ class IssueSyncProcessor:
             ),
             **self._field_kwargs(event),
         )
-        self._set_issue_sync_meta(event)
+        self._set_issue_sync_meta(event, github_repo=mapping.github_repo)
         if event.gitcode_issue_id and not mapping.gitcode_issue_id:
             mapping.gitcode_issue_id = event.gitcode_issue_id
             self._persist_mapping(mapping)
@@ -1162,12 +1180,26 @@ class IssueSyncProcessor:
         )
         return kwargs
 
-    @staticmethod
+    def _github_user_body(self, body: str, github_repo: str) -> str:
+        return self._rewriter.gitcode_to_github(
+            normalize_user_body(body), github_repo=github_repo
+        )
+
     def _render_body(
-        event: IssueEvent, github_repo: str, *, github_issue_number: int
+        self,
+        event: IssueEvent,
+        github_repo: str,
+        *,
+        github_issue_number: int,
+        user_body: str | None = None,
     ) -> str:
+        body = (
+            user_body
+            if user_body is not None
+            else self._github_user_body(event.body, github_repo)
+        )
         return format_github_issue_body(
-            body=normalize_user_body(event.body),
+            body=body,
             gitcode_repo=event.gitcode_repo,
             gitcode_issue_id=event.gitcode_issue_id,
             gitcode_issue_number=event.gitcode_issue_number,
@@ -1277,24 +1309,44 @@ class IssueSyncProcessor:
         )
         return True
 
-    def _set_issue_sync_meta(self, event: IssueEvent) -> None:
+    def _set_issue_sync_meta(
+        self,
+        event: IssueEvent,
+        *,
+        github_repo: str,
+        user_body: str | None = None,
+    ) -> None:
+        rendered = (
+            user_body
+            if user_body is not None
+            else self._github_user_body(event.body, github_repo)
+        )
         self._state.set_issue_sync_meta(
             event.gitcode_repo,
             event.gitcode_issue_number,
-            body_hash=hash_user_body(event.body),
+            body_hash=hash_user_body(rendered),
             last_write_source="github",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
         self._state.save()
 
     def _set_comment_sync_meta(
-        self, event: IssueCommentCreated | IssueCommentUpdated
+        self,
+        event: IssueCommentCreated | IssueCommentUpdated,
+        *,
+        github_repo: str,
+        user_body: str | None = None,
     ) -> None:
+        rendered = (
+            user_body
+            if user_body is not None
+            else self._github_user_body(event.comment_body, github_repo)
+        )
         self._state.set_comment_sync_meta(
             event.gitcode_repo,
             event.gitcode_issue_number,
             event.gitcode_comment_id,
-            body_hash=hash_user_body(event.comment_body),
+            body_hash=hash_user_body(rendered),
             last_write_source="github",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )

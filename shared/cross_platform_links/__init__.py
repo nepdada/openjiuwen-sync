@@ -1,6 +1,6 @@
 """Cross-platform issue/PR link rewrite (GitHub ↔ GitCode).
 
-Pure rewrite helpers shared by Bot1 / Bot2 / Bot4. State indexes and live
+Pure rewrite helpers shared by Bot1 / Bot2 / Bot3 / Bot4. State indexes and live
 meta resolvers stay in the bot packages and inject lookup callables here.
 """
 

@@ -8,6 +8,8 @@
 # State: shares production PVC `bot3-data` → `/data/bot3` (same as bot1 studio
 # shares bot1-data). Writes use flock; maps must not overlap.
 # Before first apply: merge old /data/bot3-studio state into /data/bot3 if needed.
+# Body link rewrite: RO mounts bot1-data / bot4-data / bot0-studio-data
+# (paths set in bot3-studio-env; same layout as bot4-deploy-studio).
 #
 #   export BOT3_IMAGE=bot3-issue-sync-studio:TAG
 #   sed "s|REPLACE_ME_IMAGE|${BOT3_IMAGE}|g" bot3/deploy/bot3-deploy-studio.yaml | kubectl apply -f -
@@ -44,6 +46,12 @@ spec:
               value: "0.0.0.0"
             - name: BOT3_PORT
               value: "8086"
+            - name: BOT3_BOT1_STATE_FILE
+              value: /data/bot1/bot1-state.json
+            - name: BOT3_BOT4_STATE_FILE
+              value: /data/bot4/bot4-pr-state.json
+            - name: BOT3_BOT0_STATE_FILE
+              value: /data/bot0-studio/bot0-state.json
             # Same GitHub App as Bot2 / production Bot3 (openjiuwen-ai-bot.pem)
             - name: GITHUB_APP_ID
               valueFrom:
@@ -91,6 +99,15 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data/bot3
+            - name: bot1-data
+              mountPath: /data/bot1
+              readOnly: true
+            - name: bot4-data
+              mountPath: /data/bot4
+              readOnly: true
+            - name: bot0-studio-data
+              mountPath: /data/bot0-studio
+              readOnly: true
             - name: github-app
               mountPath: /secrets/github-app
               readOnly: true
@@ -125,6 +142,15 @@ spec:
             # can switch repos without losing issue mappings. Do not overlap
             # BOT_MIRROR_MAP with production.
             claimName: bot3-data
+        - name: bot1-data
+          persistentVolumeClaim:
+            claimName: bot1-data
+        - name: bot4-data
+          persistentVolumeClaim:
+            claimName: bot4-data
+        - name: bot0-studio-data
+          persistentVolumeClaim:
+            claimName: bot0-studio-data
         - name: github-app
           secret:
             # Shared with Bot2 studio / production Bot3

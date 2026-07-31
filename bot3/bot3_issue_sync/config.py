@@ -50,6 +50,10 @@ class Bot3Config:
     github_app_bot_login: str = ""
     # GitCode issue_type titles that must not be created on GitHub.
     skip_issue_types: frozenset[str] = DEFAULT_SKIP_ISSUE_TYPES
+    # Optional PR mapping state files for body link rewrite (issue lookup uses Bot3 state).
+    bot1_state_file: Optional[Path] = None
+    bot4_state_file: Optional[Path] = None
+    bot0_state_file: Optional[Path] = None
 
 
 def _resolve_gitcode_token() -> str:
@@ -123,6 +127,13 @@ def _resolve_data_dir() -> Path:
 
 def _resolve_state_file(data_dir: Path) -> Path:
     return data_dir / "bot3-issue-state.json"
+
+
+def _optional_state_file(env_name: str) -> Optional[Path]:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return None
+    return Path(raw)
 
 
 DEFAULT_GITHUB_WEBHOOK_SECRET_FILES = (
@@ -200,4 +211,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
         ),
         github_app_bot_login=os.getenv("BOT3_GITHUB_APP_BOT_LOGIN", "").strip(),
         skip_issue_types=skip_issue_types,
+        bot1_state_file=_optional_state_file("BOT3_BOT1_STATE_FILE"),
+        bot4_state_file=_optional_state_file("BOT3_BOT4_STATE_FILE"),
+        bot0_state_file=_optional_state_file("BOT3_BOT0_STATE_FILE"),
     )

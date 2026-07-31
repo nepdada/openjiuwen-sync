@@ -8,6 +8,7 @@ from typing import Any
 
 from shared.logging.console import log
 
+from .body_rewrite import BodyRewriter
 from .config import Bot3Config
 from .echo import hash_user_body, is_create_echo, is_edit_echo, normalize_user_body
 from .field_sync import gitcode_issue_fields_from_github
@@ -54,6 +55,12 @@ class ReverseIssueSyncProcessor:
         self._config = config
         self._state = state
         self._gitcode_client = gitcode_client
+        self._rewriter = BodyRewriter(
+            state,
+            bot1_state_file=config.bot1_state_file,
+            bot4_state_file=config.bot4_state_file,
+            bot0_state_file=config.bot0_state_file,
+        )
 
     def process(self, event: GitHubIssueEvent) -> str:
         if event.delivery_id and self._state.seen_delivery(event.delivery_id):
@@ -198,10 +205,11 @@ class ReverseIssueSyncProcessor:
         )
 
     def _create_comment(self, event: GitHubCommentCreated, parent: IssueMapping) -> str:
+        user_body = self._gitcode_user_body(event.comment_body, event.github_repo)
         created = self._gitcode_client.create_issue_comment(
             parent.gitcode_repo,
             parent.gitcode_issue_number,
-            self._render_comment_body(event, parent),
+            self._render_comment_body(event, parent, user_body=user_body),
         )
         try:
             gitcode_comment_id = str(int(created["id"]))
@@ -220,7 +228,7 @@ class ReverseIssueSyncProcessor:
             parent.gitcode_repo,
             parent.gitcode_issue_number,
             gitcode_comment_id,
-            body_hash=hash_user_body(event.comment_body),
+            body_hash=hash_user_body(user_body),
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
@@ -228,7 +236,7 @@ class ReverseIssueSyncProcessor:
         self._gitcode_client.update_issue_comment(
             parent.gitcode_repo,
             int(gitcode_comment_id),
-            self._render_comment_body(event, parent, mapping),
+            self._render_comment_body(event, parent, mapping, user_body=user_body),
         )
         return self._finish(event, "created", "created GitCode comment")
 
@@ -242,16 +250,17 @@ class ReverseIssueSyncProcessor:
         ):
             return self._finish(event, "skipped", "edit echo")
 
+        user_body = self._gitcode_user_body(event.comment_body, event.github_repo)
         self._gitcode_client.update_issue_comment(
             mapping.gitcode_repo,
             int(mapping.gitcode_comment_id),
-            self._render_comment_body(event, None, mapping),
+            self._render_comment_body(event, None, mapping, user_body=user_body),
         )
         self._state.set_comment_sync_meta(
             mapping.gitcode_repo,
             mapping.gitcode_issue_number,
             mapping.gitcode_comment_id,
-            body_hash=inbound_hash,
+            body_hash=hash_user_body(user_body),
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
@@ -310,12 +319,14 @@ class ReverseIssueSyncProcessor:
         # ``labels is None`` means leave GitCode labels untouched (e.g. priority-
         # only snapshots, or webhook omitted the labels field).
         primary: dict[str, Any] = {}
+        user_body: str | None = None
         if labels is not None:
             primary["labels"] = self._ensure_labels(mapping.gitcode_repo, labels)
         if not field_only:
+            user_body = self._gitcode_user_body(event.body, event.github_repo)
             primary["title"] = event.title
             primary["body"] = self._render_body(
-                event, mapping.gitcode_repo, mapping
+                event, mapping.gitcode_repo, mapping, user_body=user_body
             )
         if primary:
             self._gitcode_client.update_issue(
@@ -329,16 +340,19 @@ class ReverseIssueSyncProcessor:
             issue_type=issue_type,
             priority=priority,
         )
-        # Record last_write_source=gitcode even for field-only writes so the
-        # forward path recognizes the resulting GitCode webhook as our echo.
-        self._state.set_issue_sync_meta(
-            mapping.gitcode_repo,
-            mapping.gitcode_issue_number,
-            body_hash=inbound_hash,
-            last_write_source="gitcode",
-            last_write_at=datetime.now(timezone.utc).isoformat(),
-        )
-        self._state.save()
+        # Field-only must not touch body_hash / last_write_source. Flipping
+        # last_write_source to gitcode while body_hash still reflects the
+        # GitHub-rendered body (post link-rewrite) makes the next GitCode
+        # webhook miss edit-echo and spuriously re-PATCH the GitHub body.
+        if not field_only and user_body is not None:
+            self._state.set_issue_sync_meta(
+                mapping.gitcode_repo,
+                mapping.gitcode_issue_number,
+                body_hash=hash_user_body(user_body),
+                last_write_source="gitcode",
+                last_write_at=datetime.now(timezone.utc).isoformat(),
+            )
+            self._state.save()
         return self._finish(event, "updated", "updated GitCode issue")
 
     def _sync_state(self, event: GitHubIssueEvent, mapping: IssueMapping) -> str:
@@ -457,11 +471,12 @@ class ReverseIssueSyncProcessor:
             github_repo=event.github_repo,
             github_issue_number=event.github_issue_number,
         )
+        user_body = self._gitcode_user_body(event.body, event.github_repo)
         self._state.put_issue(mapping)
         self._state.set_issue_sync_meta(
             gitcode_repo,
             gitcode_number,
-            body_hash=hash_user_body(event.body),
+            body_hash=hash_user_body(user_body),
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
         )
@@ -470,7 +485,7 @@ class ReverseIssueSyncProcessor:
         self._gitcode_client.update_issue(
             gitcode_repo,
             gitcode_number,
-            body=self._render_body(event, gitcode_repo, mapping),
+            body=self._render_body(event, gitcode_repo, mapping, user_body=user_body),
         )
 
         labels = self._ensure_labels(gitcode_repo, labels)
@@ -544,14 +559,26 @@ class ReverseIssueSyncProcessor:
                 log("bot3", f"reverse label create failed {repo} label={label!r}: {exc}")
         return list(labels)
 
-    @staticmethod
+    def _gitcode_user_body(self, body: str, github_repo: str) -> str:
+        return self._rewriter.github_to_gitcode(
+            normalize_user_body(body), github_repo=github_repo
+        )
+
     def _render_body(
+        self,
         event: GitHubIssueEvent,
         gitcode_repo: str,
         mapping: IssueMapping | None = None,
+        *,
+        user_body: str | None = None,
     ) -> str:
+        body = (
+            user_body
+            if user_body is not None
+            else self._gitcode_user_body(event.body, event.github_repo)
+        )
         return format_gitcode_issue_body(
-            body=normalize_user_body(event.body),
+            body=body,
             github_repo=event.github_repo,
             github_issue_number=event.github_issue_number,
             gitcode_repo=gitcode_repo,
@@ -561,14 +588,21 @@ class ReverseIssueSyncProcessor:
             github_author=event.actor_login,
         )
 
-    @staticmethod
     def _render_comment_body(
+        self,
         event: GitHubCommentEvent,
         parent: IssueMapping | None,
         mapping: CommentMapping | None = None,
+        *,
+        user_body: str | None = None,
     ) -> str:
+        body = (
+            user_body
+            if user_body is not None
+            else self._gitcode_user_body(event.comment_body, event.github_repo)
+        )
         return format_gitcode_comment_body(
-            body=normalize_user_body(event.comment_body),
+            body=body,
             github_repo=event.github_repo,
             github_issue_number=event.github_issue_number,
             github_comment_id=str(event.github_comment_id),
