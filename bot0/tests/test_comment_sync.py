@@ -9,7 +9,11 @@ import pytest
 from bot0_gitcode_sync.comment_sync.enqueue import try_enqueue_comment_sync_job
 from bot0_gitcode_sync.comment_sync.filter import (
     collect_background_sync_comments,
+    is_bot_author,
+    is_issue_thread_comment,
     is_system_message,
+    passes_transport_filters,
+    should_sync_background_comment,
 )
 from bot0_gitcode_sync.comment_sync.format import (
     extract_gitcode_comment_id,
@@ -206,7 +210,82 @@ def test_filter_shared_allowlist_mode() -> None:
 
 def test_is_system_message() -> None:
     assert is_system_message("changed this line in deadbeef")
+    assert is_system_message("")
+    assert is_system_message("   ")
     assert not is_system_message("Looks good")
+
+
+def test_is_bot_author_variants() -> None:
+    assert not is_bot_author("")
+    assert not is_bot_author("alice")
+    assert is_bot_author("openLiBingCI")
+    assert is_bot_author("release-bot")
+    assert is_bot_author("sync_bot")
+    assert is_bot_author("dependabot")
+    assert is_bot_author("jenkins-ci")
+
+
+def test_is_issue_thread_comment_rejects_diff_notes() -> None:
+    assert is_issue_thread_comment(
+        GitCodeComment(comment_id="1", body="ok", author="alice"),
+    )
+    assert not is_issue_thread_comment(
+        GitCodeComment(
+            comment_id="2",
+            body="diff",
+            author="alice",
+            note_type="DiffNote",
+        ),
+    )
+    assert not is_issue_thread_comment(
+        GitCodeComment(
+            comment_id="3",
+            body="anchored",
+            author="alice",
+            file_path="a.py",
+            line=3,
+        ),
+    )
+
+
+def test_passes_transport_filters_skips_bot_when_disabled() -> None:
+    human = GitCodeComment(comment_id="1", body="Please fix", author="alice")
+    bot = GitCodeComment(comment_id="2", body="Please fix", author="helper-bot")
+    assert passes_transport_filters(
+        human,
+        include_bot_comments=False,
+        skip_system_messages=True,
+    )
+    assert not passes_transport_filters(
+        bot,
+        include_bot_comments=False,
+        skip_system_messages=True,
+    )
+
+
+def test_should_sync_background_comment_transport_toggle() -> None:
+    comment = GitCodeComment(comment_id="1", body="Please fix", author="alice")
+    denied = GitCodeComment(comment_id="2", body="/lgtm", author="alice")
+    assert should_sync_background_comment(
+        comment,
+        mode="denylist",
+        include_bot_comments=True,
+        skip_system_messages=True,
+    )
+    assert not should_sync_background_comment(
+        denied,
+        mode="denylist",
+        include_bot_comments=True,
+        skip_system_messages=True,
+    )
+    system = GitCodeComment(comment_id="3", body="changed this line", author="alice")
+    assert should_sync_background_comment(
+        system,
+        mode="denylist",
+        include_bot_comments=True,
+        skip_system_messages=True,
+        apply_transport_filters=False,
+    )
 
 
 def test_enqueue_comment_sync_job(tmp_path) -> None:

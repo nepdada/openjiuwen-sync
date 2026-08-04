@@ -6,13 +6,16 @@ import time
 from datetime import datetime, timedelta, timezone
 from multiprocessing import Process, Queue
 from pathlib import Path
+from unittest.mock import MagicMock
 
 from bot0_gitcode_sync.state.store import (
     COMMENT_SYNC_STATUS_PENDING,
     NativeExportRecord,
+    StatePruneStats,
     StateStore,
     SyncRecord,
 )
+from bot0_gitcode_sync.state_prune import prune_bot0_state
 
 
 def _old_iso(days: int) -> str:
@@ -166,6 +169,33 @@ def test_prune_retention_zero_is_noop(tmp_path: Path) -> None:
     stats = store.prune_stale_state(retention_days=0)
     assert not stats.any_removed
     assert store.get_native_export(key) is not None
+
+
+def test_prune_bot0_state_skips_when_retention_non_positive(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "bot0-state.json")
+    store.prune_stale_state = MagicMock()  # type: ignore[method-assign]
+    stats = prune_bot0_state(store, retention_days=0)
+    assert not stats.any_removed
+    store.prune_stale_state.assert_not_called()
+
+
+def test_prune_bot0_state_swallows_store_errors(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "bot0-state.json")
+    store.prune_stale_state = MagicMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+    stats = prune_bot0_state(store, retention_days=30)
+    assert isinstance(stats, StatePruneStats)
+    assert not stats.any_removed
+
+
+def test_prune_bot0_state_logs_when_items_removed(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "bot0-state.json")
+    store.prune_stale_state = MagicMock(  # type: ignore[method-assign]
+        return_value=StatePruneStats(removed_native_exports=2, removed_comment_sync_jobs=1),
+    )
+    stats = prune_bot0_state(store, retention_days=14)
+    assert stats.removed_native_exports == 2
+    assert stats.removed_comment_sync_jobs == 1
+    assert stats.any_removed
 
 
 def _mark_worker(path: str, key: str, ready: Queue, go: Queue) -> None:

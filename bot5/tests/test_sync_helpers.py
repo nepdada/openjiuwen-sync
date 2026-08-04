@@ -9,11 +9,14 @@ from gitcode_api._exceptions import GitCodeHTTPStatusError
 
 from bot5_release_sync.sync_releases import (
     GcTagInfo,
+    SyncRepoResult,
     _retry_transient,
     github_asset_upload_name,
     is_gc_auto_source_package,
+    normalize_sha,
     rewrite_release_body,
     should_skip_old_tag,
+    sort_semantic_version,
     tag_sha_mismatch,
 )
 
@@ -104,3 +107,29 @@ def test_retry_transient_does_not_retry_gitcode_4xx(
     with pytest.raises(GitCodeHTTPStatusError):
         _retry_transient(permanent, retries=3, label="download asset")
     assert calls["n"] == 1
+
+
+def test_normalize_and_sort_helpers() -> None:
+    assert normalize_sha(" ABC ") == "abc"
+    assert sort_semantic_version("v1.2.3")[0] == 0
+    assert sort_semantic_version("v1.2.3")[1:4] == (1, 2, 3)
+    assert sort_semantic_version("not-a-version")[0] == 1
+    assert sorted(["v2.0.0", "v1.10.0", "beta"], key=sort_semantic_version) == [
+        "v1.10.0",
+        "v2.0.0",
+        "beta",
+    ]
+
+
+def test_tag_sha_mismatch_edges() -> None:
+    assert tag_sha_mismatch(gc_sha="a", gh_sha="a", require_match=False) is None
+    assert tag_sha_mismatch(gc_sha="", gh_sha="a", require_match=True) is not None
+    assert tag_sha_mismatch(gc_sha="aaa", gh_sha="AAA", require_match=True) is None
+
+
+def test_sync_repo_result_has_problems() -> None:
+    assert SyncRepoResult().has_problems is False
+    assert SyncRepoResult(upload_failures=1).has_problems is True
+    assert SyncRepoResult(sha_blocks=["x"]).has_problems is True
+    assert SyncRepoResult(commit_blocks=["x"]).has_problems is True
+    assert SyncRepoResult(sync_errors=["x"]).has_problems is True

@@ -7,8 +7,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from bot0_gitcode_sync import github_auth
 from bot0_gitcode_sync.config import Bot0Config
-from bot0_gitcode_sync.github_auth import resolve_github_token
+from bot0_gitcode_sync.github_auth import _app_auth_for, resolve_github_token
 from shared.config import MirrorMap, MirrorTarget
 from shared.github_app import GitHubAppCredentials
 
@@ -89,3 +90,51 @@ def test_resolve_github_token_uses_app_auth(tmp_path: Path, monkeypatch: pytest.
 
     assert resolve_github_token(config) == "ghs_install"
     fake_auth.get_token.assert_called_once()
+
+
+def test_app_auth_for_caches_and_replaces_on_credential_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    github_auth._APP_AUTH = None
+    github_auth._APP_AUTH_KEY = ""
+
+    created: list[object] = []
+
+    class FakeAppAuth:
+        def __init__(self, creds: GitHubAppCredentials) -> None:
+            self.creds = creds
+            created.append(creds)
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr("bot0_gitcode_sync.github_auth.GitHubAppAuth", FakeAppAuth)
+
+    creds_a = GitHubAppCredentials(
+        app_id="1",
+        private_key_pem="key-a",
+        installation_id="10",
+        account_login="acct",
+    )
+    config_a = _base_config(tmp_path, github_token="", github_app=creds_a)
+    first = _app_auth_for(config_a)
+    second = _app_auth_for(config_a)
+    assert first is second
+    assert len(created) == 1
+
+    creds_b = GitHubAppCredentials(
+        app_id="1",
+        private_key_pem="key-b",
+        installation_id="10",
+        account_login="acct",
+    )
+    config_b = _base_config(tmp_path, github_token="", github_app=creds_b)
+    third = _app_auth_for(config_b)
+    assert third is not first
+    assert first.closed is True  # type: ignore[union-attr]
+    assert len(created) == 2
+
+    github_auth._APP_AUTH = None
+    github_auth._APP_AUTH_KEY = ""
