@@ -825,12 +825,27 @@ class CIResultProcessor:
         meta = snapshot.metadata
         outcomes: list[ProcessOutcome] = []
 
+        terminal_writeback = False
         for ci in snapshot.ci_results:
-            outcomes.append(self._process_ci_result(snapshot, ci, sync_key))
+            outcome = self._process_ci_result(snapshot, ci, sync_key)
+            outcomes.append(outcome)
+            if (
+                outcome.writeback_ok
+                and not outcome.skipped
+                and not outcome.stale
+                and ci.status.is_terminal
+            ):
+                terminal_writeback = True
 
         # Label sync is independent of CI comments: GitCode may flip to
         # ci-running (or terminal) while comments are already synced.
-        label_outcome = self._maybe_sync_labels(snapshot, sync_key)
+        # Never let a stale ci-running snapshot undo a terminal writeback from
+        # the same pass (GitHub: added/removed both ci-failed and ci-running).
+        label_outcome = self._maybe_sync_labels(
+            snapshot,
+            sync_key,
+            suppress_running=terminal_writeback,
+        )
         if label_outcome is not None:
             outcomes.append(label_outcome)
 
@@ -901,10 +916,37 @@ class CIResultProcessor:
             head_sha=snapshot.metadata.head_sha,
         )
 
+    def _fresh_gitcode_ci_labels(self, snapshot: MirrorPRSnapshot) -> list[str] | None:
+        """Re-fetch GitCode labels before regressing GitHub terminal → running."""
+        target = self._resolve_target(snapshot)
+        if target is None:
+            return None
+        try:
+            client = self._get_gitcode(target)
+            scanner = GitCodeScanner(
+                client,
+                target,
+                max_comments_per_pr=0,
+                comment_sync_mode=self._config.comment_sync_mode,
+            )
+            return scanner._list_labels(  # noqa: SLF001 — shared label source of truth
+                snapshot.gitcode_pr_number,
+                fetch_remote=True,
+            )
+        except Exception as exc:
+            log(
+                "bot2",
+                f"fresh gitcode labels failed "
+                f"gitcode_pr={snapshot.gitcode_pr_number}: {exc}",
+            )
+            return None
+
     def _maybe_sync_labels(
         self,
         snapshot: MirrorPRSnapshot,
         sync_key: str,
+        *,
+        suppress_running: bool = False,
     ) -> Optional[ProcessOutcome]:
         meta = snapshot.metadata
         status = resolve_ci_status(labels=snapshot.labels)
@@ -914,9 +956,44 @@ class CIResultProcessor:
         if not (status.is_terminal or status == CIStatus.RUNNING):
             return None
 
-        label_tuple = tuple(
-            label for label in snapshot.labels if label in {"ci-successful", "ci-failed", "ci-running"}
-        ) or (status.value,)
+        last_synced = self._store.get_last_synced_labels(sync_key)
+        last_terminal = tuple(
+            label
+            for label in last_synced
+            if label in {CIStatus.FAILED.value, CIStatus.SUCCESSFUL.value}
+        )
+
+        if status == CIStatus.RUNNING:
+            if suppress_running:
+                log(
+                    "bot2",
+                    f"skip running label sync {meta.github_repo}#{meta.github_pr} "
+                    f"gitcode_pr={snapshot.gitcode_pr_number} — "
+                    f"terminal writeback already applied this pass",
+                )
+                return None
+            # Stale GitCode label reads often still show ci-running after
+            # openJiuwen-bot already flipped to ci-failed. Confirm before
+            # undoing a terminal label on GitHub.
+            if last_terminal:
+                fresh = self._fresh_gitcode_ci_labels(snapshot)
+                if fresh is None:
+                    log(
+                        "bot2",
+                        f"skip running label sync {meta.github_repo}#{meta.github_pr} "
+                        f"gitcode_pr={snapshot.gitcode_pr_number} — "
+                        f"cannot refresh labels after terminal {list(last_terminal)}",
+                    )
+                    return None
+                status = resolve_ci_status(labels=fresh)
+                if status == CIStatus.UNKNOWN:
+                    return None
+                if not (status.is_terminal or status == CIStatus.RUNNING):
+                    return None
+
+        # Canonical single status label — avoid churn from bags like
+        # (ci-running, ci-failed) vs (ci-failed,) comparing unequal.
+        label_tuple = (status.value,)
         if label_tuple == self._store.get_last_synced_labels(sync_key):
             return None
 
@@ -1341,12 +1418,7 @@ class CIResultProcessor:
                         kind=result.comment_kind or "issue",
                     )
         if payload.status.is_terminal and not payload.stale:
-            terminal = tuple(
-                label
-                for label in payload.labels
-                if label in {"ci-successful", "ci-failed", "ci-running"}
-            ) or (payload.status.value,)
-            self._store.mark_labels_synced(sync_key, terminal)
+            self._store.mark_labels_synced(sync_key, (payload.status.value,))
         self._store.remove_pending(payload)
         base.writeback_ok = True
         base.skipped = False

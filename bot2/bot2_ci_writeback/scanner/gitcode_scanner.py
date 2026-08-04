@@ -664,7 +664,10 @@ class GitCodeScanner:
             is_ci = inferred is not None or is_ci_result_comment(comment.body)
             if is_ci:
                 status = resolve_ci_status(labels=labels)
-                if status == CIStatus.UNKNOWN and inferred is not None:
+                if inferred is not None and inferred.is_terminal:
+                    if status in {CIStatus.UNKNOWN, CIStatus.RUNNING}:
+                        status = inferred
+                elif status == CIStatus.UNKNOWN and inferred is not None:
                     status = inferred
                 result_labels = _terminal_labels(labels)
             else:
@@ -699,14 +702,23 @@ class GitCodeScanner:
             )
 
         status = resolve_ci_status(labels=labels)
-        if status == CIStatus.UNKNOWN:
-            inferred = infer_status_from_comment(comment.body)
-            if inferred is not None:
+        inferred = infer_status_from_comment(comment.body)
+        # CodeArts often posts the FAILED/SUCCESS HTML before (or while) labels
+        # finish flipping. A stale ``ci-running`` embed must not beat the comment.
+        if inferred is not None and inferred.is_terminal:
+            if status in {CIStatus.UNKNOWN, CIStatus.RUNNING}:
                 log(
                     "bot2",
-                    f"gitcode PR #{pr_number}: inferred status={inferred.value} from CI comment",
+                    f"gitcode PR #{pr_number}: inferred status={inferred.value} "
+                    f"from CI comment (labels were {status.value})",
                 )
                 status = inferred
+        elif status == CIStatus.UNKNOWN and inferred is not None:
+            log(
+                "bot2",
+                f"gitcode PR #{pr_number}: inferred status={inferred.value} from CI comment",
+            )
+            status = inferred
 
         log(
             "bot2",
