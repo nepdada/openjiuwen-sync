@@ -49,6 +49,7 @@ def _config(tmp_path: Path, **overrides: Any) -> Bot3Config:
         deferred_retry_base_seconds=1.0,
         deferred_retry_max_seconds=60.0,
         deferred_retry_max_attempts=20,
+        pending_drain_interval_seconds=0,
     )
     base.update(overrides)
     return Bot3Config(**base)  # type: ignore[arg-type]

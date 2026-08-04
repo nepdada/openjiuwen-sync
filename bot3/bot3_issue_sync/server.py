@@ -76,16 +76,29 @@ def start_server(
     """Create the Bot3 HTTP server; callers own its serve/shutdown lifecycle."""
 
     schedule_lock = threading.Lock()
+    inflight_lock = threading.Lock()
+    # pending_ids currently submitted to the in-memory queue (this process).
+    inflight_scheduled: set[str] = set()
 
     def _schedule_pending(pending: PendingWebhook) -> bool:
         """Try to put a durable pending onto the in-memory queue."""
 
-        def _run() -> None:
-            _execute_pending(pending.pending_id)
+        pending_id = pending.pending_id
 
+        def _run() -> None:
+            try:
+                _execute_pending(pending_id)
+            finally:
+                with inflight_lock:
+                    inflight_scheduled.discard(pending_id)
+
+        with inflight_lock:
+            inflight_scheduled.add(pending_id)
         if not issue_queue.try_submit(pending.lane_key, _run):
+            with inflight_lock:
+                inflight_scheduled.discard(pending_id)
             return False
-        store.mark_pending_scheduled(pending.pending_id)
+        store.mark_pending_scheduled(pending_id)
         store.save_if_dirty()
         return True
 
@@ -145,16 +158,19 @@ def start_server(
         waiting_delay: float | None = None
         with schedule_lock:
             can_schedule = True
+            with inflight_lock:
+                inflight_ids = set(inflight_scheduled)
             for pending in store.list_open_pendings(
                 local_only=True, mirror_map=getattr(config, "mirror_map", None)
             ):
-                if recover_scheduled and pending.status == "scheduled":
-                    # Restart only: scheduled may not actually be in memory.
-                    pending.status = "pending"
-                    store.mark_dirty()
-                elif pending.status == "scheduled":
-                    # Live worker owns it; do not re-queue.
-                    continue
+                if pending.status == "scheduled":
+                    if recover_scheduled or pending.pending_id not in inflight_ids:
+                        # Restart / orphan: durable claim without a live queue slot.
+                        pending.status = "pending"
+                        store.mark_dirty()
+                    else:
+                        # Live worker owns it; do not re-queue.
+                        continue
                 if not store.pending_is_ready(pending):
                     remaining = _retry_delay_remaining(pending)
                     if remaining is not None:
@@ -267,9 +283,34 @@ def start_server(
     # Restart recovery: re-queue durable pendings owned by this instance.
     _drain_pendings(recover_scheduled=True)
 
+    drain_interval = float(
+        getattr(config, "pending_drain_interval_seconds", 10.0) or 10.0
+    )
+    if drain_interval > 0:
+
+        def _periodic_drain() -> None:
+            while True:
+                time.sleep(drain_interval)
+                try:
+                    _drain_pendings()
+                except Exception:  # noqa: BLE001 - background loop must continue
+                    log(
+                        "bot3",
+                        f"periodic pending drain failed\n{traceback.format_exc()}",
+                    )
+
+        threading.Thread(
+            target=_periodic_drain,
+            name="bot3-pending-drain",
+            daemon=True,
+        ).start()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             if _path_kind(self.path) == "health":
+                mirror = getattr(config, "mirror_map", None)
+                with inflight_lock:
+                    inflight_n = len(inflight_scheduled)
                 self._write_json(
                     {
                         "ok": True,
@@ -278,6 +319,10 @@ def start_server(
                         "webhook_queue_max_size": issue_queue.queue_max_size,
                         "queue_depth": issue_queue.queued_count(),
                         "pending_webhooks": store.pending_count(),
+                        "local_pending_webhooks": store.pending_count(
+                            local_only=True, mirror_map=mirror
+                        ),
+                        "inflight_scheduled": inflight_n,
                     }
                 )
                 return

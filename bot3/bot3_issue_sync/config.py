@@ -62,6 +62,9 @@ class Bot3Config:
     deferred_retry_base_seconds: float = 1.0
     deferred_retry_max_seconds: float = 60.0
     deferred_retry_max_attempts: int = 20
+    # Background re-drain so peer-visible / resurrected-safe pendings do not stall
+    # when no new webhook arrives. 0 disables the loop (tests).
+    pending_drain_interval_seconds: float = 10.0
     log_verbose: bool = False
 
 

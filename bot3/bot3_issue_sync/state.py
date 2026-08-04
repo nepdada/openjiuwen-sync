@@ -161,6 +161,7 @@ def _merge_states(
     *,
     deleted_comments: set[str],
     deleted_pendings: set[str] | None = None,
+    locally_added_pendings: set[str] | None = None,
 ) -> _Bot3State:
     """Union disk + in-memory mutations for cross-process save safety."""
     issues = dict(disk.issues)
@@ -194,6 +195,7 @@ def _merge_states(
             disk.pending_webhooks,
             memory.pending_webhooks,
             deleted_pendings=deleted_pendings or set(),
+            locally_added_pendings=locally_added_pendings or set(),
         ),
     )
     _rebuild_indexes(merged)
@@ -212,6 +214,7 @@ def _prefer_pending(disk_item: PendingWebhook, memory_item: PendingWebhook) -> P
             if memory_item.attempts > disk_item.attempts
             else disk_item
         )
+    # "scheduled" is an in-process claim; keep local claim over disk pending.
     if memory_item.status == "scheduled" and disk_item.status != "scheduled":
         return memory_item
     if disk_item.status == "scheduled" and memory_item.status != "scheduled":
@@ -227,17 +230,35 @@ def _merge_pending(
     memory: dict[str, PendingWebhook],
     *,
     deleted_pendings: set[str],
+    locally_added_pendings: set[str] | None = None,
 ) -> dict[str, PendingWebhook]:
+    """Merge pendings without resurrecting rows a peer already deleted.
+
+    Memory-only ids are kept solely when this process created them
+    (``locally_added_pendings``). Stale copies loaded from an older disk
+    snapshot must not rewrite a peer's ``mark_pending_done``.
+    """
+    local_adds = locally_added_pendings or set()
     out = dict(disk)
     for key, item in memory.items():
         existing = out.get(key)
         if existing is None:
-            out[key] = item
+            if key in local_adds:
+                out[key] = item
             continue
         out[key] = _prefer_pending(existing, item)
     for key in deleted_pendings:
         out.pop(key, None)
     return {k: v for k, v in out.items() if v.status != "done"}
+
+
+def _pending_asdict_for_disk(item: PendingWebhook) -> dict:
+    """Serialize pending; never persist ephemeral ``scheduled`` claims."""
+    payload = asdict(item)
+    if payload.get("status") == "scheduled":
+        payload["status"] = "pending"
+        payload["next_retry_at"] = ""
+    return payload
 
 
 class StateStore:
@@ -254,6 +275,10 @@ class StateStore:
         self._lock_path = path.with_suffix(path.suffix + ".lock")
         self._deleted_comments: set[str] = set()
         self._deleted_pendings: set[str] = set()
+        # Pendings created by this process and not yet known to be on disk.
+        # Prevents merge-on-save from resurrecting peer-deleted rows that still
+        # linger in memory from an older shared-PVC snapshot.
+        self._locally_added_pendings: set[str] = set()
         self._reload_on_save = bool(reload_on_save)
         self._pretty_json = bool(pretty_json)
         self._pending_webhook_max = max(1, int(pending_webhook_max))
@@ -297,7 +322,10 @@ class StateStore:
             self._state,
             deleted_comments=self._deleted_comments,
             deleted_pendings=self._deleted_pendings,
+            locally_added_pendings=self._locally_added_pendings,
         )
+        # Anything present on disk no longer needs the local-add carve-out.
+        self._locally_added_pendings -= set(disk.pending_webhooks)
         self._refresh_mtime_unlocked()
 
     @contextmanager
@@ -403,7 +431,8 @@ class StateStore:
             "github_comment_index": dict(state.github_comment_index),
             "processed_deliveries": list(state.processed_deliveries),
             "pending_webhooks": {
-                key: asdict(item) for key, item in state.pending_webhooks.items()
+                key: _pending_asdict_for_disk(item)
+                for key, item in state.pending_webhooks.items()
                 if item.status != "done"
             },
         }
@@ -434,10 +463,13 @@ class StateStore:
                     self._state,
                     deleted_comments=self._deleted_comments,
                     deleted_pendings=self._deleted_pendings,
+                    locally_added_pendings=self._locally_added_pendings,
                 )
             self._deleted_comments.clear()
             self._deleted_pendings.clear()
             self._write_unlocked(self._state)
+            # After a successful write, local adds are durable on disk.
+            self._locally_added_pendings -= set(self._state.pending_webhooks)
             self._dirty = False
 
     def mark_dirty(self) -> None:
@@ -680,6 +712,7 @@ class StateStore:
             if not item.created_at:
                 item.created_at = _utc_now()
             self._state.pending_webhooks[item.pending_id] = item
+            self._locally_added_pendings.add(item.pending_id)
             self._dirty = True
 
     def get_pending_webhook(self, pending_id: str) -> Optional[PendingWebhook]:
@@ -721,11 +754,13 @@ class StateStore:
             item = self._state.pending_webhooks.pop(pending_id, None)
             if item is not None:
                 self._deleted_pendings.add(pending_id)
+                self._locally_added_pendings.discard(pending_id)
                 self._dirty = True
             elif pending_id:
                 # Memory already dropped it; still tombstone so merge-on-save
                 # does not resurrect the durable copy from disk.
                 self._deleted_pendings.add(pending_id)
+                self._locally_added_pendings.discard(pending_id)
                 self._dirty = True
 
     def bump_pending_attempt(self, pending_id: str) -> None:

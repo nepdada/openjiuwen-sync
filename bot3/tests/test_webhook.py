@@ -49,6 +49,7 @@ def running_server(tmp_path: Path):
         webhook_secret="",
         webhook_max_concurrent=4,
         webhook_queue_max_size=50,
+        pending_drain_interval_seconds=0,
     )
     store = StateStore(tmp_path / "state.json")
     server = start_server(config, store, processor)
@@ -109,6 +110,8 @@ def test_healthz_returns_ok(running_server) -> None:
     assert status == 200
     assert payload["ok"] is True
     assert "webhook_max_concurrent" in payload
+    assert "local_pending_webhooks" in payload
+    assert "inflight_scheduled" in payload
 
 
 def test_prefixed_health_paths_return_ok(running_server) -> None:
@@ -128,6 +131,7 @@ def test_bad_webhook_secret_returns_unauthorized(tmp_path: Path) -> None:
         webhook_secret="shared-secret",
         webhook_max_concurrent=2,
         webhook_queue_max_size=10,
+        pending_drain_interval_seconds=0,
     )
     store = StateStore(tmp_path / "state.json")
     server = start_server(config, store, processor)
@@ -160,6 +164,7 @@ def test_github_webhook_verifies_signature_and_dispatches_reverse_processor(
         github_webhook_secret=secret,
         webhook_max_concurrent=2,
         webhook_queue_max_size=10,
+        pending_drain_interval_seconds=0,
     )
     store = StateStore(tmp_path / "state.json")
     server = start_server(config, store, _Processor(), reverse_processor)
