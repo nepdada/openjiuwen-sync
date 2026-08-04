@@ -46,6 +46,26 @@ def _config(tmp_path: Path) -> Bot1Config:
     )
 
 
+def _serve_poller(
+    config: Bot1Config,
+    store: JsonFileStateStore,
+    handler: MagicMock,
+) -> PendingMirrorPoller:
+    """Serve-mode poller that never hits real GitHub for cleanup/labels."""
+    scanner = MagicMock()
+    scanner.cleanup_closed_active_syncs.return_value = []
+    poller = PendingMirrorPoller(
+        config,
+        store_factory=lambda: store,
+        handler_factory=lambda: handler,
+        scanner=scanner,
+        github_scan=False,
+    )
+    # Active-sync conflicted-label sync uses a real GitHub client otherwise.
+    poller._sync_conflicted_labels_for_synced_prs = lambda *_a, **_k: None  # type: ignore[method-assign]
+    return poller
+
+
 def test_poller_reconciles_issue_links_for_active_sync_without_pending(
     tmp_path: Path,
 ) -> None:
@@ -72,12 +92,7 @@ def test_poller_reconciles_issue_links_for_active_sync_without_pending(
     handler.__exit__.return_value = None
     handler.reconcile_issue_links.return_value = record
 
-    poller = PendingMirrorPoller(
-        config,
-        store_factory=lambda: store,
-        handler_factory=lambda: handler,
-        github_scan=False,
-    )
+    poller = _serve_poller(config, store, handler)
     poller.run_once(log_waiting=False)
 
     handler.reconcile_issue_links.assert_called_once()
@@ -111,12 +126,7 @@ def test_poller_never_runs_reverse_when_reconcile_fails(
     handler.__enter__.return_value = handler
     handler.__exit__.return_value = None
     handler.reconcile_issue_links.side_effect = RuntimeError("forward boom")
-    poller = PendingMirrorPoller(
-        config,
-        store_factory=lambda: store,
-        handler_factory=lambda: handler,
-        github_scan=False,
-    )
+    poller = _serve_poller(config, store, handler)
     poller.run_once(log_waiting=False)
 
     handler.reconcile_issue_links.assert_called_once_with(record)
@@ -619,12 +629,7 @@ def test_poller_skips_issue_link_reconcile_within_interval(tmp_path: Path) -> No
     handler.__enter__.return_value = handler
     handler.__exit__.return_value = None
     handler.reconcile_issue_links.return_value = store.get_sync("acme/demo#123")
-    poller = PendingMirrorPoller(
-        config,
-        store_factory=lambda: store,
-        handler_factory=lambda: handler,
-        github_scan=False,
-    )
+    poller = _serve_poller(config, store, handler)
 
     poller.run_once(log_waiting=False)
     poller.run_once(log_waiting=False)
@@ -659,12 +664,7 @@ def test_poller_issue_link_reconcile_respects_batch_and_round_robin(
     handler.__enter__.return_value = handler
     handler.__exit__.return_value = None
     handler.reconcile_issue_links.side_effect = lambda record: record
-    poller = PendingMirrorPoller(
-        config,
-        store_factory=lambda: store,
-        handler_factory=lambda: handler,
-        github_scan=False,
-    )
+    poller = _serve_poller(config, store, handler)
 
     poller.run_once(log_waiting=False)
     first = [call.args[0].state_key for call in handler.reconcile_issue_links.call_args_list]
@@ -707,12 +707,7 @@ def test_poller_backs_off_issue_link_reconcile_on_gitcode_429(tmp_path: Path) ->
         '{"error_code":429,"error_message":"too large"}',
         status_code=429,
     )
-    poller = PendingMirrorPoller(
-        config,
-        store_factory=lambda: store,
-        handler_factory=lambda: handler,
-        github_scan=False,
-    )
+    poller = _serve_poller(config, store, handler)
 
     poller.run_once(log_waiting=False)
     assert handler.reconcile_issue_links.call_count == 1
