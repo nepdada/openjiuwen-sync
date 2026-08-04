@@ -66,6 +66,9 @@ class Bot3Config:
     # when no new webhook arrives. 0 disables the loop (tests).
     pending_drain_interval_seconds: float = 10.0
     log_verbose: bool = False
+    # Drop comment mappings for issues closed longer than this many days (0=off).
+    comment_prune_retention_days: int = 90
+    comment_prune_interval_seconds: float = 3600.0
 
 
 def _resolve_gitcode_token() -> str:
@@ -256,4 +259,11 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
             1, int(os.getenv("BOT3_DEFERRED_RETRY_MAX_ATTEMPTS", "20") or "20")
         ),
         log_verbose=log_verbose,
+        comment_prune_retention_days=max(
+            0, int(os.getenv("BOT3_COMMENT_PRUNE_RETENTION_DAYS", "90") or "90")
+        ),
+        comment_prune_interval_seconds=max(
+            0.0,
+            float(os.getenv("BOT3_COMMENT_PRUNE_INTERVAL_SECONDS", "3600") or "3600"),
+        ),
     )

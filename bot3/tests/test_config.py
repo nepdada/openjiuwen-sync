@@ -34,6 +34,8 @@ def test_load_config_defaults(monkeypatch, tmp_path: Path, github_app_env) -> No
     assert "Security-Bug" in cfg.skip_issue_types
     assert "安全漏洞" in cfg.skip_issue_types
     assert cfg.log_verbose is False
+    assert cfg.comment_prune_retention_days == 90
+    assert cfg.comment_prune_interval_seconds == 3600.0
 
 
 def test_load_config_skip_issue_types_env(

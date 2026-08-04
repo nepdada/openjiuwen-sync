@@ -154,6 +154,36 @@ def start_server(
             f"attempts={attempts} delay_s={delay:.2f}",
         )
 
+    def _maybe_prune_comments(*, force: bool = False) -> None:
+        retention = int(getattr(config, "comment_prune_retention_days", 90) or 0)
+        if retention <= 0:
+            return
+        interval = float(
+            getattr(config, "comment_prune_interval_seconds", 3600.0) or 3600.0
+        )
+        try:
+            stats = store.maybe_prune_stale_comments(
+                retention_days=retention,
+                min_interval_seconds=interval,
+                force=force,
+            )
+        except Exception:  # noqa: BLE001 - prune must not break webhook path
+            log(
+                "bot3",
+                f"comment prune failed\n{traceback.format_exc()}",
+            )
+            return
+        if stats.pruned_comments or stats.compacted_issues:
+            store.save_if_dirty()
+            log(
+                "bot3",
+                "closed-issue retention "
+                f"pruned_comments={stats.pruned_comments} "
+                f"compacted_issues={stats.compacted_issues} "
+                f"closed_issues_scanned={stats.scanned_closed_issues} "
+                f"retention_days={retention}",
+            )
+
     def _drain_pendings(*, recover_scheduled: bool = False) -> None:
         waiting_delay: float | None = None
         with schedule_lock:
@@ -262,6 +292,7 @@ def start_server(
                 f"lane={pending.lane_key}",
                 verbose=action == "skipped",
             )
+            _maybe_prune_comments()
         except Exception:
             log(
                 "bot3",
@@ -282,6 +313,7 @@ def start_server(
 
     # Restart recovery: re-queue durable pendings owned by this instance.
     _drain_pendings(recover_scheduled=True)
+    _maybe_prune_comments(force=True)
 
     drain_interval = float(
         getattr(config, "pending_drain_interval_seconds", 10.0) or 10.0

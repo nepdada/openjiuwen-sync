@@ -342,6 +342,9 @@ class IssueSyncProcessor:
                 return self._finish(event, "skipped", "missing issue mapping")
             # Close/reopen still sync for security issues; only content/comments halt.
             self._client.close_issue(mapping.github_repo, mapping.github_issue_number)
+            self._state.set_issue_closed(
+                mapping.gitcode_repo, mapping.gitcode_issue_number, closed=True
+            )
             return self._finish(event, "closed", "closed issue")
 
         if isinstance(event, IssueReopened):
@@ -353,6 +356,9 @@ class IssueSyncProcessor:
             if mapping is None:
                 return self._finish(event, "skipped", "missing issue mapping")
             self._client.reopen_issue(mapping.github_repo, mapping.github_issue_number)
+            self._state.set_issue_closed(
+                mapping.gitcode_repo, mapping.gitcode_issue_number, closed=False
+            )
             return self._finish(event, "reopened", "reopened issue")
 
         return self._finish(event, "skipped", "unsupported event")
@@ -902,6 +908,9 @@ class IssueSyncProcessor:
             self._set_issue_sync_meta(event, github_repo=github_repo)
             if self._gitcode_is_closed(event):
                 self._client.close_issue(github_repo, number)
+                self._state.set_issue_closed(
+                    event.gitcode_repo, event.gitcode_issue_number, closed=True
+                )
             self._enrich_from_gitcode(
                 event,
                 mapping,
@@ -991,6 +1000,9 @@ class IssueSyncProcessor:
             try:
                 self._client.close_issue(
                     mapping.github_repo, mapping.github_issue_number
+                )
+                self._state.set_issue_closed(
+                    mapping.gitcode_repo, mapping.gitcode_issue_number, closed=True
                 )
             except Exception as exc:  # noqa: BLE001 - best-effort enrichment
                 log(

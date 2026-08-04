@@ -390,6 +390,11 @@ class ReverseIssueSyncProcessor:
         self._gitcode_client.update_issue(
             mapping.gitcode_repo, mapping.gitcode_issue_number, state=state
         )
+        self._state.set_issue_closed(
+            mapping.gitcode_repo,
+            mapping.gitcode_issue_number,
+            closed=state == "closed",
+        )
         return self._finish(event, "updated", f"set GitCode issue state to {state}")
 
     @staticmethod
@@ -524,6 +529,9 @@ class ReverseIssueSyncProcessor:
             try:
                 self._gitcode_client.update_issue(
                     gitcode_repo, gitcode_number, state="closed"
+                )
+                self._state.set_issue_closed(
+                    gitcode_repo, gitcode_number, closed=True
                 )
             except Exception as exc:  # noqa: BLE001 - create itself already succeeded
                 log(

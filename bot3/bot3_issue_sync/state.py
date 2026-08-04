@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -69,6 +70,45 @@ class IssueMapping:
     # when webhook shows a non-security type or explicit non-hole. While True,
     # content/comment sync is halted (type + close/reopen still sync).
     security_sync_halted: bool = False
+    # ISO-8601 UTC when the mirrored issue was last closed; empty while open.
+    # Used only to age out comment mappings (issue rows are kept).
+    closed_at: str = ""
+
+
+@dataclass
+class CommentPruneStats:
+    pruned_comments: int = 0
+    scanned_closed_issues: int = 0
+    compacted_issues: int = 0
+
+    @property
+    def any_changed(self) -> bool:
+        return self.pruned_comments > 0 or self.compacted_issues > 0
+
+
+def _issue_has_compactable_fields(mapping: IssueMapping) -> bool:
+    return bool(
+        mapping.body_hash
+        or mapping.field_hash
+        or mapping.field_write_at
+        or mapping.last_write_source
+        or mapping.last_write_at
+        or mapping.last_synced_gitcode_updated_at
+    )
+
+
+def _compact_closed_issue_fields(mapping: IssueMapping) -> bool:
+    """Clear echo-suppression / sync meta; keep identity + security + closed_at."""
+    if not _issue_has_compactable_fields(mapping):
+        return False
+    mapping.body_hash = ""
+    mapping.field_hash = ""
+    mapping.field_write_at = ""
+    mapping.last_write_source = ""
+    mapping.last_write_at = ""
+    mapping.last_synced_gitcode_updated_at = ""
+    mapping.updated_at = _utc_now()
+    return True
 
 
 @dataclass
@@ -149,10 +189,52 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_utc(value: str) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _prefer_newer(disk_item: T, memory_item: T) -> T:
     disk_updated = str(getattr(disk_item, "updated_at", "") or "")
     memory_updated = str(getattr(memory_item, "updated_at", "") or "")
     return memory_item if memory_updated >= disk_updated else disk_item
+
+
+def _merge_comments(
+    disk: dict[str, CommentMapping],
+    memory: dict[str, CommentMapping],
+    *,
+    deleted_comments: set[str],
+    locally_added_comments: set[str] | None = None,
+) -> dict[str, CommentMapping]:
+    """Merge comments without resurrecting rows a peer already deleted.
+
+    Memory-only keys are kept solely when this process created/updated them
+    (``locally_added_comments``). Stale copies loaded from an older shared-PVC
+    snapshot must not rewrite a peer's ``delete_comment`` / prune.
+    """
+    local_adds = locally_added_comments or set()
+    out = dict(disk)
+    for key, mapping in memory.items():
+        existing = out.get(key)
+        if existing is None:
+            if key in local_adds:
+                out[key] = mapping
+            continue
+        out[key] = _prefer_newer(existing, mapping)
+    for key in deleted_comments:
+        out.pop(key, None)
+    return out
 
 
 def _merge_states(
@@ -162,6 +244,7 @@ def _merge_states(
     deleted_comments: set[str],
     deleted_pendings: set[str] | None = None,
     locally_added_pendings: set[str] | None = None,
+    locally_added_comments: set[str] | None = None,
 ) -> _Bot3State:
     """Union disk + in-memory mutations for cross-process save safety."""
     issues = dict(disk.issues)
@@ -169,12 +252,12 @@ def _merge_states(
         existing = issues.get(key)
         issues[key] = mapping if existing is None else _prefer_newer(existing, mapping)
 
-    comments = dict(disk.comments)
-    for key, mapping in memory.comments.items():
-        existing = comments.get(key)
-        comments[key] = mapping if existing is None else _prefer_newer(existing, mapping)
-    for key in deleted_comments:
-        comments.pop(key, None)
+    comments = _merge_comments(
+        disk.comments,
+        memory.comments,
+        deleted_comments=deleted_comments,
+        locally_added_comments=locally_added_comments,
+    )
 
     seen: set[str] = set()
     deliveries: list[str] = []
@@ -275,15 +358,17 @@ class StateStore:
         self._lock_path = path.with_suffix(path.suffix + ".lock")
         self._deleted_comments: set[str] = set()
         self._deleted_pendings: set[str] = set()
-        # Pendings created by this process and not yet known to be on disk.
-        # Prevents merge-on-save from resurrecting peer-deleted rows that still
-        # linger in memory from an older shared-PVC snapshot.
+        # Pendings/comments created by this process and not yet known to be on
+        # disk. Prevents merge-on-save from resurrecting peer-deleted rows that
+        # still linger in memory from an older shared-PVC snapshot.
         self._locally_added_pendings: set[str] = set()
+        self._locally_added_comments: set[str] = set()
         self._reload_on_save = bool(reload_on_save)
         self._pretty_json = bool(pretty_json)
         self._pending_webhook_max = max(1, int(pending_webhook_max))
         self._dirty = False
         self._loaded_mtime: float | None = None
+        self._last_comment_prune_mono: float = 0.0
         self._state = self._load_unlocked()
         self._refresh_mtime_unlocked()
 
@@ -323,9 +408,11 @@ class StateStore:
             deleted_comments=self._deleted_comments,
             deleted_pendings=self._deleted_pendings,
             locally_added_pendings=self._locally_added_pendings,
+            locally_added_comments=self._locally_added_comments,
         )
         # Anything present on disk no longer needs the local-add carve-out.
         self._locally_added_pendings -= set(disk.pending_webhooks)
+        self._locally_added_comments -= set(disk.comments)
         self._refresh_mtime_unlocked()
 
     @contextmanager
@@ -464,12 +551,14 @@ class StateStore:
                     deleted_comments=self._deleted_comments,
                     deleted_pendings=self._deleted_pendings,
                     locally_added_pendings=self._locally_added_pendings,
+                    locally_added_comments=self._locally_added_comments,
                 )
             self._deleted_comments.clear()
             self._deleted_pendings.clear()
             self._write_unlocked(self._state)
             # After a successful write, local adds are durable on disk.
             self._locally_added_pendings -= set(self._state.pending_webhooks)
+            self._locally_added_comments -= set(self._state.comments)
             self._dirty = False
 
     def mark_dirty(self) -> None:
@@ -561,6 +650,28 @@ class StateStore:
             mapping.updated_at = _utc_now()
             self._dirty = True
 
+    def set_issue_closed(
+        self,
+        gitcode_repo: str,
+        gitcode_issue_number: int,
+        *,
+        closed: bool,
+        closed_at: str | None = None,
+    ) -> None:
+        """Record close time for comment retention; clear on reopen."""
+        with self._lock:
+            mapping = self._state.issues.get(
+                issue_key(gitcode_repo, gitcode_issue_number)
+            )
+            if mapping is None:
+                return
+            if closed:
+                mapping.closed_at = (closed_at or "").strip() or _utc_now()
+            else:
+                mapping.closed_at = ""
+            mapping.updated_at = _utc_now()
+            self._dirty = True
+
     def get_issue_by_id(
         self, gitcode_repo: str, issue_id: str
     ) -> Optional[IssueMapping]:
@@ -609,6 +720,7 @@ class StateStore:
             mapping.updated_at = now
             self._state.comments[key] = mapping
             self._deleted_comments.discard(key)
+            self._locally_added_comments.add(key)
             if mapping.github_repo and mapping.github_comment_id:
                 gh_key = github_comment_index_key(
                     mapping.github_repo, mapping.github_comment_id
@@ -634,6 +746,7 @@ class StateStore:
             key = comment_key(gitcode_repo, issue_number, comment_id)
             mapping = self._state.comments.pop(key, None)
             self._deleted_comments.add(key)
+            self._locally_added_comments.discard(key)
             if mapping is None:
                 return
             if mapping.github_repo and mapping.github_comment_id:
@@ -643,6 +756,101 @@ class StateStore:
                 if self._state.github_comment_index.get(gh_key) == key:
                     del self._state.github_comment_index[gh_key]
             self._dirty = True
+
+    def prune_stale_comments(
+        self,
+        *,
+        retention_days: int,
+        now: datetime | None = None,
+    ) -> CommentPruneStats:
+        """For issues closed longer than ``retention_days``:
+
+        1. Drop their comment mappings (PVC tombstones via ``_deleted_comments``).
+        2. Compact issue rows (clear hashes / write meta; keep id pairing).
+
+        Issue mappings are never deleted. ``retention_days <= 0`` disables both.
+        """
+        stats = CommentPruneStats()
+        days = int(retention_days)
+        if days <= 0:
+            return stats
+        current = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        else:
+            current = current.astimezone(timezone.utc)
+        cutoff = current - timedelta(days=days)
+
+        with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
+            closed_keys: list[str] = []
+            for key, mapping in self._state.issues.items():
+                closed_at = _parse_iso_utc(mapping.closed_at)
+                if closed_at is None:
+                    continue
+                stats.scanned_closed_issues += 1
+                if closed_at <= cutoff:
+                    closed_keys.append(key)
+
+            if not closed_keys:
+                return stats
+
+            for key in closed_keys:
+                mapping = self._state.issues.get(key)
+                if mapping is None:
+                    continue
+                if _compact_closed_issue_fields(mapping):
+                    stats.compacted_issues += 1
+
+            closed_set = set(closed_keys)
+            to_remove: list[str] = []
+            for key, mapping in self._state.comments.items():
+                parent = issue_key(mapping.gitcode_repo, mapping.gitcode_issue_number)
+                if parent in closed_set:
+                    to_remove.append(key)
+
+            for key in to_remove:
+                mapping = self._state.comments.pop(key, None)
+                self._deleted_comments.add(key)
+                self._locally_added_comments.discard(key)
+                if mapping is None:
+                    continue
+                if mapping.github_repo and mapping.github_comment_id:
+                    gh_key = github_comment_index_key(
+                        mapping.github_repo, mapping.github_comment_id
+                    )
+                    if self._state.github_comment_index.get(gh_key) == key:
+                        del self._state.github_comment_index[gh_key]
+                stats.pruned_comments += 1
+
+            if stats.any_changed:
+                self._dirty = True
+        return stats
+
+    def maybe_prune_stale_comments(
+        self,
+        *,
+        retention_days: int,
+        min_interval_seconds: float = 3600.0,
+        now: datetime | None = None,
+        force: bool = False,
+    ) -> CommentPruneStats:
+        """Throttled wrapper around ``prune_stale_comments`` (default once/hour)."""
+        days = int(retention_days)
+        if days <= 0:
+            return CommentPruneStats()
+        interval = max(0.0, float(min_interval_seconds))
+        mono = time.monotonic()
+        with self._lock:
+            if (
+                not force
+                and interval > 0
+                and self._last_comment_prune_mono > 0
+                and mono - self._last_comment_prune_mono < interval
+            ):
+                return CommentPruneStats()
+            self._last_comment_prune_mono = mono
+        return self.prune_stale_comments(retention_days=days, now=now)
 
     def set_comment_sync_meta(
         self,

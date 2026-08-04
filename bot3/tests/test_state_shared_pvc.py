@@ -79,6 +79,124 @@ def test_peer_save_does_not_resurrect_deleted_pending(tmp_path: Path) -> None:
     assert reloaded.get_pending_webhook("p1") is None
 
 
+def test_peer_save_does_not_resurrect_deleted_comment(tmp_path: Path) -> None:
+    """Shared PVC: peer memory must not rewrite a comment the owner deleted."""
+    from bot3_issue_sync.state import CommentMapping, IssueMapping
+
+    path = tmp_path / "shared.json"
+    owner = StateStore(path, reload_on_save=True)
+    owner.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=1,
+            github_repo="gh/repo",
+            github_issue_number=10,
+        )
+    )
+    owner.put_comment(
+        CommentMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=1,
+            gitcode_comment_id="c1",
+            github_repo="gh/repo",
+            github_issue_number=10,
+            github_comment_id=101,
+        )
+    )
+    owner.save()
+    peer = StateStore(path, reload_on_save=True)
+    assert peer.get_comment("gc/repo", 1, "c1") is not None
+    owner.delete_comment("gc/repo", 1, "c1")
+    owner.save()
+    assert owner.get_comment("gc/repo", 1, "c1") is None
+    # Peer still has a stale in-memory copy; its save must not resurrect.
+    peer.save()
+    reloaded = StateStore(path, reload_on_save=True)
+    assert reloaded.get_comment("gc/repo", 1, "c1") is None
+
+
+def test_peer_save_does_not_resurrect_pruned_comment(tmp_path: Path) -> None:
+    """After owner prune+save (tombstones cleared), peer stale memory must not revive."""
+    from datetime import datetime, timedelta, timezone
+
+    from bot3_issue_sync.state import CommentMapping, IssueMapping
+
+    path = tmp_path / "shared.json"
+    now = datetime(2026, 8, 4, tzinfo=timezone.utc)
+    old = (now - timedelta(days=100)).isoformat()
+    owner = StateStore(path, reload_on_save=True)
+    owner.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=1,
+            github_repo="gh/repo",
+            github_issue_number=10,
+            closed_at=old,
+        )
+    )
+    owner.put_comment(
+        CommentMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=1,
+            gitcode_comment_id="c1",
+            github_repo="gh/repo",
+            github_issue_number=10,
+            github_comment_id=101,
+        )
+    )
+    owner.save()
+    peer = StateStore(path, reload_on_save=True)
+    assert peer.get_comment("gc/repo", 1, "c1") is not None
+    stats = owner.prune_stale_comments(retention_days=90, now=now)
+    assert stats.pruned_comments == 1
+    owner.save()
+    peer.save()
+    reloaded = StateStore(path, reload_on_save=True)
+    assert reloaded.get_comment("gc/repo", 1, "c1") is None
+
+
+def test_local_put_comment_survives_merge_before_disk(tmp_path: Path) -> None:
+    """Memory-only comments this process just wrote must still be kept on save."""
+    from bot3_issue_sync.state import CommentMapping, IssueMapping
+
+    path = tmp_path / "shared.json"
+    peer = StateStore(path, reload_on_save=True)
+    peer.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/other",
+            gitcode_issue_number=2,
+            github_repo="gh/other",
+            github_issue_number=20,
+        )
+    )
+    peer.save()
+
+    local = StateStore(path, reload_on_save=True)
+    local.put_comment(
+        CommentMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=1,
+            gitcode_comment_id="c-new",
+            github_repo="gh/repo",
+            github_issue_number=10,
+            github_comment_id=999,
+        )
+    )
+    # Peer writes unrelated state; local save must keep the unsaved comment.
+    peer.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/other",
+            gitcode_issue_number=2,
+            github_repo="gh/other",
+            github_issue_number=21,
+        )
+    )
+    peer.save()
+    local.save()
+    reloaded = StateStore(path, reload_on_save=True)
+    assert reloaded.get_comment("gc/repo", 1, "c-new") is not None
+
+
 def test_scheduled_status_not_persisted_to_disk(tmp_path: Path) -> None:
     """Ephemeral queue claims must be written as pending so peers cannot orphan."""
     import json
