@@ -98,7 +98,11 @@ class GitCodeWritebackService:
 
     def _client_for_body(self, body: str) -> GitCodeCommentClient:
         if self._ci_pipeline_client is not None and is_bare_ci_pipeline_comment(body):
-            log("bot2", "gitcode create_comment using CI-PIPELINE-TOKEN for bare ci-pipeline")
+            log(
+                "bot2",
+                "gitcode create_comment using CI-PIPELINE-TOKEN for bare "
+                "ci-pipeline / ci-pipeline-enterprise",
+            )
             return self._ci_pipeline_client
         return self._client
 
@@ -156,6 +160,10 @@ class GitCodeWritebackService:
         path: Optional[str] = None,
         position: Optional[int] = None,
     ) -> str:
+        # Defense in depth: bare CI triggers must be exact one-line tokens.
+        if is_bare_ci_pipeline_comment(body):
+            lines = [line.strip() for line in (body or "").splitlines() if line.strip()]
+            body = lines[0] if lines else (body or "").strip()
         created = self._client_for_body(body).pulls.create_comment(
             number=gitcode_pr,
             body=body,

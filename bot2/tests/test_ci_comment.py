@@ -189,8 +189,15 @@ def test_denylist_blocks_pipeline_running_notice() -> None:
 
 
 def test_denylist_blocks_bare_ci_pipeline_command() -> None:
-    """Bare ci-pipeline must not bounce GitCode→GitHub after reverse posts it raw."""
-    for body in ("ci-pipeline", "CI-Pipeline", "ci-pipeline\n"):
+    """Bare CI pipeline triggers must not bounce GitCode→GitHub after reverse posts."""
+    for body in (
+        "ci-pipeline",
+        "CI-Pipeline",
+        "ci-pipeline\n",
+        "ci-pipeline-enterprise",
+        "CI-Pipeline-Enterprise",
+        "ci-pipeline-enterprise\n",
+    ):
         assert is_denylisted_comment(body) is True
         assert should_sync_comment(
             GitCodeComment(comment_id="1", body=body),

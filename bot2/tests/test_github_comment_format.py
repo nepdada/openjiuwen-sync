@@ -32,8 +32,14 @@ def test_format_does_not_look_like_markdown_reference_link() -> None:
 def test_format_command_only_is_bare_without_marker() -> None:
     bare = format_github_to_gitcode_comment(author="openjiuwenai", body="ci-pipeline")
     assert bare == "ci-pipeline"
+    enterprise = format_github_to_gitcode_comment(
+        author="openjiuwenai", body="ci-pipeline-enterprise"
+    )
+    assert enterprise == "ci-pipeline-enterprise"
     assert "on GitHub:" not in bare
+    assert "on GitHub:" not in enterprise
     assert REVERSE_META_START not in bare
+    assert REVERSE_META_START not in enterprise
 
     slash = format_github_to_gitcode_comment(author="openjiuwenai", body="/lgtm")
     assert slash == "/lgtm"
@@ -41,6 +47,17 @@ def test_format_command_only_is_bare_without_marker() -> None:
 
     # Trailing whitespace/newlines from GitHub must not survive.
     assert format_github_to_gitcode_comment(author="a", body="ci-pipeline\n") == "ci-pipeline"
+    assert (
+        format_github_to_gitcode_comment(author="a", body="ci-pipeline-enterprise\n")
+        == "ci-pipeline-enterprise"
+    )
+    assert (
+        format_github_to_gitcode_comment(author="a", body="\nci-pipeline-enterprise\n")
+        == "ci-pipeline-enterprise"
+    )
+    assert "\n" not in format_github_to_gitcode_comment(
+        author="a", body="ci-pipeline-enterprise\n"
+    )
     assert format_github_to_gitcode_comment(author="a", body="/approve\n") == "/approve"
 
 

@@ -1,4 +1,4 @@
-"""CI-PIPELINE-TOKEN is only used when reverse-posting bare ``ci-pipeline``."""
+"""CI-PIPELINE-TOKEN is used when reverse-posting bare CI pipeline triggers."""
 
 from __future__ import annotations
 
@@ -14,8 +14,12 @@ from shared.gitcode_comments.rules import is_bare_ci_pipeline_comment
 def test_is_bare_ci_pipeline_comment() -> None:
     assert is_bare_ci_pipeline_comment("ci-pipeline")
     assert is_bare_ci_pipeline_comment("CI-Pipeline\n")
+    assert is_bare_ci_pipeline_comment("ci-pipeline-enterprise")
+    assert is_bare_ci_pipeline_comment("CI-Pipeline-Enterprise\n")
     assert not is_bare_ci_pipeline_comment("/ci-pipeline")
+    assert not is_bare_ci_pipeline_comment("/ci-pipeline-enterprise")
     assert not is_bare_ci_pipeline_comment("ci-pipeline please")
+    assert not is_bare_ci_pipeline_comment("ci-pipeline-enterprise please")
     assert not is_bare_ci_pipeline_comment("/lgtm")
 
 
@@ -42,14 +46,21 @@ def test_write_comment_uses_ci_pipeline_client_only_for_bare_ci_pipeline() -> No
     special.pulls.create_comment.return_value = SimpleNamespace(id="gc-ci-1")
     writeback = GitCodeWritebackService(main, ci_pipeline_client=special)
 
-    writeback.write_comment(
-        gitcode_owner="o",
-        gitcode_repo="r",
-        gitcode_pr=1,
-        comment=GitHubPRComment(1, "ci-pipeline", "alice"),
-    )
-    special.pulls.create_comment.assert_called_once()
-    main.pulls.create_comment.assert_not_called()
+    for body in ("ci-pipeline", "ci-pipeline-enterprise", "ci-pipeline-enterprise\n"):
+        special.reset_mock()
+        main.reset_mock()
+        special.pulls.create_comment.return_value = SimpleNamespace(id="gc-ci-1")
+        writeback.write_comment(
+            gitcode_owner="o",
+            gitcode_repo="r",
+            gitcode_pr=1,
+            comment=GitHubPRComment(1, body, "alice"),
+        )
+        special.pulls.create_comment.assert_called_once()
+        posted = special.pulls.create_comment.call_args.kwargs["body"]
+        assert posted in {"ci-pipeline", "ci-pipeline-enterprise"}
+        assert "\n" not in posted
+        main.pulls.create_comment.assert_not_called()
 
     special.reset_mock()
     main.reset_mock()

@@ -8,7 +8,10 @@ from bot2_ci_writeback.sync.issue_links import (
     compose_github_pr_lookups,
     rewrite_github_issue_refs,
 )
-from shared.gitcode_comments.rules import is_command_only_comment
+from shared.gitcode_comments.rules import (
+    is_bare_ci_pipeline_comment,
+    is_command_only_comment,
+)
 
 if TYPE_CHECKING:
     from bot2_ci_writeback.sync.issue_links import (
@@ -51,17 +54,22 @@ def format_github_to_gitcode_comment(
     Visible text comes first; the HTML marker is last so UIs that hide HTML
     comments still show the author line and body.
 
-    Command-only bodies (``/lgtm``, ``ci-pipeline``, …) are posted **bare** —
-    no attribution line, no reverse marker, and no trailing newline — so
-    GitCode-side bots can parse them with exact string match. Forward denylist
-    blocks those same bodies from syncing back to GitHub.
+    Command-only bodies (``/lgtm``, ``ci-pipeline``, ``ci-pipeline-enterprise``, …)
+    are posted **bare** — no attribution line, no reverse marker, and no trailing
+    newline — so GitCode-side bots can parse them with exact string match. Forward
+    denylist blocks those same bodies from syncing back to GitHub.
 
     Mapped GitHub ``#N`` refs become GitCode links (Bot3 issue first, then
     Bot1/Bot4 PR→MR, then bot4-pr-sync-meta on the PR body); unmapped refs stay
     unchanged.
     """
     if is_command_only_comment(body):
-        return (body or "").rstrip()
+        # Exact single-line tokens (esp. ci-pipeline / ci-pipeline-enterprise):
+        # GitCode bots reject trailing/leading newlines.
+        lines = [line.strip() for line in (body or "").splitlines() if line.strip()]
+        if len(lines) == 1 and is_bare_ci_pipeline_comment(lines[0]):
+            return lines[0]
+        return "\n".join(lines)
 
     login = (author or "").strip() or "unknown"
     text = rewrite_github_issue_refs(

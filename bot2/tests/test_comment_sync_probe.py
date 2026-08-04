@@ -16,6 +16,7 @@ from bot2_ci_writeback.scanner.ci_comment import (
 def test_denylist_block_reason_snippets() -> None:
     assert denylist_block_reason("/lgtm") == "denylist_command_only"
     assert denylist_block_reason("ci-pipeline") == "denylist_command_only"
+    assert denylist_block_reason("ci-pipeline-enterprise") == "denylist_command_only"
     assert denylist_block_reason("欢迎来到 openJiuwen 社区") == "denylist_snippet:欢迎来到"
     assert (
         denylist_block_reason(

@@ -94,6 +94,15 @@ _SLASH_COMMAND_RE = re.compile(r"^/[a-z][a-z0-9\-]*(?:\s.*)?$", re.IGNORECASE)
 BARE_COMMAND_TOKENS = frozenset(
     {
         "ci-pipeline",
+        "ci-pipeline-enterprise",
+    }
+)
+
+# Bare CI trigger commands posted with ``CI-PIPELINE-TOKEN`` on reverse sync.
+BARE_CI_PIPELINE_TOKENS = frozenset(
+    {
+        "ci-pipeline",
+        "ci-pipeline-enterprise",
     }
 )
 
@@ -142,16 +151,16 @@ def is_command_only_comment(body: str) -> bool:
 
 
 def is_bare_ci_pipeline_comment(body: str) -> bool:
-    """True for a single bare ``ci-pipeline`` line (no leading slash).
+    """True for a single bare CI pipeline trigger line (no leading slash).
 
-    Used when Bot2 should post with ``CI-PIPELINE-TOKEN`` instead of the
-    default GitCode token.
+    Matches ``ci-pipeline`` and ``ci-pipeline-enterprise``. Used when Bot2
+    should post with ``CI-PIPELINE-TOKEN`` instead of the default GitCode token.
     """
     text = _strip_html(body).strip()
     if not text:
         return False
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    return len(lines) == 1 and lines[0].lower() == "ci-pipeline"
+    return len(lines) == 1 and lines[0].lower() in BARE_CI_PIPELINE_TOKENS
 
 
 def is_denylisted_comment(body: str) -> bool:

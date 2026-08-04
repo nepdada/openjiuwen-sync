@@ -72,7 +72,8 @@ class Bot2Config:
     # Tombstones themselves are kept forever so webhooks keep skipping.
     # 0 disables that compact pass (mark_cleaned_up still compacts immediately).
     state_prune_retention_days: int = 30
-    # Optional token used only when reverse-posting bare ``ci-pipeline`` to GitCode.
+    # Optional token used only when reverse-posting bare ``ci-pipeline`` /
+    # ``ci-pipeline-enterprise`` to GitCode.
     # Env: ``CI-PIPELINE-TOKEN`` (or ``CI_PIPELINE_TOKEN`` / ``CI_PIPELINE_TOKEN_FILE``).
     ci_pipeline_token: str = ""
 
