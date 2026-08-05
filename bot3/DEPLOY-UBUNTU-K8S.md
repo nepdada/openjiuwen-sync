@@ -53,7 +53,7 @@ GitHub 目标仓 Issues / Comments  ← App installation token
 - **replicas 必须 1**：映射状态为本地 JSON，多 Pod 会重复建 Issue / 评论。
 - **需要 Ingress**：生产默认 `CMD serve`。
 - 与其他 Bot **共用** `prow`；**独立** PVC `bot3-data`；**GitHub App 与 Bot2 共用** `bot2-studio-github-app`（PEM：`openjiuwen-ai-bot.pem`）；**Webhook Secret 与 Bot0 共用** `bot0-webhook`（文件：`gitcode-webhook-secret`）。
-- 若与 Bot 0 共用同一 nip.io 主机，**不要**占用 Bot 0 的 `/gitcode/webhook`，请用独立主机名（§8a）或路径 `/bot3/gitcode/webhook`（§8b）。
+- 与其它 bot 共用同一 nip.io 主机时，使用路径 `/bot3/gitcode/webhook`（§8a）。
 
 ---
 
@@ -313,33 +313,16 @@ sed "s|REPLACE_ME_IMAGE|${BOT3_IMAGE}|g" bot3/deploy/bot3-deploy.yaml | kubectl 
 
 
 
-### 8a. 推荐：独立主机名
+### 8a. 推荐：与 Bot 1 共用 `${PUBLIC_IP}.nip.io`（path `/bot3/...`）
 
-避免与 Bot 0 的 `/gitcode/webhook` 冲突：
+正式方案：一张 TLS 证书，path `/bot3/...`。
 
 ```bash
 export PUBLIC_IP=111.119.247.215   # 换成公网 IP
-export NIPIO_HOST="bot3.${PUBLIC_IP}.nip.io"
+export NIPIO_HOST="${PUBLIC_IP}.nip.io"
 export INGRESS_CLASS=traefik       # 或 nginx
 export CLUSTER_ISSUER=letsencrypt-prod
 
-sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
-    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
-    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
-    bot3/deploy/nipio/ingress-bot3.yaml | kubectl apply -f -
-
-# GitCode Payload URL:
-#   https://${NIPIO_HOST}/gitcode/webhook
-curl -sS "https://${NIPIO_HOST}/healthz"
-# 期望：{"ok": true, "service": "bot3-issue-sync"}
-```
-
-
-
-### 8b. 备选：与 Bot 1 共用 `${PUBLIC_IP}.nip.io`（path `/bot3/...`）
-
-```bash
-export NIPIO_HOST="${PUBLIC_IP}.nip.io"
 sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
     -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
     -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
@@ -347,34 +330,36 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 
 # GitCode: https://${NIPIO_HOST}/bot3/gitcode/webhook
 # Health:  https://${NIPIO_HOST}/bot3/healthz
+curl -sS "https://${NIPIO_HOST}/bot3/healthz"
+# 期望：{"ok": true, "service": "bot3-issue-sync"}
 ```
 
 
 
-### 8c. GitCode 平台侧 webhook
+### 8b. GitCode 平台侧 webhook
 
 在目标 GitCode 仓库（或 org）添加 Webhook：
 
 
 | 项            | 值                                                         |
 | ------------ | --------------------------------------------------------- |
-| URL          | §8a 或 §8b 的 `/gitcode/webhook`                            |
+| URL          | `https://${NIPIO_HOST}/bot3/gitcode/webhook` |
 | Secret Token | 与 `bot0-webhook` / `gitcode-webhook-secret` 一致（与 Bot0 相同） |
 | 触发           | Issue 创建/更新/关闭/重开；Issue 评论创建/更新（按平台实际事件名勾选）               |
 
 
 Bot 3 校验请求头 `X-GitCode-Token` 或 `X-Gitlab-Token`（shared-token 比较）。
 
-### 8d. GitHub 平台侧 webhook（启用反向同步）
+### 8c. GitHub 平台侧 webhook（启用反向同步）
 
-Ingress 模板已包含 GitHub 路径（§8a `/github/webhook`，§8b `/bot3/github/webhook`；studio 见 §11）。重新 `kubectl apply` Ingress 后即可。
+Ingress 模板已包含 GitHub 路径（`/bot3/github/webhook`；studio：`/bot3-studio/github/webhook`）。重新 `kubectl apply` Ingress 后即可。
 
 在每个目标 GitHub 仓库的 **Settings → Webhooks** 添加（或用已安装的 GitHub App 订阅 `Issues` / `Issue comments`，Payload URL 指向 Bot3）：
 
 
 | 项            | 值                                                                                                                |
 | ------------ | ---------------------------------------------------------------------------------------------------------------- |
-| Payload URL  | `https://${NIPIO_HOST}/github/webhook`（若用 §8b：`/bot3/github/webhook`；studio 共用路径：`/bot3-studio/github/webhook`）  |
+| Payload URL  | `https://${NIPIO_HOST}/bot3/github/webhook`（studio：`/bot3-studio/github/webhook`）  |
 | Content type | `application/json`                                                                                               |
 | Secret       | 与 Bot1 相同：主机文件 `/opt/prowx-secrets/github-webhook-secret` 的内容（K8s `bot1-webhook` → `BOT3_GITHUB_WEBHOOK_SECRET`） |
 | Events       | 选择 **Let me select individual events**，勾选 `Issues` 和 `Issue comments`                                            |
@@ -574,21 +559,7 @@ kubectl -n prow rollout status deployment/bot3-issue-sync-studio
 
 
 
-### D. Ingress（二选一）
-
-**独立主机名：**
-
-```bash
-export NIPIO_HOST="bot3-studio.${PUBLIC_IP}.nip.io"
-sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
-    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
-    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
-    bot3/deploy/nipio/ingress-bot3-studio.yaml | kubectl apply -f -
-# GitCode: https://${NIPIO_HOST}/gitcode/webhook
-# GitHub:  https://${NIPIO_HOST}/github/webhook
-```
-
-**共用路径：**
+### D. Ingress（共用 Bot 1 nip.io host，path `/bot3-studio/...`）
 
 ```bash
 export NIPIO_HOST="${PUBLIC_IP}.nip.io"   # 与 Bot1 等同主机
@@ -740,8 +711,6 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 kubectl -n prow get ingress bot3-studio-webhook-shared -o yaml | grep -A2 github
 ```
 
-独立主机名则 apply `ingress-bot3-studio.yaml`。
-
 #### 6）配置 GitHub webhook（测试仓）
 
 在 **GitHub 测试仓**（`BOT_MIRROR_MAP` 右侧，如 `openJiuwen/test-sync`）→ Settings → Webhooks → Add webhook：
@@ -749,7 +718,7 @@ kubectl -n prow get ingress bot3-studio-webhook-shared -o yaml | grep -A2 github
 
 | 项            | 值                                                                             |
 | ------------ | ----------------------------------------------------------------------------- |
-| Payload URL  | `https://${NIPIO_HOST}/bot3-studio/github/webhook`（独立主机则为 `…/github/webhook`） |
+| Payload URL  | `https://${NIPIO_HOST}/bot3-studio/github/webhook` |
 | Content type | `application/json`                                                            |
 | Secret       | `cat /opt/prowx-secrets/github-webhook-secret` 的内容（与 Bot1 完全相同）               |
 | SSL          | Enable                                                                        |
@@ -841,7 +810,7 @@ kubectl -n prow logs -l app=bot3-issue-sync-studio -f
 | GitHub 无 Issue 但日志 created             | App 未安装到目标 org，或 Issues 写权限不足                                                               |
 | 重复镜像 Issue                             | `replicas > 1` 或 PVC 未挂载导致状态丢失                                                              |
 | ImagePullBackOff                       | 多节点未 push 镜像到仓库                                                                             |
-| Ingress 与 Bot 0 互相抢 `/gitcode/webhook` | 改用 `bot3.*.nip.io` 或 `/bot3/gitcode/webhook`                                                |
+| Ingress 与其它 bot 抢路径 | 使用 `/bot3/gitcode/webhook`（§8a） |
 
 
 ---

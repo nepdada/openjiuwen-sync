@@ -8,6 +8,7 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
+from urllib.parse import urlparse
 
 from bot0_gitcode_sync.handler import MergeEventHandler
 from bot0_gitcode_sync.git_sync import GitSyncError
@@ -21,6 +22,34 @@ MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 
 _inflight_lock = threading.Lock()
 _inflight_deliveries: set[str] = set()
+
+
+def normalize_request_path(path: str) -> str:
+    return urlparse(path).path.rstrip("/") or "/"
+
+
+def is_health_path(path: str) -> bool:
+    """Accept ``/health`` and prefixed forms like ``/bot0/health``."""
+    normalized = normalize_request_path(path)
+    return (
+        normalized in {"/", "/health", "/healthz"}
+        or normalized.endswith("/health")
+        or normalized.endswith("/healthz")
+    )
+
+
+def is_gitcode_webhook_path(path: str) -> bool:
+    """Accept bare and path-prefixed GitCode webhook URLs.
+
+    Canonical shared-host paths: ``/bot0/gitcode/webhook``, ``/bot0-studio/gitcode/webhook``.
+    Legacy aliases kept for cutover: ``/webhook``, ``/gitcode/webhook``, ``/gitcode-studio/webhook``.
+    """
+    normalized = normalize_request_path(path)
+    return (
+        normalized == "/webhook"
+        or normalized.endswith("/gitcode/webhook")
+        or normalized.endswith("/gitcode-studio/webhook")
+    )
 
 
 def _claim_delivery(delivery_id: str) -> bool:
@@ -72,7 +101,7 @@ class WebhookServer:
                 return
 
             def do_GET(self) -> None:
-                if self.path.rstrip("/") in {"", "/health", "/healthz"}:
+                if is_health_path(self.path):
                     self._json(
                         200,
                         {
@@ -95,8 +124,8 @@ class WebhookServer:
                     self._json(500, {"error": "internal server error"})
 
             def _handle_post(self, handler_factory, secret: str) -> None:
-                path = self.path.rstrip("/")
-                if path not in {"/webhook", "/gitcode/webhook", "/gitcode-studio/webhook"}:
+                path = normalize_request_path(self.path)
+                if not is_gitcode_webhook_path(path):
                     self._json(404, {"error": "not found"})
                     return
 

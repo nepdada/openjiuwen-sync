@@ -1,4 +1,4 @@
-# Share the existing Bot 1 nip.io host — use /bot2/* paths only
+# Preferred (canonical): share Bot 1 nip.io host — /bot2/* paths only
 # (do NOT take /webhook, /gitcode/webhook, or /bot2-studio/*).
 #
 #   export PUBLIC_IP=111.119.247.215

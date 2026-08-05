@@ -1,10 +1,20 @@
-# Add Bot 0 paths to an EXISTING Bot 1 nip.io Ingress (same host, no second certificate).
+# Preferred: share Bot 1 nip.io host — /bot0/* paths (one TLS cert: bot1-webhook-tls).
+# Legacy aliases /gitcode/webhook kept during cutover; remove after GitCode URLs updated.
 #
-# Merge these paths into bot1-webhook Ingress manually, or apply as a separate Ingress
-# with the same host (cert-manager reuses the existing TLS secret if host matches).
+#   export PUBLIC_IP=111.119.247.215
+#   export NIPIO_HOST="${PUBLIC_IP}.nip.io"
+#   export INGRESS_CLASS=traefik
+#   export CLUSTER_ISSUER=letsencrypt-prod
 #
-# GitCode Payload URL when sharing Bot 1 host:
-#   https://${NIPIO_HOST}/gitcode/webhook
+#   sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
+#       -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
+#       -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
+#       bot0/deploy/nipio/ingress-bot0-shared-path.yaml | kubectl apply -f -
+#
+# URLs:
+#   GitCode (canonical): https://${NIPIO_HOST}/bot0/gitcode/webhook
+#   GitCode (legacy):    https://${NIPIO_HOST}/gitcode/webhook
+#   Health:              https://${NIPIO_HOST}/bot0/health
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -23,6 +33,14 @@ spec:
     - host: REPLACE_ME_NIPIO_HOST
       http:
         paths:
+          - path: /bot0/gitcode/webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: bot0-gitcode-sync
+                port:
+                  number: 80
+          # Legacy alias — delete after GitCode Payload URL points at /bot0/...
           - path: /gitcode/webhook
             pathType: Prefix
             backend:

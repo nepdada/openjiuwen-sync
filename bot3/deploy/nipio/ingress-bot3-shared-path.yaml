@@ -1,5 +1,5 @@
-# Share an existing nip.io host (e.g. Bot 1) — use /bot3/* paths only.
-# Do NOT take /gitcode/webhook (that belongs to Bot 0 / Bot 1 shared layouts).
+# Preferred (canonical): share Bot 1 nip.io host — /bot3/* paths only.
+# Do NOT take /gitcode/webhook (Bot 0 legacy alias during cutover).
 #
 #   export PUBLIC_IP=111.119.247.215
 #   export NIPIO_HOST="${PUBLIC_IP}.nip.io"

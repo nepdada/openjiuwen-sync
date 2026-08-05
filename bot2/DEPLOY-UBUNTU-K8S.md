@@ -291,30 +291,16 @@ kubectl -n prow exec deploy/bot2-ci-writeback -- \
   python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8081/health').read().decode())"
 ```
 
-### 8E. Ingress（与 Studio **分开**；二选一）
+### 8E. Ingress（与 Studio 分开；共用 Bot 1 nip.io host）
 
-**推荐：独立主机名**（与 `bot2-studio.${IP}.nip.io` 对称）
+正式方案：path `/bot2/...`（一张证书）。
 
 ```bash
 export PUBLIC_IP=111.119.247.215   # 换成公网 IP
-export NIPIO_HOST="bot2.${PUBLIC_IP}.nip.io"
+export NIPIO_HOST="${PUBLIC_IP}.nip.io"
 export INGRESS_CLASS=traefik
 export CLUSTER_ISSUER=letsencrypt-prod
 
-sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
-    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
-    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
-    bot2/deploy/nipio/ingress-bot2.yaml | kubectl apply -f -
-
-# GitCode: https://bot2.${PUBLIC_IP}.nip.io/gitcode/webhook
-# GitHub:  https://bot2.${PUBLIC_IP}.nip.io/github/webhook
-curl -sS "https://${NIPIO_HOST}/health"
-```
-
-**备选：与 Bot 1 共用** `${PUBLIC_IP}.nip.io`（path `/bot2/...`；勿占 `/bot2-studio/...`）
-
-```bash
-export NIPIO_HOST="${PUBLIC_IP}.nip.io"
 sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
     -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
     -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
@@ -322,12 +308,16 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 
 # GitCode: https://${NIPIO_HOST}/bot2/gitcode/webhook
 # GitHub:  https://${NIPIO_HOST}/bot2/github/webhook
+curl -sS -o /dev/null -w "%{http_code}\n" -X POST \
+  "https://${NIPIO_HOST}/bot2/gitcode/webhook" \
+  -H 'Content-Type: application/json' -d '{}'
+# 期望：401（无 Secret），不是 404
 ```
 
 | | 生产 | Studio |
 | --- | --- | --- |
-| 推荐 Host | `bot2.${IP}.nip.io` | `bot2-studio.${IP}.nip.io` |
-| 共用 Host 时 path | `/bot2/...` | `/bot2-studio/...` |
+| Host | `${IP}.nip.io` | 同左 |
+| Path | `/bot2/...` | `/bot2-studio/...` |
 | Secret | 同一 `bot2-webhook` | 同一 `bot2-webhook` |
 
 ### 8F. 平台侧 webhook（只绑**生产仓**）
@@ -338,7 +328,7 @@ Secret 值与 Studio 相同（文件内容），**URL 用上面生产 Ingress**�
 
 | 项 | 值 |
 | --- | --- |
-| URL | `https://bot2.<IP>.nip.io/gitcode/webhook`（或 shared `/bot2/gitcode/webhook`） |
+| URL | `https://<IP>.nip.io/bot2/gitcode/webhook` |
 | Secret | `cat /opt/prowx-secrets/gitcode-webhook-secret` |
 | 事件 | 评论 / Note（与 studio 一致，能触发评论变更即可） |
 
@@ -346,7 +336,7 @@ Secret 值与 Studio 相同（文件内容），**URL 用上面生产 Ingress**�
 
 | 项 | 值 |
 | --- | --- |
-| URL | `https://bot2.<IP>.nip.io/github/webhook`（或 shared `/bot2/github/webhook`） |
+| URL | `https://<IP>.nip.io/bot2/github/webhook` |
 | Secret | `cat /opt/prowx-secrets/github-webhook-secret` |
 | Content type | `application/json` |
 | 事件 | **Issue comments**、**Pull request review comments**、**Pull request reviews**（submitted） |
@@ -478,8 +468,8 @@ Studio 默认跑 `serve`（Ingress 收双向 webhook + 低频 reconcile），用
 | 资源             | 生产                         | Studio                                           |
 | -------------- | -------------------------- | ------------------------------------------------ |
 | Deployment     | `bot2-ci-writeback`        | `bot2-ci-writeback-studio`                       |
-| Ingress Host（推荐） | `bot2.${IP}.nip.io` | `bot2-studio.${IP}.nip.io` |
-| Ingress path（共用 Host） | `/bot2/...` | `/bot2-studio/...` |
+| Ingress Host | `${IP}.nip.io`（共用） | 同左 |
+| Ingress path | `/bot2/...` | `/bot2-studio/...` |
 | CMD            | `serve`（deploy YAML）                  | `serve`（deploy YAML）                          |
 | PVC            | `bot2-data` → `/data/bot2` | `bot2-studio-data` → `/data/bot2-studio`         |
 | ConfigMap      | `bot2-env` ← `bot2.env`    | `bot2-studio-env` ← `bot2-studio.env`            |
@@ -589,30 +579,14 @@ kubectl -n prow rollout status deployment/bot2-ci-writeback-studio
 
 
 
-### D. Ingress（二选一）
-
-**推荐：独立主机名**
+### D. Ingress（共用 Bot 1 nip.io host，path `/bot2-studio/...`）
 
 ```bash
 export PUBLIC_IP=111.119.247.215   # 换成公网 IP
-export NIPIO_HOST="bot2-studio.${PUBLIC_IP}.nip.io"
+export NIPIO_HOST="${PUBLIC_IP}.nip.io"
 export INGRESS_CLASS=traefik
 export CLUSTER_ISSUER=letsencrypt-prod
 
-sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
-    -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
-    -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
-    bot2/deploy/nipio/ingress-bot2-studio.yaml | kubectl apply -f -
-
-# GitCode: https://${NIPIO_HOST}/gitcode/webhook
-# GitHub:  https://${NIPIO_HOST}/github/webhook
-curl -sS "https://${NIPIO_HOST}/health"
-```
-
-**备选：与 Bot 1 共用** `${PUBLIC_IP}.nip.io`（path `/bot2-studio/...`）
-
-```bash
-export NIPIO_HOST="${PUBLIC_IP}.nip.io"
 sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
     -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
     -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
@@ -626,7 +600,7 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 
 ### E. 平台侧 webhook（只绑测试仓）
 
-**GitCode**（例 `openJiuwen/test-sync`）：URL = 上面的 `/gitcode/webhook`；Secret = Secret `gitcode` 值；触发评论/Note 类事件。
+**GitCode**（例 `openJiuwen/test-sync`）：URL = `https://${NIPIO_HOST}/bot2-studio/gitcode/webhook`；Secret = Secret `gitcode` 值；触发评论/Note 类事件。
 
 **GitHub**（例 `openJiuwen-ai/test-sync`）：URL = `/github/webhook`；Secret = Secret `github` 值；事件勾选 **Issue comments** + **Pull request review comments**。
 

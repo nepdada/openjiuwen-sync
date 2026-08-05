@@ -17,7 +17,7 @@ Bot 0 与 Bot 1 类似，**必须** 公网 HTTPS 供 GitCode 投递 Merge Reques
 | 原生 MR 导出（可选）：fork 分支 → GitHub PR → merge   | 个人 fork 删分支需 `GITHUB_FORK_TOKEN`（§4）                 |
 | 原生 MR 后台评论同步（可选，与 Bot2 共用黑白名单）        | **不**同步 Bot1 镜像 MR 评论（由 Bot2 负责）                      |
 | 同 GitCode 仓串行处理（`repo_queue`）               | Pod 无 PVC 时，重建会丢状态与 git 缓存                            |
-| `/health` 探针（8082）                            | 与 Bot 1 同 host 时建议用路径 `/gitcode/webhook`              |
+| `/health` 探针（8082）                            | 与 Bot 1 同 host：`/bot0/gitcode/webhook`（见 §8a）              |
 | 不区分 GitCode squash / merge 合入方式            | 原生导出默认推 MR head，不读 webhook `squash` 字段              |
 
 
@@ -43,7 +43,7 @@ Ingress / NodePort / LB
         │
 K8s namespace: prow
   ├── Deployment bot0-gitcode-sync   replicas: 1  （不要扩多副本）
-  │     └── Pod :8082  /webhook  /gitcode/webhook
+  │     └── Pod :8082  /bot0/gitcode/webhook（及 legacy /gitcode/webhook）
   ├── PVC bot0-data  → /data/bot0  (幂等状态 + git 缓存)
   ├── Secret github-token, gitcode-token, bot0-webhook
   └── ConfigMap config (prow-config), bot0-env (可选)
@@ -56,7 +56,7 @@ GitHub 镜像仓 target_branch  ← force push 对齐 GitCode
 
 - **replicas 必须 1**：幂等状态为本地 JSON，多 Pod 会重复 push / 重复关 PR。
 - 与 Bot 1 **共用** Token Secret；**独立** PVC `bot0-data`。
-- 若 Bot 1 已占用同一 nip.io 主机的 `/webhook`，Bot 0 请用 `**/gitcode/webhook`**（见 §8b）。
+- 与 Bot 1 共用同一 nip.io 主机时，Bot 0 使用 **`/bot0/gitcode/webhook`**（见 §8a）。
 
 ---
 
@@ -299,11 +299,11 @@ sed "s|REPLACE_ME_IMAGE|${BOT0_IMAGE}|g" \
 
 
 
-### 8a. nip.io + HTTPS（Bot 0 独立主机名）
+### 8a. nip.io + HTTPS（与 Bot 1 共用主机，path `/bot0/...`）
 
-若 Bot 1 **尚未** 占用 nip.io，或你希望 Bot 0 使用独立 Ingress：
+正式方案：所有 bot 共用 `${PUBLIC_IP}.nip.io` 一张证书。
 
-Bot 1 的 cert-manager / ClusterIssuer 若已安装，**可跳过** 8a.3–8a.4，直接 apply Ingress。
+Bot 1 的 cert-manager / ClusterIssuer 若已安装，**可跳过** issuer 安装，直接 apply Ingress。
 
 ```bash
 export PUBLIC_IP=111.119.247.215          # ← 改成你的公网 IP
@@ -315,35 +315,29 @@ cd /opt/github-gitcode-pr-src
 sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
     -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
     -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
-    bot0/deploy/nipio/ingress-bot0.yaml | kubectl apply -f -
+    bot0/deploy/nipio/ingress-bot0-shared-path.yaml | kubectl apply -f -
 ```
 
 证书就绪后自测：
 
 ```bash
-curl -sS "https://${NIPIO_HOST}/health"
+curl -sS "https://${NIPIO_HOST}/bot0/health"
 # 期望：{"status":"ok","service":"bot0-gitcode-sync",...}
 ```
 
-**GitCode Webhook URL**：
+**GitCode Webhook URL（canonical）**：
 
 ```text
-https://${NIPIO_HOST}/webhook
+https://${NIPIO_HOST}/bot0/gitcode/webhook
 ```
+
+过渡期 Ingress 仍保留 legacy `/gitcode/webhook`；全部仓库改完 canonical URL 后可从 YAML 去掉该 alias。
 
 ---
 
 
 
-### 8b. 与 Bot 1 共用同一 nip.io 主机（推荐）
-
-Bot 1 已使用 `https://${NIPIO_HOST}/webhook` 时，Bot 0 **不要** 再占用 `/webhook`，改用：
-
-```text
-https://${NIPIO_HOST}/gitcode/webhook
-```
-
-追加路径 Ingress（复用 Bot 1 的 TLS 证书）：
+### 8b. Studio Ingress（同一主机，path `/bot0-studio/...`）
 
 ```bash
 cd /opt/github-gitcode-pr-src
@@ -351,14 +345,15 @@ cd /opt/github-gitcode-pr-src
 sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
     -e "s|REPLACE_ME_INGRESS_CLASS|${INGRESS_CLASS}|g" \
     -e "s|REPLACE_ME_CLUSTER_ISSUER|${CLUSTER_ISSUER}|g" \
-    bot0/deploy/nipio/ingress-bot0-shared-path.yaml | kubectl apply -f -
+    bot0/deploy/nipio/ingress-bot0-studio-shared-path.yaml | kubectl apply -f -
+
+# GitCode: https://${NIPIO_HOST}/bot0-studio/gitcode/webhook
 ```
 
-验证：
+验证（无 Secret 时期望 401，不是 404）：
 
 ```bash
-curl -sS "https://${NIPIO_HOST}/gitcode/webhook" -X POST -d '{}' -H 'Content-Type: application/json'
-# 未带 Token 时期望 401；带正确 X-Gitcode-Token 且合法 payload 时期望 202/ignored
+curl -sS "https://${NIPIO_HOST}/bot0/gitcode/webhook" -X POST -d '{}' -H 'Content-Type: application/json'
 ```
 
 ---
@@ -367,9 +362,9 @@ curl -sS "https://${NIPIO_HOST}/gitcode/webhook" -X POST -d '{}' -H 'Content-Typ
 
 ### 8c. 自有域名 + Ingress
 
-若你已有域名，将 §8a 中的 `NIPIO_HOST` 换成 `bot0-webhook.yourdomain.com` 即可。
+若你已有域名，将 §8a 中的 `NIPIO_HOST` 换成你的域名，并改 Ingress TLS hosts（仍建议 path `/bot0/gitcode/webhook`）。
 
-GitCode Webhook URL：`https://bot0-webhook.yourdomain.com/webhook`
+GitCode Webhook URL：`https://<your-host>/bot0/gitcode/webhook`
 
 ---
 
@@ -396,7 +391,7 @@ kubectl -n prow get svc bot0-gitcode-sync
 
 | 项            | 值                                                                           |
 | ------------ | --------------------------------------------------------------------------- |
-| URL          | `https://<host>/gitcode/webhook`（与 Bot 1 共用 host）或 `https://<host>/webhook` |
+| URL          | `https://<host>/bot0/gitcode/webhook` |
 | Secret Token | 与 `bot0-webhook` Secret / `gitcode-webhook-secret` 一致                       |
 | 触发事件         | **Merge Request events** → 勾选 **Merged**（或等价「合入」事件）                         |
 | SSL 验证       | 开启（使用 §8a/8c 正式证书）                                                          |
@@ -587,7 +582,7 @@ GitHub PR → Bot 1 镜像 → GitCode MR + CI → 人工/门禁合入 GitCode
 | `no_github_mapping`                             | `BOT_MIRROR_MAP` 未包含该 GitCode 仓；或 legacy 模式未设 `BOT0_DEFAULT_GITHUB_REPO`       |
 | GitHub 分支领先 GitCode                             | 确认 `BOT0_FORCE_PUSH=true`                                                      |
 | 重复 push / 重复关 PR                                | 是否 `replicas > 1`；或 PVC 未挂载                                                    |
-| 与 Bot 1 `/webhook` 冲突                           | 改用 `/gitcode/webhook` 路径（§8b）                                                  |
+| 与 Bot 1 `/webhook` 冲突                           | 使用 `/bot0/gitcode/webhook`（§8a）                                                  |
 | CrashLoop `ValueError: token` / auth 失败        | 检查 `bot0-github-app` 是否挂载；日志应出现 `github auth=app ... (openjiuwen-release-bot)`；无 App 时确认 `bot0-github-token` 与 `GITHUB_TOKEN_FILE` |
 | ImagePullBackOff                                | 多节点未 push 镜像到仓库                                                                |
 | 关 PR 失败但分支已同步                                   | 正常：同步成功优先；查日志 `WARN: Bot0 failed to close GitHub PR`                           |
