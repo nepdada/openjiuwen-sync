@@ -1,6 +1,7 @@
 # Bot 4 studio: GitCode open PR → GitHub PR sync for test-sync.
 # GitHub App / tokens: shared with production — `bot4-studio-github-app`,
-#   `github-fork-token`, `bot0-webhook`, `bot4-gitcode-token`.
+#   `github-fork-token`, `bot0-webhook`, `bot1-gitcode-branch-token`
+#   (same PAT as Bot1 branch repo; not the shared bot0–3 `gitcode-token`).
 #   Do NOT reuse Bot2 collaboration App.
 # Scope repos via bot4-studio-env; do NOT overlap main bot4-env.
 # State: shares PVC `bot4-data` with production (flock-protected JSON).
@@ -176,8 +177,8 @@ spec:
             optional: true
         - name: gitcode-token
           secret:
-            # From host file /opt/prowx-secrets/bot4-gitcode-token (not bot0's token).
-            secretName: bot4-gitcode-token
+            # Shared with Bot1 GITCODE_BRANCH_TOKEN (host: bot1-gitcode-branch-token).
+            secretName: bot1-gitcode-branch-token
             optional: true
 ---
 apiVersion: v1

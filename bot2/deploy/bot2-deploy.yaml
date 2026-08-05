@@ -1,6 +1,5 @@
 # Bot 2: GitCode CI results → GitHub PR writeback (webhook serve + reconcile).
-# GitHub auth: prefer GitHub App Secret `bot2-studio-github-app` (shared with studio).
-# Falls back to PAT Secret `bot2-github-token` when App env is unset.
+# GitHub auth: GitHub App Secret `bot2-studio-github-app` (shared with studio).
 # Webhook secrets: shared Secret `bot2-webhook` (same as studio).
 # Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 1 / Bot 3 Tide).
 #
@@ -54,9 +53,6 @@ spec:
               value: /data/bot3/bot3-issue-state.json
             - name: BOT4_STATE_FILE
               value: /data/bot4/bot4-pr-state.json
-            # PAT fallback (ignored when GitHub App is configured)
-            - name: GITHUB_TOKEN_FILE
-              value: /secrets/github-token/token
             - name: GITCODE_TOKEN_FILE
               value: /secrets/gitcode-token/token
             # GitHub App (reuse studio Secret; files under /opt/prowx-secrets
@@ -114,9 +110,6 @@ spec:
             - name: bot4-state
               mountPath: /data/bot4
               readOnly: true
-            - name: github-token
-              mountPath: /secrets/github-token
-              readOnly: true
             - name: github-app
               mountPath: /secrets/github-app
               readOnly: true
@@ -154,10 +147,6 @@ spec:
         - name: bot4-state
           persistentVolumeClaim:
             claimName: bot4-data
-        - name: github-token
-          secret:
-            secretName: bot2-github-token
-            optional: true
         - name: github-app
           secret:
             secretName: bot2-studio-github-app
@@ -167,7 +156,7 @@ spec:
                 path: private-key.pem
         - name: gitcode-token
           secret:
-            secretName: bot2-gitcode-token
+            secretName: gitcode-token
 ---
 apiVersion: v1
 kind: Service

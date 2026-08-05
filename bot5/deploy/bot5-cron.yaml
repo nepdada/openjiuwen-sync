@@ -1,5 +1,6 @@
 # Bot 5: GitCode → GitHub release sync (CronJob, one-shot).
 # Shares GitHub App with Bot 0: Secret `bot0-github-app` (openjiuwen-release-bot).
+# Shares GitCode API token with Bot 0–3: Secret `gitcode-token`.
 # Set BOT_MIRROR_MAP via ConfigMap `bot5-env`.
 #
 #   export BOT5_IMAGE=your-registry/bot5-release-sync:TAG
@@ -105,7 +106,7 @@ spec:
                     path: private-key.pem
             - name: gitcode-token
               secret:
-                secretName: bot0-gitcode-token
+                secretName: gitcode-token
             # One ~1Gi asset at a time (serial). sizeLimit leaves headroom.
             - name: bot5-tmp
               emptyDir:

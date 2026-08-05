@@ -142,7 +142,7 @@ spec:
                 path: private-key.pem
         - name: gitcode-token
           secret:
-            secretName: bot3-gitcode-token
+            secretName: gitcode-token
             optional: true
         - name: gitcode-web-token
           secret:

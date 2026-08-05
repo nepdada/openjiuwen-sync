@@ -1,5 +1,6 @@
 # Bot 0: GitCode MR merged webhook → GitHub branch sync
-# GitHub App openjiuwen-release-bot preferred over PAT (bot0-github-app Secret).
+# GitHub auth: App Secret `bot0-github-app` (openjiuwen-release-bot).
+# Fork ops: optional `bot0-github-fork-token`. GitCode API: shared `gitcode-token`.
 # Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 1 / Bot 2).
 #
 #   export BOT0_IMAGE=your-registry/bot0-gitcode-sync:TAG
@@ -44,8 +45,6 @@ spec:
           env:
             - name: BOT0_DATA_DIR
               value: /data/bot0
-            - name: GITHUB_TOKEN_FILE
-              value: /secrets/github-token/token
             - name: GITHUB_APP_ID
               valueFrom:
                 secretKeyRef:
@@ -86,9 +85,6 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data/bot0
-            - name: github-token
-              mountPath: /secrets/github-token
-              readOnly: true
             - name: github-app
               mountPath: /secrets/github-app
               readOnly: true
@@ -120,10 +116,6 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: bot0-data
-        - name: github-token
-          secret:
-            secretName: bot0-github-token
-            optional: true
         - name: github-app
           secret:
             secretName: bot0-github-app
@@ -137,7 +129,7 @@ spec:
             optional: true
         - name: gitcode-token
           secret:
-            secretName: bot0-gitcode-token
+            secretName: gitcode-token
 ---
 apiVersion: v1
 kind: Service

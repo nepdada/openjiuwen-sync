@@ -49,13 +49,11 @@ spec:
               value: /data/bot4/bot4-pr-state.json
             - name: BOT0_STATE_FILES
               value: /data/bot0/bot0-state.json:/data/bot0-studio/bot0-state.json
-            - name: GITHUB_TOKEN_FILE
-              value: /secrets/github-token/token
             - name: GITCODE_TOKEN_FILE
               value: /secrets/gitcode-token/token
             - name: GITCODE_BRANCH_TOKEN_FILE
               value: /secrets/gitcode-branch-token/token
-            # GitHub App (openjiuwen-mirror-bot) — preferred over PAT when set.
+            # GitHub App (openjiuwen-mirror-bot).
             # Do NOT use bot2-studio-github-app / openjiuwen-ai-bot.pem (different App).
             - name: GITHUB_APP_ID
               valueFrom:
@@ -105,9 +103,6 @@ spec:
             - name: bot0-studio-state
               mountPath: /data/bot0-studio
               readOnly: true
-            - name: github-token
-              mountPath: /secrets/github-token
-              readOnly: true
             - name: github-app
               mountPath: /secrets/github-app
               readOnly: true
@@ -153,10 +148,6 @@ spec:
           persistentVolumeClaim:
             claimName: bot0-studio-data
             readOnly: true
-        - name: github-token
-          secret:
-            secretName: bot1-github-token
-            optional: true
         - name: github-app
           secret:
             # openjiuwen-mirror-bot only — not bot2/bot3's openjiuwen-ai-bot
@@ -167,7 +158,7 @@ spec:
                 path: private-key.pem
         - name: gitcode-token
           secret:
-            secretName: bot1-gitcode-token
+            secretName: gitcode-token
         - name: gitcode-branch-token
           secret:
             secretName: bot1-gitcode-branch-token
