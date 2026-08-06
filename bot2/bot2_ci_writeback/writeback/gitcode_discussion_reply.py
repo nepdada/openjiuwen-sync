@@ -1,8 +1,13 @@
 """Post threaded replies under GitCode MR discussion notes (official v5).
 
-List threads (still works for resolve)::
+List threads (legacy v4 still used for note↔discussion mapping)::
 
     GET /api/v4/projects/{owner%2Frepo}/merge_requests/{iid}/discussions
+
+Resolve / unresolve a thread (official v5)::
+
+    PUT /api/v5/repos/{owner}/{repo}/pulls/{number}/comments/{discussion_id}
+    {"resolved": true|false}
 
 Create reply (gitcode-cli ``pr reply``)::
 
@@ -209,6 +214,31 @@ def list_mr_discussions(
             break
         end_id = str(next_end)
     return out
+
+
+def set_mr_discussion_resolved(
+    client: _GitCodeRequestClient,
+    *,
+    owner: str,
+    repo: str,
+    mr: int,
+    discussion_id: str,
+    resolved: bool,
+) -> Any:
+    """Resolve or reopen a GitCode MR discussion via official v5 API."""
+    disc = str(discussion_id or "").strip()
+    if not disc:
+        raise ValueError("discussion_id is required")
+    # Path segment is named ``comments`` but takes the discussion hash id.
+    path = client._repo_path(
+        "pulls",
+        mr,
+        "comments",
+        disc,
+        owner=owner,
+        repo=repo,
+    )
+    return client.request("PUT", path, json={"resolved": bool(resolved)})
 
 
 def resolve_discussion_id(

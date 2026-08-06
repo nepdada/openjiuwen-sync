@@ -95,6 +95,39 @@ def test_parse_github_review_submitted_mutation() -> None:
     assert mut["github_pr"] == 44
 
 
+def test_parse_github_review_thread_mutation() -> None:
+    from bot2_ci_writeback.webhook import (
+        is_github_review_thread_event,
+        parse_github_review_thread_mutation,
+    )
+
+    payload = {
+        "action": "resolved",
+        "repository": {"full_name": "acme/demo"},
+        "pull_request": {"number": 12},
+        "thread": {
+            "node_id": "PRRT_kwDOABC",
+            "comments": [{"id": 3590181680}],
+        },
+    }
+    assert is_github_review_thread_event("pull_request_review_thread", payload)
+    mut = parse_github_review_thread_mutation("pull_request_review_thread", payload)
+    assert mut is not None
+    assert mut["action"] == "resolved"
+    assert mut["resolved"] is True
+    assert mut["github_comment_id"] == 3590181680
+    assert mut["thread_id"] == "PRRT_kwDOABC"
+    assert mut["github_repo"] == "acme/demo"
+    assert mut["github_pr"] == 12
+
+    unresolved = dict(payload, action="unresolved")
+    mut2 = parse_github_review_thread_mutation(
+        "pull_request_review_thread", unresolved
+    )
+    assert mut2 is not None
+    assert mut2["resolved"] is False
+
+
 def test_is_self_sync_webhook_payload() -> None:
     from bot2_ci_writeback.webhook import is_self_sync_webhook_payload
 

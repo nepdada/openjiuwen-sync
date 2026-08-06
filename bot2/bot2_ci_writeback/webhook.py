@@ -38,19 +38,20 @@ _SELF_SYNC_MARKERS = (
 class ScheduledWork:
     """Background work item for the webhook worker."""
 
-    kind: str  # "full" | "github_pr" | "gitcode_pr" | "github_comment" | "gitcode_note"
+    kind: str  # "full" | "github_pr" | "gitcode_pr" | "github_comment" | "gitcode_note" | "github_review_thread"
     source: str
     github_repo: str = ""
     github_pr: int = 0
     gitcode_owner: str = ""
     gitcode_repo: str = ""
     gitcode_pr: int = 0
-    action: str = "scan"  # scan | edited | deleted
+    action: str = "scan"  # scan | edited | deleted | resolved | unresolved
     github_comment_id: int = 0
     gitcode_note_id: str = ""
     comment_body: str = ""
     comment_author: str = ""
     is_review_comment: bool = False
+    thread_id: str = ""
 
     @classmethod
     def full(cls, *, source: str) -> "ScheduledWork":
@@ -89,6 +90,27 @@ class ScheduledWork:
             comment_body=comment_body,
             comment_author=comment_author,
             is_review_comment=is_review_comment,
+        )
+
+    @classmethod
+    def github_review_thread(
+        cls,
+        *,
+        source: str,
+        github_repo: str,
+        github_pr: int,
+        action: str,
+        github_comment_id: int,
+        thread_id: str = "",
+    ) -> "ScheduledWork":
+        return cls(
+            kind="github_review_thread",
+            source=source,
+            github_repo=github_repo,
+            github_pr=int(github_pr),
+            action=action,
+            github_comment_id=int(github_comment_id),
+            thread_id=str(thread_id or ""),
         )
 
     @classmethod
@@ -255,6 +277,12 @@ def is_github_review_submitted_event(event_name: str, payload: dict[str, Any]) -
     return str(payload.get("action") or "").lower() == "submitted"
 
 
+def is_github_review_thread_event(event_name: str, payload: dict[str, Any]) -> bool:
+    if event_name != "pull_request_review_thread":
+        return False
+    return str(payload.get("action") or "").lower() in {"resolved", "unresolved"}
+
+
 def is_github_comment_mutation_event(event_name: str, payload: dict[str, Any]) -> bool:
     """True for create/edit/delete of issue or review comments, or review submitted."""
     if is_github_review_submitted_event(event_name, payload):
@@ -262,6 +290,45 @@ def is_github_comment_mutation_event(event_name: str, payload: dict[str, Any]) -
     if event_name not in {"issue_comment", "pull_request_review_comment"}:
         return False
     return str(payload.get("action") or "").lower() in {"created", "edited", "deleted"}
+
+
+def parse_github_review_thread_mutation(
+    event_name: str, payload: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    """Parse ``pull_request_review_thread`` resolved/unresolved payloads."""
+    if not is_github_review_thread_event(event_name, payload):
+        return None
+    target = parse_github_pr_target(payload)
+    if target is None:
+        return None
+    github_repo, github_pr = target
+    action = str(payload.get("action") or "").lower()
+    thread = payload.get("thread")
+    if not isinstance(thread, dict):
+        return None
+    thread_id = str(thread.get("node_id") or thread.get("id") or "").strip()
+    comments = thread.get("comments")
+    comment_id: Optional[int] = None
+    if isinstance(comments, list):
+        for item in comments:
+            if not isinstance(item, dict):
+                continue
+            try:
+                comment_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if comment_id > 0:
+                break
+    if comment_id is None or comment_id <= 0:
+        return None
+    return {
+        "action": action,
+        "github_repo": github_repo,
+        "github_pr": github_pr,
+        "github_comment_id": comment_id,
+        "thread_id": thread_id,
+        "resolved": action == "resolved",
+    }
 
 
 def parse_github_comment_mutation(
@@ -448,6 +515,14 @@ class WebhookServer:
                     author=work.comment_author,
                     is_review_comment=work.is_review_comment,
                 )
+            elif work.kind == "github_review_thread":
+                outcomes = processor.run_github_review_thread_resolve(
+                    github_repo=work.github_repo,
+                    github_pr=work.github_pr,
+                    github_comment_id=work.github_comment_id,
+                    resolved=work.action == "resolved",
+                    thread_id=work.thread_id,
+                )
             elif work.kind == "gitcode_note":
                 outcomes = processor.run_gitcode_note_mutation(
                     gitcode_owner=work.gitcode_owner,
@@ -536,7 +611,11 @@ class WebhookServer:
                                 else (
                                     f" target={current.github_repo}#{current.github_pr}"
                                     if current.kind
-                                    in {"github_pr", "github_comment"}
+                                    in {
+                                        "github_pr",
+                                        "github_comment",
+                                        "github_review_thread",
+                                    }
                                     else ""
                                 )
                             ),
@@ -775,6 +854,76 @@ class WebhookServer:
                         return
                     if not isinstance(payload, dict):
                         payload = {}
+                    if is_github_review_thread_event(event_name, payload):
+                        if not server_self._enable_github_comment_sync:
+                            self._write_json(
+                                {
+                                    "ok": True,
+                                    "source": "github",
+                                    "ignored": True,
+                                    "reason": "github_comment_sync_disabled",
+                                }
+                            )
+                            return
+                        mutation = parse_github_review_thread_mutation(
+                            event_name, payload
+                        )
+                        if mutation is None:
+                            self._write_json(
+                                {
+                                    "ok": True,
+                                    "source": "github",
+                                    "ignored": True,
+                                    "reason": "no_review_thread_target",
+                                    "event": event_name,
+                                }
+                            )
+                            return
+                        github_repo = mutation["github_repo"]
+                        github_pr = mutation["github_pr"]
+                        if server_self._mirror_map is not None:
+                            if server_self._mirror_map.resolve(github_repo) is None:
+                                self._write_json(
+                                    {
+                                        "ok": True,
+                                        "source": "github",
+                                        "ignored": True,
+                                        "reason": "unmapped_repo",
+                                        "repo": github_repo,
+                                    }
+                                )
+                                return
+                        log(
+                            "bot2",
+                            f"github webhook event={event_name} "
+                            f"action={mutation['action']} "
+                            f"target={github_repo}#{github_pr} "
+                            f"comment={mutation['github_comment_id']} "
+                            f"bytes={len(body)}",
+                        )
+                        status = server_self._schedule_work(
+                            ScheduledWork.github_review_thread(
+                                source="github",
+                                github_repo=github_repo,
+                                github_pr=github_pr,
+                                action=mutation["action"],
+                                github_comment_id=mutation["github_comment_id"],
+                                thread_id=mutation.get("thread_id") or "",
+                            )
+                        )
+                        self._write_json(
+                            {
+                                "ok": True,
+                                "source": "github",
+                                "accepted": True,
+                                "status": status,
+                                "target": f"{github_repo}#{github_pr}",
+                                "event": event_name,
+                                "action": mutation["action"],
+                            },
+                            status=202,
+                        )
+                        return
                     if not is_github_comment_mutation_event(event_name, payload):
                         self._write_json(
                             {"ok": True, "source": "github", "ignored": True, "event": event_name}

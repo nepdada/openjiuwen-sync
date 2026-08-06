@@ -339,7 +339,7 @@ Secret 值与 Studio 相同（文件内容），**URL 用上面生产 Ingress**�
 | URL | `https://<IP>.nip.io/bot2/github/webhook` |
 | Secret | `cat /opt/prowx-secrets/github-webhook-secret` |
 | Content type | `application/json` |
-| 事件 | **Issue comments**、**Pull request review comments**、**Pull request reviews**（submitted） |
+| 事件 | **Issue comments**、**Pull request review comments**、**Pull request reviews**（submitted）、**Pull request review threads**（resolved/unresolved） |
 
 测试仓 webhook **继续指向 studio**，不要改成生产 URL。
 
@@ -602,7 +602,7 @@ sed -e "s|REPLACE_ME_NIPIO_HOST|${NIPIO_HOST}|g" \
 
 **GitCode**（例 `openJiuwen/test-sync`）：URL = `https://${NIPIO_HOST}/bot2-studio/gitcode/webhook`；Secret = Secret `gitcode` 值；触发评论/Note 类事件。
 
-**GitHub**（例 `openJiuwen-ai/test-sync`）：URL = `/github/webhook`；Secret = Secret `github` 值；事件勾选 **Issue comments** + **Pull request review comments**。
+**GitHub**（例 `openJiuwen-ai/test-sync`）：URL = `/github/webhook`；Secret = Secret `github` 值；事件勾选 **Issue comments** + **Pull request review comments** + **Pull request review threads**。
 
 ### F. 冒烟
 

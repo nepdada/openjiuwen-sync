@@ -1,4 +1,8 @@
-"""Reconcile GitCode discussion resolved → GitHub review thread resolve."""
+"""Reconcile discussion resolved state between GitCode and GitHub.
+
+Forward (poll/reconcile): GitCode discussion resolved → GitHub review thread.
+Reverse (webhook): GitHub ``pull_request_review_thread`` → GitCode discussion.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,11 @@ from typing import Any, Optional, Protocol
 
 from bot2_ci_writeback.models.writeback import ProcessOutcome
 from bot2_ci_writeback.state.store import StateStore
-from bot2_ci_writeback.writeback.gitcode_discussion_reply import list_mr_discussions
+from bot2_ci_writeback.writeback.gitcode_discussion_reply import (
+    find_discussion_id_for_note,
+    list_mr_discussions,
+    set_mr_discussion_resolved,
+)
 from bot2_ci_writeback.writeback.github_client import GitHubWritebackClient
 from shared.logging.console import log
 
@@ -92,6 +100,134 @@ class DiscussionResolveSync:
                 sync_key, github_comment_id, thread_id
             )
         return thread_id
+
+    def _discussion_id_for_note(
+        self,
+        *,
+        gitcode_owner: str,
+        gitcode_repo: str,
+        gitcode_pr: int,
+        note_id: str,
+    ) -> Optional[str]:
+        try:
+            discussions = list_mr_discussions(
+                self._gitcode,
+                owner=gitcode_owner,
+                repo=gitcode_repo,
+                mr=gitcode_pr,
+                max_pages=(
+                    self._max_discussion_pages
+                    if self._max_discussion_pages > 0
+                    else None
+                ),
+            )
+        except Exception as exc:
+            log(
+                "bot2",
+                f"reverse resolve list discussions failed "
+                f"{gitcode_owner}/{gitcode_repo}!{gitcode_pr}: {exc}",
+            )
+            return None
+        return find_discussion_id_for_note(discussions, note_id)
+
+    def apply_github_resolve_to_gitcode(
+        self,
+        *,
+        sync_key: str,
+        gitcode_owner: str,
+        gitcode_repo: str,
+        gitcode_pr: int,
+        github_repo: str,
+        github_pr: int,
+        github_comment_id: int,
+        resolved: bool,
+        thread_id: str = "",
+    ) -> ProcessOutcome:
+        """Push one GitHub review-thread resolve/unresolve onto GitCode."""
+        if thread_id:
+            self._store.set_github_review_thread_id(
+                sync_key, github_comment_id, thread_id
+            )
+        note_id = self._store.find_gitcode_id_for_github_comment(
+            sync_key, github_comment_id
+        )
+        if not note_id:
+            return ProcessOutcome(
+                github_repo=github_repo,
+                github_pr=github_pr,
+                head_sha="",
+                gitcode_pr_number=gitcode_pr,
+                ci_status="",
+                skipped=True,
+                reason=f"reverse_resolve_no_mapping:{github_comment_id}",
+            )
+        discussion_id = self._discussion_id_for_note(
+            gitcode_owner=gitcode_owner,
+            gitcode_repo=gitcode_repo,
+            gitcode_pr=gitcode_pr,
+            note_id=str(note_id),
+        )
+        if not discussion_id:
+            return ProcessOutcome(
+                github_repo=github_repo,
+                github_pr=github_pr,
+                head_sha="",
+                gitcode_pr_number=gitcode_pr,
+                ci_status="",
+                skipped=True,
+                reason=f"reverse_resolve_no_discussion:{note_id}",
+            )
+        previous = self._store.get_discussion_resolved(sync_key, discussion_id)
+        if previous is not None and previous == resolved:
+            return ProcessOutcome(
+                github_repo=github_repo,
+                github_pr=github_pr,
+                head_sha="",
+                gitcode_pr_number=gitcode_pr,
+                ci_status="",
+                skipped=True,
+                reason="reverse_resolve_already_synced",
+            )
+        try:
+            set_mr_discussion_resolved(
+                self._gitcode,
+                owner=gitcode_owner,
+                repo=gitcode_repo,
+                mr=gitcode_pr,
+                discussion_id=discussion_id,
+                resolved=resolved,
+            )
+        except Exception as exc:
+            log(
+                "bot2",
+                f"reverse resolve failed {github_repo}#{github_pr} "
+                f"comment={github_comment_id} discussion={discussion_id}: {exc}",
+            )
+            return ProcessOutcome(
+                github_repo=github_repo,
+                github_pr=github_pr,
+                head_sha="",
+                gitcode_pr_number=gitcode_pr,
+                ci_status="",
+                skipped=True,
+                reason=f"reverse_resolve_error:{exc}",
+            )
+        self._store.set_discussion_resolved(sync_key, discussion_id, resolved)
+        action = "resolved" if resolved else "unresolved"
+        log(
+            "bot2",
+            f"reverse resolve sync {action} github_comment={github_comment_id} "
+            f"gitcode_note={note_id} discussion={discussion_id}",
+        )
+        return ProcessOutcome(
+            github_repo=github_repo,
+            github_pr=github_pr,
+            head_sha="",
+            gitcode_pr_number=gitcode_pr,
+            ci_status="",
+            writeback_ok=True,
+            reason=f"reverse_resolve_{action}",
+        )
 
     def sync_pr(
         self,

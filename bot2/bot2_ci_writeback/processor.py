@@ -717,6 +717,67 @@ class CIResultProcessor:
             )
         ]
 
+    def run_github_review_thread_resolve(
+        self,
+        *,
+        github_repo: str,
+        github_pr: int,
+        github_comment_id: int,
+        resolved: bool,
+        thread_id: str = "",
+    ) -> list[ProcessOutcome]:
+        """GitHub review-thread resolve/unresolve → GitCode discussion."""
+        if not self._config.enable_github_comment_sync:
+            return []
+        target = self._config.mirror_map.resolve(github_repo)
+        if target is None:
+            return []
+        gitcode_pr = self._lookup_gitcode_pr_for_github(target, github_repo, github_pr)
+        if gitcode_pr is None:
+            log(
+                "bot2",
+                f"github review_thread {github_repo}#{github_pr} "
+                f"comment={github_comment_id}: no mirror mapping",
+            )
+            return []
+        sync_key = StateStore.gitcode_pr_key(
+            target.gitcode_owner, target.gitcode_repo, gitcode_pr
+        )
+        with self._hold_pr(sync_key):
+            if self._skip_terminal_pr(
+                sync_key,
+                context=(
+                    f"github review_thread {github_repo}#{github_pr} "
+                    f"comment={github_comment_id}"
+                ),
+                skip_inactive=False,
+            ):
+                return []
+            from bot2_ci_writeback.sync.resolve import DiscussionResolveSync
+
+            gitcode = self._get_gitcode(target)
+            sync = DiscussionResolveSync(
+                self._store,
+                self._get_github(),
+                gitcode,
+                max_discussion_pages=(
+                    1 if self._config.max_comments_per_pr > 0 else 0
+                ),
+            )
+            outcome = sync.apply_github_resolve_to_gitcode(
+                sync_key=sync_key,
+                gitcode_owner=target.gitcode_owner,
+                gitcode_repo=target.gitcode_repo,
+                gitcode_pr=gitcode_pr,
+                github_repo=github_repo,
+                github_pr=github_pr,
+                github_comment_id=github_comment_id,
+                resolved=resolved,
+                thread_id=thread_id,
+            )
+            self._store.save()
+            return [outcome]
+
     def run_gitcode_note_mutation(
         self,
         *,
