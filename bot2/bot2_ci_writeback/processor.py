@@ -382,7 +382,7 @@ class CIResultProcessor:
             scanner = self._scanner_for(target)
 
             cla = GitCodeClaLabelService(self._get_gitcode(target), target)
-            for pr_number in scanner.list_tracked_open_pr_numbers():
+            for pr_number in scanner.list_cla_flip_pr_numbers():
                 cla.maybe_flip_cla_label(pr_number)
 
             for snapshot in scanner.list_active_mirror_prs(

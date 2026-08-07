@@ -96,6 +96,8 @@ class PrMapping:
     github_managed_block_hash: str = ""
     gitcode_managed_block_hash: str = ""
     last_github_native_issues: list[int] = field(default_factory=list)
+    # True when GitCode MR title contains 「回合」 (backport; for Bot2 CLA flip).
+    backport_pr: bool = False
 
     @property
     def is_active(self) -> bool:
@@ -241,6 +243,7 @@ def _pr_mapping_to_dict(mapping: PrMapping) -> dict[str, Any]:
         "github_managed_block_hash": mapping.github_managed_block_hash,
         "gitcode_managed_block_hash": mapping.gitcode_managed_block_hash,
         "last_github_native_issues": list(mapping.last_github_native_issues),
+        "backport_pr": bool(mapping.backport_pr),
     }
 
 
@@ -269,6 +272,7 @@ def _pr_mapping_from_dict(item: dict[str, Any]) -> PrMapping:
         github_managed_block_hash=str(item.get("github_managed_block_hash") or ""),
         gitcode_managed_block_hash=str(item.get("gitcode_managed_block_hash") or ""),
         last_github_native_issues=_parse_int_list(item.get("last_github_native_issues")),
+        backport_pr=bool(item.get("backport_pr")),
     )
 
 

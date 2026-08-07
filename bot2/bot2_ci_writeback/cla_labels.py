@@ -1,4 +1,13 @@
-"""Flip GitCode CLA labels on Bot 1 mirror PRs during Bot 2 polling."""
+"""Flip GitCode CLA labels during Bot 2 targeted / reconcile processing.
+
+Eligible MRs:
+- Bot1 mirror PRs (``bot1-mirror-meta`` in body), or
+- Any MR whose title contains ``回合`` (backport; e.g. Bot4-bound native PRs)
+
+When ``openJiuwen-cla/no`` is present, replace it with ``openJiuwen-cla/yes``.
+Triggered on comment/MR webhooks via targeted ``run_for_gitcode_pr``, and on
+full reconcile for Bot1-tracked PRs plus Bot4 ``backport_pr`` mappings.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +15,23 @@ from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeAPIError
 
 from bot2_ci_writeback.metadata import parse_mirror_body
-from bot2_ci_writeback.scanner.mirror_filter import labels_from_pull, pull_body
+from bot2_ci_writeback.scanner.mirror_filter import (
+    labels_from_pull,
+    pull_body,
+    pull_title,
+)
+from shared.backport_pr import BACKPORT_TITLE_MARKER, title_is_backport_pr
 from shared.config.mirror_map import MirrorTarget
 from shared.logging.console import log
 
 GITCODE_CLA_NO_LABEL = "openJiuwen-cla/no"
 GITCODE_CLA_YES_LABEL = "openJiuwen-cla/yes"
+
+
+def _cla_flip_eligible(pull: object) -> bool:
+    if parse_mirror_body(pull_body(pull)) is not None:
+        return True
+    return title_is_backport_pr(pull_title(pull))
 
 
 class GitCodeClaLabelService:
@@ -31,8 +51,7 @@ class GitCodeClaLabelService:
             log("bot2", f"gitcode PR #{pr_number} CLA check skipped — pulls.get failed: {exc}")
             return False
 
-        body = pull_body(pull)
-        if parse_mirror_body(body) is None:
+        if not _cla_flip_eligible(pull):
             return False
 
         labels = labels_from_pull(pull)
@@ -59,9 +78,14 @@ class GitCodeClaLabelService:
             )
             return False
 
+        reason = (
+            "mirror"
+            if parse_mirror_body(pull_body(pull)) is not None
+            else f"title:{BACKPORT_TITLE_MARKER}"
+        )
         log(
             "bot2",
             f"gitcode PR #{pr_number} CLA label flipped "
-            f"{GITCODE_CLA_NO_LABEL} -> {GITCODE_CLA_YES_LABEL}",
+            f"{GITCODE_CLA_NO_LABEL} -> {GITCODE_CLA_YES_LABEL} ({reason})",
         )
         return True

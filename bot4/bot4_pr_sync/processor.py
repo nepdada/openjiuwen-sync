@@ -31,6 +31,7 @@ from bot4_pr_sync.mirror import resolve_github_repo
 from bot4_pr_sync.mr_details import GitCodeMrDetails, parse_mr_details, resolve_fetch_spec
 from bot4_pr_sync.state import PrMapping, StateStore
 from shared.config import MirrorTarget
+from shared.backport_pr import title_is_backport_pr
 from shared.issue_links import preserve_related_issues_block, strip_related_issues_block
 from shared.pr_pair_line import strip_pr_pair_line, upsert_pr_pair_line
 from shared.logging.console import log
@@ -329,14 +330,15 @@ class PrSyncProcessor:
             log("bot4", f"gitcode meta write failed {event.state_key}: {exc}")
 
         self._store.upsert_mapping(
-            PrMapping(
-                gitcode_repo=event.gitcode_repo_full,
-                gitcode_mr=mr.merge_request_id,
+            self._mapping_for_upsert(
+                event=event,
+                mr=mr,
                 github_repo=github_repo,
                 github_pr=github_pr,
-                github_branch=branch,
+                branch=branch,
                 github_fork_repo=github_fork_repo,
                 head_sha=push_sha,
+                cached=cached,
             )
         )
         self._store.mark_delivery(event.delivery_id)
@@ -764,6 +766,21 @@ class PrSyncProcessor:
         except Exception as exc:  # noqa: BLE001
             log("bot4", f"gitcode meta write failed {event.state_key}: {exc}")
 
+        cached = self._store.get_mapping(event.gitcode_repo_full, mr.merge_request_id)
+        if cached is not None:
+            self._store.upsert_mapping(
+                self._mapping_for_upsert(
+                    event=event,
+                    mr=mr,
+                    github_repo=github_repo,
+                    github_pr=github_pr,
+                    branch=branch,
+                    github_fork_repo=cached.github_fork_repo,
+                    head_sha=cached.head_sha,
+                    cached=cached,
+                )
+            )
+
         self._store.mark_delivery(event.delivery_id)
         log(
             "bot4",
@@ -772,6 +789,46 @@ class PrSyncProcessor:
         )
         self._maybe_reconcile_issue_links(event.gitcode_repo_full, mr.merge_request_id)
         return ProcessResult(action="updated", github_pr=github_pr)
+
+    def _mapping_for_upsert(
+        self,
+        *,
+        event: OpenPrEvent,
+        mr: GitCodeMrDetails,
+        github_repo: str,
+        github_pr: int,
+        branch: str,
+        github_fork_repo: str,
+        head_sha: str,
+        cached: Optional[PrMapping],
+    ) -> PrMapping:
+        """Build a PrMapping for upsert, preserving issue-link fields from ``cached``."""
+        # Leave updated_at empty so upsert_mapping refreshes it (same as
+        # pre-backport bare PrMapping construction).
+        return PrMapping(
+            gitcode_repo=event.gitcode_repo_full,
+            gitcode_mr=mr.merge_request_id,
+            github_repo=github_repo,
+            github_pr=github_pr,
+            github_branch=branch,
+            github_fork_repo=github_fork_repo or "",
+            head_sha=head_sha or "",
+            merged_at=cached.merged_at if cached else "",
+            status=cached.status if cached else "active",
+            known_pairs=list(cached.known_pairs) if cached else [],
+            tombstones=list(cached.tombstones) if cached else [],
+            pending_issue_links=list(cached.pending_issue_links) if cached else [],
+            github_managed_block_hash=(
+                cached.github_managed_block_hash if cached else ""
+            ),
+            gitcode_managed_block_hash=(
+                cached.gitcode_managed_block_hash if cached else ""
+            ),
+            last_github_native_issues=(
+                list(cached.last_github_native_issues) if cached else []
+            ),
+            backport_pr=title_is_backport_pr(mr.title),
+        )
 
     def _write_gitcode_meta(
         self,

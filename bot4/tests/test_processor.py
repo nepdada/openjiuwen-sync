@@ -8,8 +8,10 @@ from unittest.mock import MagicMock
 
 from bot4_pr_sync.config import Bot4Config
 from bot4_pr_sync.events import OpenPrEvent
+from bot4_pr_sync.mr_details import GitCodeMrDetails
 from bot4_pr_sync.processor import PrSyncProcessor
-from bot4_pr_sync.state import StateStore
+from bot4_pr_sync.state import PrMapping, StateStore
+from shared.backport_pr import BACKPORT_TITLE_MARKER
 from shared.bot4_pr_sync import format_bot4_meta
 from shared.config.mirror_map import MirrorMap, MirrorTarget
 from shared.github_app import GitHubAppCredentials
@@ -103,6 +105,63 @@ def _patch_git(monkeypatch) -> None:
             return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
     monkeypatch.setattr("bot4_pr_sync.processor.GitCodeToGitHubSync", FakeSync)
+
+
+def test_mapping_for_upsert_refreshes_updated_at_like_before(tmp_path: Path) -> None:
+    """Upsert must bump updated_at; do not copy the cached timestamp."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    old = "2020-01-01T00:00:00+00:00"
+    cached = PrMapping(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=42,
+        github_branch="sync/pr-9",
+        github_fork_repo="openjiuwenai/test-sync",
+        head_sha="oldsha",
+        updated_at=old,
+        known_pairs=[(1, 2)],
+    )
+    processor = PrSyncProcessor(
+        config,
+        store,
+        gitcode=MagicMock(),
+        github=MagicMock(),
+        github_fork=MagicMock(),
+    )
+    mr = GitCodeMrDetails(
+        merge_request_id=9,
+        title=f"{BACKPORT_TITLE_MARKER} hello",
+        description="body",
+        source_branch="feat/x",
+        target_branch="main",
+        head_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        state="opened",
+        labels=("openJiuwen-cla/yes",),
+    )
+    built = processor._mapping_for_upsert(
+        event=_event(),
+        mr=mr,
+        github_repo="openJiuwen-ai/test-sync",
+        github_pr=42,
+        branch="sync/pr-9",
+        github_fork_repo="openjiuwenai/test-sync",
+        head_sha=mr.head_sha,
+        cached=cached,
+    )
+    assert built.updated_at == ""
+    assert built.known_pairs == [(1, 2)]
+    assert built.backport_pr is True
+
+    store.upsert_mapping(built)
+    refreshed = store.get_mapping("openJiuwen/test-sync", 9)
+    assert refreshed is not None
+    assert refreshed.updated_at
+    assert refreshed.updated_at != old
+    assert refreshed.known_pairs == [(1, 2)]
+    assert refreshed.backport_pr is True
+    assert refreshed.head_sha == mr.head_sha
 
 
 def test_processor_skips_without_cla(tmp_path: Path) -> None:

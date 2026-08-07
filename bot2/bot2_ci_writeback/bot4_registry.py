@@ -27,10 +27,14 @@ def load_gitcode_pr_numbers(
     target: MirrorTarget,
     *,
     quiet: bool = False,
+    backport_only: bool = False,
+    active_only: bool = False,
 ) -> list[int]:
     """Return GitCode MR numbers recorded by Bot 4 for ``target``.
 
-    Bot4 removes mappings on close cleanup, so every row is treated as active.
+    When ``backport_only`` is true, only mappings with ``backport_pr: true``
+    are returned (Bot2 CLA reconcile). When ``active_only`` is true, skip
+    ``status=merged`` rows.
     """
     if not path.is_file():
         return []
@@ -50,6 +54,12 @@ def load_gitcode_pr_numbers(
         owner, repo = split
         if owner != target.gitcode_owner or repo != target.gitcode_repo:
             continue
+        if backport_only and not bool(item.get("backport_pr")):
+            continue
+        if active_only:
+            status = str(item.get("status") or "active").strip().lower() or "active"
+            if status == "merged":
+                continue
         number = item.get("gitcode_mr")
         if number is None:
             continue
@@ -59,10 +69,11 @@ def load_gitcode_pr_numbers(
             continue
 
     if numbers and not quiet:
+        kind = "backport " if backport_only else ""
         log(
             "bot2",
             f"bot4 registry {target.gitcode_owner}/{target.gitcode_repo}: "
-            f"{len(numbers)} gitcode PR(s) from {path}",
+            f"{len(numbers)} {kind}gitcode PR(s) from {path}",
         )
     return sorted(numbers)
 

@@ -43,6 +43,96 @@ def test_load_gitcode_pr_numbers_from_bot4_state(tmp_path: Path) -> None:
     assert load_gitcode_pr_numbers(path, target) == [11]
 
 
+def test_load_gitcode_pr_numbers_backport_only_and_active(tmp_path: Path) -> None:
+    target = MirrorTarget("openJiuwen", "test-sync")
+    path = tmp_path / "bot4-pr-state.json"
+    _write_bot4_state(
+        path,
+        {
+            "openJiuwen/test-sync#11": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 11,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 22,
+                "github_branch": "sync/pr-11",
+                "backport_pr": True,
+                "status": "active",
+            },
+            "openJiuwen/test-sync#12": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 12,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 23,
+                "github_branch": "sync/pr-12",
+                "backport_pr": False,
+            },
+            "openJiuwen/test-sync#13": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 13,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 24,
+                "github_branch": "sync/pr-13",
+                "backport_pr": True,
+                "status": "merged",
+            },
+        },
+    )
+    assert load_gitcode_pr_numbers(path, target, backport_only=True) == [11, 13]
+    assert load_gitcode_pr_numbers(
+        path, target, backport_only=True, active_only=True
+    ) == [11]
+
+
+def test_list_cla_flip_pr_numbers_merges_bot1_and_bot4_backport(tmp_path: Path) -> None:
+    target = MirrorTarget("openJiuwen", "test-sync")
+    bot1 = tmp_path / "bot1-state.json"
+    bot1.write_text(
+        json.dumps(
+            {
+                "syncs": {
+                    "org/repo#1": {
+                        "status": "active",
+                        "gitcode_owner": "openJiuwen",
+                        "gitcode_repo": "test-sync",
+                        "gitcode_pr_number": 7,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bot4 = tmp_path / "bot4-pr-state.json"
+    _write_bot4_state(
+        bot4,
+        {
+            "openJiuwen/test-sync#11": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 11,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 22,
+                "github_branch": "sync/pr-11",
+                "backport_pr": True,
+            },
+            "openJiuwen/test-sync#12": {
+                "gitcode_repo": "openJiuwen/test-sync",
+                "gitcode_mr": 12,
+                "github_repo": "openJiuwen-ai/test-sync",
+                "github_pr": 23,
+                "github_branch": "sync/pr-12",
+                "backport_pr": False,
+            },
+        },
+    )
+    scanner = GitCodeScanner(
+        MagicMock(),
+        target,
+        bot1_state_file=bot1,
+        bot4_state_file=bot4,
+    )
+    assert scanner.list_tracked_open_pr_numbers() == [7]
+    assert scanner.list_cla_flip_pr_numbers() == [7, 11]
+
+
 def test_find_gitcode_pr_for_github_from_bot4_state(tmp_path: Path) -> None:
     path = tmp_path / "bot4-pr-state.json"
     _write_bot4_state(

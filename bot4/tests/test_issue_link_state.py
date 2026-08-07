@@ -8,6 +8,48 @@ from pathlib import Path
 from bot4_pr_sync.state import PrMapping, StateStore
 
 
+def test_pr_mapping_roundtrips_backport_pr(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "bot4-pr-state.json")
+    store.upsert_mapping(
+        PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=70,
+            github_repo="openJiuwen-ai/test-sync",
+            github_pr=81,
+            github_branch="sync/pr-70",
+            backport_pr=True,
+        )
+    )
+    store2 = StateStore(tmp_path / "bot4-pr-state.json")
+    m = store2.get_mapping("openJiuwen/test-sync", 70)
+    assert m is not None
+    assert m.backport_pr is True
+
+
+def test_old_mapping_without_backport_pr_defaults_false(tmp_path: Path) -> None:
+    path = tmp_path / "bot4-pr-state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mappings": {
+                    "openJiuwen/test-sync#1": {
+                        "gitcode_repo": "openJiuwen/test-sync",
+                        "gitcode_mr": 1,
+                        "github_repo": "openJiuwen-ai/test-sync",
+                        "github_pr": 2,
+                        "github_branch": "sync/pr-1",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = StateStore(path)
+    m = store.get_mapping("openJiuwen/test-sync", 1)
+    assert m is not None
+    assert m.backport_pr is False
+
+
 def test_pr_mapping_roundtrips_issue_link_fields(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "bot4-pr-state.json")
     store.upsert_mapping(

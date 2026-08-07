@@ -254,6 +254,26 @@ class GitCodeScanner:
         """Return Bot 1 active GitCode PR numbers for this mirror repo."""
         return self._bot1_pr_numbers(active_only=True)
 
+    def list_cla_flip_pr_numbers(self) -> list[int]:
+        """PR numbers for CLA no→yes flip during full reconcile.
+
+        Bot1 active mirrors plus Bot4 mappings flagged ``backport_pr`` (title had
+        「回合」 when last synced). Comment webhooks still flip via targeted
+        path without needing this list.
+        """
+        numbers = set(self._bot1_pr_numbers(active_only=True))
+        if self._bot4_state_file is not None:
+            numbers.update(
+                bot4_registry.load_gitcode_pr_numbers(
+                    self._bot4_state_file,
+                    self._target,
+                    backport_only=True,
+                    active_only=True,
+                    quiet=True,
+                )
+            )
+        return sorted(numbers)
+
     def _bot1_pr_numbers(self, *, active_only: bool) -> list[int]:
         if self._bot1_state_file is None:
             return []
