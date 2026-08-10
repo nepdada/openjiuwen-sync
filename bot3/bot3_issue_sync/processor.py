@@ -12,7 +12,15 @@ from .logutil import log
 
 from .body_rewrite import BodyRewriter
 from .config import Bot3Config
-from .echo import hash_user_body, is_create_echo, is_edit_echo, normalize_user_body
+from .echo import (
+    hash_title,
+    hash_user_body,
+    is_create_echo,
+    is_edit_echo,
+    is_side_body_known,
+    normalize_user_body,
+)
+
 from .events import (
     IssueClosed,
     IssueCommentCreated,
@@ -547,11 +555,16 @@ class IssueSyncProcessor:
         self, event: IssueCommentCreated | IssueCommentUpdated, mapping: CommentMapping
     ) -> None:
         rewritten = self._github_user_body(event.comment_body, mapping.github_repo)
-        if is_edit_echo(
-            inbound_hash=hash_user_body(event.comment_body),
+        inbound_hash = hash_user_body(event.comment_body)
+        if is_side_body_known(
+            inbound_hash=inbound_hash,
+            side_body_hash=mapping.gitcode_body_hash or None,
+        ) or is_edit_echo(
+            inbound_hash=inbound_hash,
             stored_hash=mapping.body_hash or None,
             last_write_source=mapping.last_write_source or None,
             inbound_side="gitcode",
+            side_body_hash=mapping.gitcode_body_hash or None,
         ):
             return
         body = self._render_comment_body(event, mapping.github_repo, user_body=rewritten)
@@ -1109,45 +1122,62 @@ class IssueSyncProcessor:
     def _update_issue(self, event: IssueEvent, mapping: IssueMapping) -> str:
         """Mirror a GitCode issue edit to GitHub, skipping our own bounce.
 
-        Symmetric with the reverse processor: if this inbound GitCode content
-        matches the hash we last wrote to GitCode (``last_write_source=gitcode``)
-        it is the echo of a reverse (GitHub->GitCode) write and GitHub already
-        holds the body, so we skip title/body to avoid a redundant write and
-        nested meta.
+        Full echo (``is_edit_echo``): body matches ``gitcode_body_hash`` and
+        ``last_write_source=gitcode`` — skip title/body; fields may still sync.
 
-        Field-only changes (labels/priority/type) are invisible to body-hash
-        echo detection. When the body is an echo but fields match the fingerprint
-        we last wrote (or arrive inside a short reverse-write storm window),
-        skip so GitHub is not rewritten with intermediate GitCode states.
-        Human field edits after the window still sync when the fingerprint differs.
+        Body known but not a full echo (stale webhook after a GitHub-side write):
+        skip body rewrite so GH link style is preserved; sync title only when
+        ``title_hash`` differs (no extra write when the title is unchanged).
         """
-        body_is_echo = is_edit_echo(
-            inbound_hash=hash_user_body(event.body),
+        inbound_hash = hash_user_body(event.body)
+        body_known = is_side_body_known(
+            inbound_hash=inbound_hash,
+            side_body_hash=mapping.gitcode_body_hash or None,
+        )
+        full_echo = is_edit_echo(
+            inbound_hash=inbound_hash,
             stored_hash=mapping.body_hash or None,
             last_write_source=mapping.last_write_source or None,
             inbound_side="gitcode",
+            side_body_hash=mapping.gitcode_body_hash or None,
         )
-        if body_is_echo:
-            if not self._event_has_field_signal(event):
-                return "skipped"
-            field_kwargs = self._field_kwargs(event)
-            if not field_kwargs:
-                return "skipped"
-            inbound_fp = issue_field_fingerprint(
-                labels=list(event.labels) if event.labels is not None else None,
-                priority=event.priority,
-                issue_type=event.issue_type,
-            )
-            if mapping.field_hash and inbound_fp == mapping.field_hash:
-                return "skipped"
-            if self._recent_field_write(mapping, within_seconds=60):
-                # Intermediate GitCode webhooks right after reverse create/update.
+        if full_echo or body_known:
+            patch: dict[str, Any] = {}
+            # Body is known (echo or stale rewrite) — never rewrite body, but
+            # still sync title when it actually changed.
+            inbound_title_hash = hash_title(event.title)
+            if inbound_title_hash != (mapping.title_hash or ""):
+                patch["title"] = event.title
+            if self._event_has_field_signal(event):
+                field_kwargs = self._field_kwargs(event)
+                if field_kwargs:
+                    inbound_fp = issue_field_fingerprint(
+                        labels=list(event.labels) if event.labels is not None else None,
+                        priority=event.priority,
+                        issue_type=event.issue_type,
+                    )
+                    fields_unchanged = bool(
+                        mapping.field_hash and inbound_fp == mapping.field_hash
+                    )
+                    storm = self._recent_field_write(mapping, within_seconds=60)
+                    if not fields_unchanged and not storm:
+                        patch.update(field_kwargs)
+            if not patch:
                 return "skipped"
             self._update_issue_resilient(
                 mapping.github_repo,
                 mapping.github_issue_number,
-                **field_kwargs,
+                **patch,
             )
+            if "title" in patch:
+                self._state.set_issue_title_meta(
+                    event.gitcode_repo,
+                    event.gitcode_issue_number,
+                    title_hash=hash_title(event.title),
+                    last_write_source="github",
+                    last_write_at=datetime.now(timezone.utc).isoformat(),
+                )
+                self._state.save()
             return "updated"
         self._update_issue_resilient(
             mapping.github_repo,
@@ -1168,7 +1198,9 @@ class IssueSyncProcessor:
 
     @staticmethod
     def _recent_field_write(mapping: IssueMapping, *, within_seconds: float) -> bool:
-        raw = (mapping.field_write_at or mapping.last_write_at or "").strip()
+        # Only field_write_at — not last_write_at — so a body write (create/edit)
+        # does not suppress a follow-up field-bearing webhook as a false "storm".
+        raw = (mapping.field_write_at or "").strip()
         if not raw:
             return False
         try:
@@ -1379,6 +1411,9 @@ class IssueSyncProcessor:
             body_hash=hash_user_body(rendered),
             last_write_source="github",
             last_write_at=datetime.now(timezone.utc).isoformat(),
+            github_body_hash=hash_user_body(rendered),
+            gitcode_body_hash=hash_user_body(event.body),
+            title_hash=hash_title(event.title),
         )
 
     def _set_comment_sync_meta(
@@ -1400,6 +1435,8 @@ class IssueSyncProcessor:
             body_hash=hash_user_body(rendered),
             last_write_source="github",
             last_write_at=datetime.now(timezone.utc).isoformat(),
+            github_body_hash=hash_user_body(rendered),
+            gitcode_body_hash=hash_user_body(event.comment_body),
         )
 
     def _finish(self, event: IssueEvent, action: str, message: str) -> str:

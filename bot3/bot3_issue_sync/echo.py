@@ -50,10 +50,23 @@ def hash_user_body(body: str) -> str:
     return f"v1:{digest}"
 
 
+def hash_title(title: str) -> str:
+    """Stable hash of a trimmed issue title. Prefix ``v1:`` for future bumps."""
+    digest = hashlib.sha256((title or "").strip().encode("utf-8")).hexdigest()
+    return f"v1:{digest}"
+
+
 def is_create_echo(*, meta_source: str | None, inbound_side: str) -> bool:
     """True when inbound create carries metadata from the other side."""
     expected_source = {"github": "gitcode", "gitcode": "github"}.get(inbound_side)
     return meta_source == expected_source
+
+
+def is_side_body_known(
+    *, inbound_hash: str, side_body_hash: str | None
+) -> bool:
+    """True when inbound body matches the last known body on that platform."""
+    return bool(side_body_hash) and side_body_hash == inbound_hash
 
 
 def is_edit_echo(
@@ -62,8 +75,19 @@ def is_edit_echo(
     stored_hash: str | None,
     last_write_source: str | None,
     inbound_side: str,
+    side_body_hash: str | None = None,
 ) -> bool:
-    """True when inbound edit is the bounce of our own write on this side."""
+    """True for a full echo: skip body and title (fields may still sync).
+
+    When ``side_body_hash`` is set, the inbound body must match it **and**
+    ``last_write_source`` must equal ``inbound_side`` (same gate as legacy).
+    Body known on this side after a write to the *other* side is not a full
+    echo — callers should skip rewriting body but may still sync a new title.
+    """
+    if side_body_hash:
+        if side_body_hash != inbound_hash:
+            return False
+        return last_write_source == inbound_side
     if stored_hash is None or last_write_source is None:
         return False
     return stored_hash == inbound_hash and last_write_source == inbound_side

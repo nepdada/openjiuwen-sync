@@ -10,7 +10,15 @@ from .logutil import log
 
 from .body_rewrite import BodyRewriter
 from .config import Bot3Config
-from .echo import hash_user_body, is_create_echo, is_edit_echo, normalize_user_body
+from .echo import (
+    hash_title,
+    hash_user_body,
+    is_create_echo,
+    is_edit_echo,
+    is_side_body_known,
+    normalize_user_body,
+)
+
 from .field_sync import gitcode_issue_fields_from_github, issue_field_fingerprint
 from .github_events import (
     GitHubCommentCreated,
@@ -230,6 +238,8 @@ class ReverseIssueSyncProcessor:
             body_hash=hash_user_body(user_body),
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
+            github_body_hash=hash_user_body(event.comment_body),
+            gitcode_body_hash=hash_user_body(user_body),
         )
         self._state.save()
         self._gitcode_client.update_issue_comment(
@@ -241,11 +251,15 @@ class ReverseIssueSyncProcessor:
 
     def _update_comment(self, event: GitHubCommentEdited, mapping: CommentMapping) -> str:
         inbound_hash = hash_user_body(event.comment_body)
-        if is_edit_echo(
+        if is_side_body_known(
+            inbound_hash=inbound_hash,
+            side_body_hash=mapping.github_body_hash or None,
+        ) or is_edit_echo(
             inbound_hash=inbound_hash,
             stored_hash=mapping.body_hash or None,
             last_write_source=mapping.last_write_source or None,
             inbound_side="github",
+            side_body_hash=mapping.github_body_hash or None,
         ):
             return self._finish(event, "skipped", "edit echo")
 
@@ -262,6 +276,8 @@ class ReverseIssueSyncProcessor:
             body_hash=hash_user_body(user_body),
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
+            github_body_hash=hash_user_body(event.comment_body),
+            gitcode_body_hash=hash_user_body(user_body),
         )
         return self._finish(event, "updated", "updated GitCode comment")
 
@@ -299,12 +315,22 @@ class ReverseIssueSyncProcessor:
         # by the body hash (payload carries an unchanged body), otherwise
         # human label/type edits on GitHub are silently dropped as a false edit-echo.
         field_only = isinstance(event, (GitHubIssueLabeled, GitHubIssueTyped))
-        if not field_only and is_edit_echo(
+        body_known = is_side_body_known(
+            inbound_hash=inbound_hash,
+            side_body_hash=mapping.github_body_hash or None,
+        )
+        full_echo = (not field_only) and is_edit_echo(
             inbound_hash=inbound_hash,
             stored_hash=mapping.body_hash or None,
             last_write_source=mapping.last_write_source or None,
             inbound_side="github",
-        ):
+            side_body_hash=mapping.github_body_hash or None,
+        )
+        # Full echo with unchanged title: skip entirely (no extra writes).
+        # Full echo / body-known with a new title: sync title only (no body rewrite).
+        inbound_title_hash = hash_title(event.title)
+        title_unchanged = inbound_title_hash == (mapping.title_hash or "")
+        if full_echo and title_unchanged:
             return self._finish(event, "skipped", "edit echo")
 
         raw_labels = list(event.labels) if event.labels is not None else None
@@ -318,14 +344,21 @@ class ReverseIssueSyncProcessor:
         # only snapshots, or webhook omitted the labels field).
         primary: dict[str, Any] = {}
         user_body: str | None = None
+        title_only = False
         if labels is not None:
             primary["labels"] = self._ensure_labels(mapping.gitcode_repo, labels)
         if not field_only:
-            user_body = self._gitcode_user_body(event.body, event.github_repo)
-            primary["title"] = event.title
-            primary["body"] = self._render_body(
-                event, mapping.gitcode_repo, mapping, user_body=user_body
-            )
+            if body_known or full_echo:
+                inbound_title_hash = hash_title(event.title)
+                if inbound_title_hash != (mapping.title_hash or ""):
+                    primary["title"] = event.title
+                    title_only = True
+            else:
+                user_body = self._gitcode_user_body(event.body, event.github_repo)
+                primary["title"] = event.title
+                primary["body"] = self._render_body(
+                    event, mapping.gitcode_repo, mapping, user_body=user_body
+                )
         if primary:
             self._gitcode_client.update_issue(
                 mapping.gitcode_repo,
@@ -351,7 +384,25 @@ class ReverseIssueSyncProcessor:
                 last_write_source="gitcode",
                 last_write_at=datetime.now(timezone.utc).isoformat(),
                 field_hash=field_hash,
+                github_body_hash=hash_user_body(event.body),
+                gitcode_body_hash=hash_user_body(user_body),
+                title_hash=hash_title(event.title),
             )
+        elif not field_only and title_only:
+            self._state.set_issue_title_meta(
+                mapping.gitcode_repo,
+                mapping.gitcode_issue_number,
+                title_hash=hash_title(event.title),
+                last_write_source="gitcode",
+                last_write_at=datetime.now(timezone.utc).isoformat(),
+            )
+            self._state.set_issue_field_hash(
+                mapping.gitcode_repo,
+                mapping.gitcode_issue_number,
+                field_hash,
+                touch_reverse_write=True,
+            )
+            self._state.save()
         else:
             self._state.set_issue_field_hash(
                 mapping.gitcode_repo,
@@ -360,6 +411,8 @@ class ReverseIssueSyncProcessor:
                 touch_reverse_write=True,
             )
             self._state.save()
+        if not field_only and not primary and user_body is None and not title_only:
+            return self._finish(event, "skipped", "edit echo")
         return self._finish(event, "updated", "updated GitCode issue")
 
     def _sync_state(self, event: GitHubIssueEvent, mapping: IssueMapping) -> str:
@@ -491,6 +544,9 @@ class ReverseIssueSyncProcessor:
             body_hash=hash_user_body(user_body),
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
+            github_body_hash=hash_user_body(event.body),
+            gitcode_body_hash=hash_user_body(user_body),
+            title_hash=hash_title(event.title),
         )
         # Checkpoint: GitCode issue already exists; survive crash before _finish.
         self._state.save()

@@ -377,20 +377,105 @@ def test_type_priority_failure_does_not_block_label_sync(
 
 
 def test_edit_echo_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:
+    from bot3_issue_sync.echo import hash_title
+
+    body = "Our prior update"
+    title = "GitHub title"
     state = mapped_state(
         tmp_path,
-        body_hash=hash_user_body("Our prior update"),
+        body_hash=hash_user_body(body),
         last_write_source="github",
     )
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    mapping.github_body_hash = hash_user_body(body)
+    mapping.title_hash = hash_title(title)
+    state.save()
     gitcode = FakeGitCode()
 
     assert (
         ReverseIssueSyncProcessor(cfg, state, gitcode).process(
-            edited_event(body="Our prior update")
+            edited_event(body=body, title=title)
         )
         == "skipped"
     )
     assert gitcode.updated == []
+
+
+def test_reverse_title_only_syncs_on_full_echo_side(tmp_path: Path, cfg: Bot3Config) -> None:
+    from bot3_issue_sync.echo import hash_title
+
+    body = "Unchanged body"
+    state = mapped_state(tmp_path)
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    mapping.body_hash = hash_user_body(body)
+    mapping.github_body_hash = hash_user_body(body)
+    mapping.gitcode_body_hash = hash_user_body(body)
+    mapping.title_hash = hash_title("Old title")
+    mapping.last_write_source = "github"
+    state.save()
+    gitcode = FakeGitCode()
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            edited_event(
+                body=body,
+                title="New title",
+                labels=None,
+                issue_type=None,
+            )
+        )
+        == "updated"
+    )
+    assert len(gitcode.updated) == 1
+    assert gitcode.updated[0][2] == {"title": "New title"}
+    assert "body" not in gitcode.updated[0][2]
+
+
+def test_reverse_body_only_one_write_then_echo_skipped(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    from bot3_issue_sync.echo import hash_title
+
+    title = "Same title"
+    state = mapped_state(tmp_path)
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    mapping.body_hash = hash_user_body("old")
+    mapping.github_body_hash = hash_user_body("old")
+    mapping.title_hash = hash_title(title)
+    mapping.last_write_source = "gitcode"
+    state.save()
+    gitcode = FakeGitCode()
+    proc = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert (
+        proc.process(
+            edited_event(
+                body="new body",
+                title=title,
+                labels=None,
+                issue_type=None,
+            )
+        )
+        == "updated"
+    )
+    body_updates = [u for u in gitcode.updated if "body" in u[2]]
+    assert len(body_updates) == 1
+    assert body_updates[0][2]["title"] == title
+    assert (
+        proc.process(
+            edited_event(
+                body="new body",
+                title=title,
+                labels=None,
+                issue_type=None,
+            )
+        )
+        == "skipped"
+    )
+    assert len([u for u in gitcode.updated if "body" in u[2]]) == 1
 
 
 def test_label_event_without_mapping_creates_then_updates(

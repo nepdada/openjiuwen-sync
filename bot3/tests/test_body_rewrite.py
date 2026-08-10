@@ -166,6 +166,8 @@ def test_forward_create_rewrites_links_and_hashes_destination(
 
 def test_reverse_edit_echo_after_forward_rewrite(tmp_path: Path) -> None:
     """GitHub bounce of a rewritten forward write must not write back to GitCode."""
+    from bot3_issue_sync.echo import hash_title
+
     cfg = _cfg(tmp_path)
     state = StateStore(tmp_path / "state.json")
     state.put_issue(IssueMapping("gc/repo", 18, "gh/repo", 42))
@@ -182,6 +184,8 @@ def test_reverse_edit_echo_after_forward_rewrite(tmp_path: Path) -> None:
             "gh/repo",
             21,
             body_hash=hash_user_body(rewritten),
+            github_body_hash=hash_user_body(rewritten),
+            title_hash=hash_title("T"),
             last_write_source="github",
         )
     )
@@ -205,6 +209,8 @@ def test_reverse_edit_echo_after_forward_rewrite(tmp_path: Path) -> None:
 
 def test_forward_edit_echo_after_reverse_rewrite(tmp_path: Path) -> None:
     """GitCode bounce of a rewritten reverse write must not write back to GitHub."""
+    from bot3_issue_sync.echo import hash_title
+
     cfg = _cfg(tmp_path)
     state = StateStore(tmp_path / "state.json")
     state.put_issue(IssueMapping("gc/repo", 18, "gh/repo", 42))
@@ -218,6 +224,8 @@ def test_forward_edit_echo_after_reverse_rewrite(tmp_path: Path) -> None:
             "gh/repo",
             21,
             body_hash=hash_user_body(rewritten),
+            gitcode_body_hash=hash_user_body(rewritten),
+            title_hash=hash_title("T"),
             last_write_source="gitcode",
         )
     )

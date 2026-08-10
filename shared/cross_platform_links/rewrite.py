@@ -85,15 +85,17 @@ _GITHUB_PULL_MD_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# https://github.com/owner/repo/issues/42
+# Bare issue URL (not the target of a markdown link ``](url)``).
 _GITHUB_ISSUE_URL_RE = re.compile(
+    r"(?<!\]\()"
     r"https?://(?:www\.)?github\.com/"
     r"([^/\s\)]+)/([^/\s\)]+)/issues/(\d+)/?",
     re.IGNORECASE,
 )
 
-# https://github.com/owner/repo/pull/7
+# Bare pull URL (not the target of a markdown link ``](url)``).
 _GITHUB_PULL_URL_RE = re.compile(
+    r"(?<!\]\()"
     r"https?://(?:www\.)?github\.com/"
     r"([^/\s\)]+)/([^/\s\)]+)/pull/(\d+)/?",
     re.IGNORECASE,
@@ -102,7 +104,9 @@ _GITHUB_PULL_URL_RE = re.compile(
 _QUALIFIED_HASH_RE = re.compile(
     r"(?<![\w/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)(?!\d)"
 )
-_BARE_HASH_RE = re.compile(r"(?<![\w=/&])#(\d+)(?!\d)")
+# Skip ``[#N](...)`` labels so a rewritten cross-repo link is not re-mapped
+# against the current repo via the display number.
+_BARE_HASH_RE = re.compile(r"(?<![\[\w=/&])#(\d+)(?!\d)")
 
 _FENCED_BLOCK_RE = re.compile(r"(```[\s\S]*?```)", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"(`[^`\n]+`)")
@@ -301,13 +305,20 @@ def _rewrite_github_segment(
             f"{match.group(2)}/{match.group(3)}", int(match.group(4)), match.group(0)
         )
 
-    text = _GITHUB_ISSUE_MD_LINK_RE.sub(_issue_md, segment)
-
     def _pull_md(match: re.Match[str]) -> str:
         return _from_repo_num(
             f"{match.group(2)}/{match.group(3)}", int(match.group(4)), match.group(0)
         )
 
+    # Whole-link segments: replace atomically so later URL/bare passes cannot
+    # nest a current-repo mapping inside the rewritten (or original) link.
+    if _GITHUB_ISSUE_MD_LINK_RE.fullmatch(segment) or _GITHUB_PULL_MD_LINK_RE.fullmatch(
+        segment
+    ):
+        text = _GITHUB_ISSUE_MD_LINK_RE.sub(_issue_md, segment)
+        return _GITHUB_PULL_MD_LINK_RE.sub(_pull_md, text)
+
+    text = _GITHUB_ISSUE_MD_LINK_RE.sub(_issue_md, segment)
     text = _GITHUB_PULL_MD_LINK_RE.sub(_pull_md, text)
 
     def _issue_url(match: re.Match[str]) -> str:

@@ -60,6 +60,13 @@ class IssueMapping:
     updated_at: str = ""
     last_synced_gitcode_updated_at: str = ""
     body_hash: str = ""
+    # Per-platform hashes of the last known *user* body on each side (after
+    # normalize, with destination-side link rewrite when we wrote that side).
+    # Echo suppression matches inbound against the hash for that side so a
+    # later write to the opposite side cannot re-mirror a stale webhook.
+    github_body_hash: str = ""
+    gitcode_body_hash: str = ""
+    title_hash: str = ""
     last_write_source: str = ""
     last_write_at: str = ""
     # Fingerprint of labels/priority/type last written by reverse sync; used to
@@ -89,6 +96,9 @@ class CommentPruneStats:
 def _issue_has_compactable_fields(mapping: IssueMapping) -> bool:
     return bool(
         mapping.body_hash
+        or mapping.github_body_hash
+        or mapping.gitcode_body_hash
+        or mapping.title_hash
         or mapping.field_hash
         or mapping.field_write_at
         or mapping.last_write_source
@@ -102,6 +112,9 @@ def _compact_closed_issue_fields(mapping: IssueMapping) -> bool:
     if not _issue_has_compactable_fields(mapping):
         return False
     mapping.body_hash = ""
+    mapping.github_body_hash = ""
+    mapping.gitcode_body_hash = ""
+    mapping.title_hash = ""
     mapping.field_hash = ""
     mapping.field_write_at = ""
     mapping.last_write_source = ""
@@ -123,6 +136,8 @@ class CommentMapping:
     updated_at: str = ""
     last_synced_gitcode_updated_at: str = ""
     body_hash: str = ""
+    github_body_hash: str = ""
+    gitcode_body_hash: str = ""
     last_write_source: str = ""
     last_write_at: str = ""
 
@@ -616,6 +631,9 @@ class StateStore:
         last_write_source: str,
         last_write_at: str,
         field_hash: str | None = None,
+        github_body_hash: str | None = None,
+        gitcode_body_hash: str | None = None,
+        title_hash: str | None = None,
     ) -> None:
         with self._lock:
             mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
@@ -624,9 +642,35 @@ class StateStore:
             mapping.body_hash = body_hash
             mapping.last_write_source = last_write_source
             mapping.last_write_at = last_write_at
+            if github_body_hash is not None:
+                mapping.github_body_hash = github_body_hash
+            if gitcode_body_hash is not None:
+                mapping.gitcode_body_hash = gitcode_body_hash
+            if title_hash is not None:
+                mapping.title_hash = title_hash
             if field_hash is not None:
                 mapping.field_hash = field_hash
                 mapping.field_write_at = _utc_now()
+            mapping.updated_at = _utc_now()
+            self._dirty = True
+
+    def set_issue_title_meta(
+        self,
+        gitcode_repo: str,
+        gitcode_issue_number: int,
+        *,
+        title_hash: str,
+        last_write_source: str,
+        last_write_at: str,
+    ) -> None:
+        """Record a title-only write without touching body hashes."""
+        with self._lock:
+            mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
+            if mapping is None:
+                return
+            mapping.title_hash = title_hash
+            mapping.last_write_source = last_write_source
+            mapping.last_write_at = last_write_at
             mapping.updated_at = _utc_now()
             self._dirty = True
 
@@ -861,6 +905,8 @@ class StateStore:
         body_hash: str,
         last_write_source: str,
         last_write_at: str,
+        github_body_hash: str | None = None,
+        gitcode_body_hash: str | None = None,
     ) -> None:
         with self._lock:
             mapping = self._state.comments.get(
@@ -871,6 +917,10 @@ class StateStore:
             mapping.body_hash = body_hash
             mapping.last_write_source = last_write_source
             mapping.last_write_at = last_write_at
+            if github_body_hash is not None:
+                mapping.github_body_hash = github_body_hash
+            if gitcode_body_hash is not None:
+                mapping.gitcode_body_hash = gitcode_body_hash
             mapping.updated_at = _utc_now()
             self._dirty = True
 

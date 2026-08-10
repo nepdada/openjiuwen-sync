@@ -137,3 +137,66 @@ def test_rewrite_github_keeps_unmapped() -> None:
         )
         == "see #99"
     )
+
+
+def test_rewrite_github_cross_repo_md_link_not_nested_by_bare_hash() -> None:
+    """Cross-repo ``[#label](other-repo/N)`` must not re-map label via current repo.
+
+    Regression: after rewriting to ``[#1513](…/agent-core/…)``, bare ``#1513``
+    was looked up as jiuwenswarm and nested into
+    ``[[#2681](…/jiuwenswarm/2681)](…/agent-core/1513)``.
+    """
+
+    def lookup(repo: str, number: int) -> MappedGitcodeIssue | None:
+        if repo == "openJiuwen-ai/agent-core" and number == 1513:
+            return MappedGitcodeIssue(
+                gitcode_repo="openJiuwen/agent-core",
+                gitcode_issue_number=1513,
+            )
+        if repo == "openJiuwen-ai/jiuwenswarm" and number == 1513:
+            return MappedGitcodeIssue(
+                gitcode_repo="openJiuwen/jiuwenswarm",
+                gitcode_issue_number=2681,
+            )
+        if repo == "openJiuwen-ai/jiuwenswarm" and number == 2681:
+            return MappedGitcodeIssue(
+                gitcode_repo="openJiuwen/jiuwenswarm",
+                gitcode_issue_number=2681,
+            )
+        return None
+
+    body = "[#2681](https://github.com/openJiuwen-ai/agent-core/issues/1513)"
+    out = rewrite_github_issue_refs(
+        body,
+        github_repo="openJiuwen-ai/jiuwenswarm",
+        lookup=lookup,
+    )
+    assert out == "[#1513](https://gitcode.com/openJiuwen/agent-core/issues/1513)"
+    assert "jiuwenswarm" not in out
+
+
+def test_rewrite_github_bare_url_not_nested_by_bare_hash() -> None:
+    """Bare GitHub URLs that rewrite to MD links must not re-map the new label."""
+
+    def lookup(repo: str, number: int) -> MappedGitcodeIssue | None:
+        if repo == "openJiuwen-ai/agent-core" and number == 1513:
+            return MappedGitcodeIssue(
+                gitcode_repo="openJiuwen/agent-core",
+                gitcode_issue_number=1513,
+            )
+        if repo == "openJiuwen-ai/jiuwenswarm" and number == 1513:
+            return MappedGitcodeIssue(
+                gitcode_repo="openJiuwen/jiuwenswarm",
+                gitcode_issue_number=2681,
+            )
+        return None
+
+    body = "See https://github.com/openJiuwen-ai/agent-core/issues/1513 please"
+    out = rewrite_github_issue_refs(
+        body,
+        github_repo="openJiuwen-ai/jiuwenswarm",
+        lookup=lookup,
+    )
+    assert out == (
+        "See [#1513](https://gitcode.com/openJiuwen/agent-core/issues/1513) please"
+    )

@@ -236,7 +236,7 @@ def test_duplicate_opened_does_not_recreate(
     event = opened_event()
 
     assert processor.process(event) == "created"
-    assert processor.process(event) == "updated"
+    assert processor.process(event) == "skipped"
     assert len(fake_gh.created) == 1
 
 
@@ -306,6 +306,45 @@ def test_forward_edit_echo_after_reverse_write_is_skipped(
 ) -> None:
     """Regression I1: a GitCode webhook that is the bounce of our own reverse
     (GitHub->GitCode) write must not be mirrored back to GitHub."""
+    from bot3_issue_sync.echo import hash_title
+
+    state = StateStore(tmp_path / "state.json")
+    body = "Reverse-originated body"
+    title = "GitCode title"
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            title_hash=hash_title(title),
+            last_write_source="gitcode",
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{**opened_event().__dict__, "body": body, "title": title}
+    )
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.updated == []
+    assert fake_gh.created == []
+
+
+def test_forward_skips_gitcode_body_even_when_last_write_source_is_github(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Stale GC webhook must not overwrite GH body after last_write_source flips.
+
+    Body is known on GitCode but last write was to GitHub — skip body (keep GH
+    link style). Same title → no API write at all.
+    """
+    from bot3_issue_sync.echo import hash_title
+
+    gc_body = "[#1513](https://gitcode.com/openJiuwen/agent-core/issues/1513)"
+    title = "Same title"
     state = StateStore(tmp_path / "state.json")
     state.put_issue(
         IssueMapping(
@@ -313,18 +352,126 @@ def test_forward_edit_echo_after_reverse_write_is_skipped(
             7,
             "gh/repo",
             21,
-            body_hash=hash_user_body("Reverse-originated body"),
+            body_hash=hash_user_body("openJiuwen-ai/agent-core#462"),
+            github_body_hash=hash_user_body("openJiuwen-ai/agent-core#462"),
+            gitcode_body_hash=hash_user_body(gc_body),
+            title_hash=hash_title(title),
+            last_write_source="github",
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{**opened_event().__dict__, "body": gc_body, "title": title}
+    )
+
+    assert processor.process(event) == "skipped"
+    assert fake_gh.updated == []
+
+
+def test_forward_syncs_title_only_when_body_known_but_not_full_echo(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Title-only change on GitCode must sync even when body hash is already known."""
+    from bot3_issue_sync.echo import hash_title
+
+    body = "Unchanged body"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("Old title"),
+            last_write_source="github",
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{**opened_event().__dict__, "body": body, "title": "New title"}
+    )
+
+    assert processor.process(event) == "updated"
+    assert fake_gh.updated
+    assert fake_gh.updated[-1][2] == {"title": "New title"}
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.title_hash == hash_title("New title")
+
+
+def test_forward_title_only_syncs_even_on_full_echo_side(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Human title-only edit on GitCode after we last wrote GitCode must still sync."""
+    from bot3_issue_sync.echo import hash_title
+
+    body = "Unchanged body"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("Old title"),
             last_write_source="gitcode",
         )
     )
     processor = IssueSyncProcessor(cfg, state, fake_gh)
     event = IssueUpdated(
-        **{**opened_event().__dict__, "body": "Reverse-originated body"}
+        **{**opened_event().__dict__, "body": body, "title": "New title"}
     )
+    assert processor.process(event) == "updated"
+    assert fake_gh.updated[-1][2] == {"title": "New title"}
 
-    assert processor.process(event) == "skipped"
-    assert fake_gh.updated == []
-    assert fake_gh.created == []
+
+def test_forward_body_only_syncs_without_title_only_extra_roundtrip(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Body-only edit: one update call; echo of that write must not rewrite again."""
+    from bot3_issue_sync.echo import hash_title
+
+    title = "Same title"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body("old"),
+            gitcode_body_hash=hash_user_body("old"),
+            github_body_hash=hash_user_body("old"),
+            title_hash=hash_title(title),
+            last_write_source="gitcode",
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{**opened_event().__dict__, "body": "new body", "title": title}
+    )
+    assert processor.process(event) == "updated"
+    assert len(fake_gh.updated) == 1
+    assert "body" in fake_gh.updated[0][2]
+    assert fake_gh.updated[0][2]["title"] == title
+    # Bounce of the GitCode body we just recorded must not write again.
+    mapping = state.get_issue("gc/repo", 7)
+    assert mapping is not None
+    echo = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "body": "new body",
+            "title": title,
+        }
+    )
+    assert processor.process(echo) == "skipped"
+    assert len(fake_gh.updated) == 1
 
 
 def test_forward_priority_change_after_reverse_write_is_not_edit_echo(
@@ -337,6 +484,9 @@ def test_forward_priority_change_after_reverse_write_is_not_edit_echo(
     body but must still sync to GitHub as ``priority/*`` labels.
     """
     body = "Reverse-originated body"
+    from bot3_issue_sync.echo import hash_title
+
+    title = "GitCode title"
     state = StateStore(tmp_path / "state.json")
     state.put_issue(
         IssueMapping(
@@ -345,6 +495,8 @@ def test_forward_priority_change_after_reverse_write_is_not_edit_echo(
             "gh/repo",
             21,
             body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            title_hash=hash_title(title),
             last_write_source="gitcode",
         )
     )
@@ -353,6 +505,7 @@ def test_forward_priority_change_after_reverse_write_is_not_edit_echo(
         **{
             **opened_event().__dict__,
             "body": body,
+            "title": title,
             "priority": "严重",
             "labels": ("api",),
         }
