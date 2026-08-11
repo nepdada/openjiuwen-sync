@@ -131,6 +131,16 @@ class GitHubPRGate:
                 return False
         return found_cla
 
+    def has_missing_cla_status(self, pr: Optional[dict[str, Any]] = None) -> bool:
+        """True when no CLA Assistant commit status exists for the head SHA."""
+        head_sha = self._head_sha(pr)
+        commit_status = self.get_commit_status(head_sha)
+        for item in commit_status.get("statuses") or []:
+            context = str(item.get("context") or "")
+            if self._commit_status_is_cla(context):
+                return False
+        return True
+
     def are_all_checks_green(self, pr: Optional[dict[str, Any]] = None) -> bool:
         """True when combined commit status is success (or no statuses yet)."""
         head_sha = self._head_sha(pr)

@@ -380,6 +380,7 @@ class PendingPR:
     github_user: str = ""
     pr_body: str = ""
     cla_guidance_posted: bool = False
+    cla_recheck_head_sha: str = ""
     lfs_warning_posted: bool = False
     mirror_block_reason: str = ""
     blocked_head_sha: str = ""
@@ -403,6 +404,7 @@ class PendingPR:
             "queued_at": self.queued_at,
             "updated_at": self.updated_at,
             "cla_guidance_posted": self.cla_guidance_posted,
+            "cla_recheck_head_sha": self.cla_recheck_head_sha,
             "lfs_warning_posted": self.lfs_warning_posted,
             "mirror_block_reason": self.mirror_block_reason,
             "blocked_head_sha": self.blocked_head_sha,
@@ -428,6 +430,7 @@ class PendingPR:
             queued_at=str(data.get("queued_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
             cla_guidance_posted=bool(data.get("cla_guidance_posted")),
+            cla_recheck_head_sha=str(data.get("cla_recheck_head_sha") or ""),
             lfs_warning_posted=bool(data.get("lfs_warning_posted")),
             mirror_block_reason=str(data.get("mirror_block_reason") or ""),
             blocked_head_sha=str(data.get("blocked_head_sha") or ""),

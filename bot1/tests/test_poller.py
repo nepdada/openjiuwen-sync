@@ -118,6 +118,7 @@ def _mock_open_gate(mock_gate_cls) -> MagicMock:
     gate.get_pr.return_value = _open_pr_payload()
     gate.is_pr_open.return_value = True
     gate.has_unsuccessful_cla_status.return_value = False
+    gate.has_missing_cla_status.return_value = False
     return gate
 
 
@@ -404,6 +405,8 @@ def test_poller_skips_cla_guidance_when_cla_status_missing(tmp_path: Path) -> No
     ) as mock_client_cls, patch(
         "bot1_pr_mirror.poller.call_github_with_retry",
         side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ), patch(
+        "bot1_pr_mirror.poller.request_cla_assistant_recheck",
     ):
         gate = _mock_open_gate(mock_gate_cls)
         gate.is_ready_for_mirror.return_value = {
@@ -411,6 +414,7 @@ def test_poller_skips_cla_guidance_when_cla_status_missing(tmp_path: Path) -> No
             "reason": "cla_not_signed",
         }
         gate.has_unsuccessful_cla_status.return_value = False
+        gate.has_missing_cla_status.return_value = True
         client = mock_client_cls.return_value.__enter__.return_value
 
         PendingMirrorPoller(
@@ -425,6 +429,121 @@ def test_poller_skips_cla_guidance_when_cla_status_missing(tmp_path: Path) -> No
     pending = store.get_pending_pr("acme/demo#123")
     assert pending is not None
     assert pending.cla_guidance_posted is False
+
+
+def test_poller_requests_cla_recheck_once_when_cla_status_missing(
+    tmp_path: Path,
+) -> None:
+    from shared.utils.sha import normalize_sha
+
+    config = replace(_config(tmp_path), cla_recheck_after_seconds=0)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ), patch(
+        "bot1_pr_mirror.poller.request_cla_assistant_recheck",
+    ) as mock_recheck:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "cla_not_signed",
+        }
+        gate.has_unsuccessful_cla_status.return_value = False
+        gate.has_missing_cla_status.return_value = True
+
+        poller = PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        )
+        first = poller.process_state_key("acme/demo#123")
+        second = poller.process_state_key("acme/demo#123")
+
+    assert first is not None and first.status == "waiting"
+    assert second is not None and second.status == "waiting"
+    assert mock_recheck.call_count == 1
+    mock_recheck.assert_called_once_with("acme", "demo", 123, timeout=60.0)
+    pending = store.get_pending_pr("acme/demo#123")
+    assert pending is not None
+    assert pending.cla_recheck_head_sha == normalize_sha(pending.head_sha)
+
+
+def test_poller_skips_cla_recheck_when_too_young(tmp_path: Path) -> None:
+    config = replace(_config(tmp_path), cla_recheck_after_seconds=3600)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ), patch(
+        "bot1_pr_mirror.poller.request_cla_assistant_recheck",
+    ) as mock_recheck:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.get_pr.return_value = {
+            **_open_pr_payload(),
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "cla_not_signed",
+        }
+        gate.has_unsuccessful_cla_status.return_value = False
+        gate.has_missing_cla_status.return_value = True
+
+        PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).process_state_key("acme/demo#123")
+
+    mock_recheck.assert_not_called()
+
+
+def test_poller_skips_cla_recheck_when_cla_status_present(tmp_path: Path) -> None:
+    config = replace(_config(tmp_path), cla_recheck_after_seconds=0)
+    store = JsonFileStateStore(config.state_file)
+    store.add_pending_pr(_pending_from_opened())
+    handler = MagicMock(spec=PREventHandler)
+    handler.__enter__.return_value = handler
+    handler.__exit__.return_value = None
+
+    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
+        "bot1_pr_mirror.poller.call_github_with_retry",
+        side_effect=lambda _cfg, fn, **_kw: fn("gh-test"),
+    ), patch(
+        "bot1_pr_mirror.poller.request_cla_assistant_recheck",
+    ) as mock_recheck:
+        gate = _mock_open_gate(mock_gate_cls)
+        gate.is_ready_for_mirror.return_value = {
+            "ready": False,
+            "reason": "cla_not_signed",
+        }
+        gate.has_unsuccessful_cla_status.return_value = True
+        gate.has_missing_cla_status.return_value = False
+
+        PendingMirrorPoller(
+            config,
+            store_factory=lambda: store,
+            handler_factory=lambda: handler,
+            scanner=_noop_scanner(),
+            github_scan=False,
+        ).process_state_key("acme/demo#123")
+
+    mock_recheck.assert_not_called()
 
 
 def test_retry_loop_skips_waiting_log_lines(tmp_path: Path, capsys) -> None:

@@ -172,6 +172,32 @@ def test_has_unsuccessful_cla_status_false_when_success_or_missing() -> None:
     assert gate.has_unsuccessful_cla_status(_pr()) is False
 
 
+def test_has_missing_cla_status_true_when_no_cla_context() -> None:
+    gate = _gate()
+    gate.get_commit_status = MagicMock(return_value=_commit_status(statuses=[]))
+    assert gate.has_missing_cla_status(_pr()) is True
+
+    gate.get_commit_status.return_value = _commit_status(
+        statuses=[_commit_status_entry("build", state="success")]
+    )
+    assert gate.has_missing_cla_status(_pr()) is True
+
+
+def test_has_missing_cla_status_false_when_cla_present() -> None:
+    gate = _gate()
+    gate.get_commit_status = MagicMock(
+        return_value=_commit_status(
+            statuses=[_commit_status_entry("license/cla", state="pending")]
+        )
+    )
+    assert gate.has_missing_cla_status(_pr()) is False
+
+    gate.get_commit_status.return_value = _commit_status(
+        statuses=[_commit_status_entry("CLA Assistant", state="success")]
+    )
+    assert gate.has_missing_cla_status(_pr()) is False
+
+
 def test_get_commit_status_calls_github_api() -> None:
     gate = _gate()
     response = MagicMock()

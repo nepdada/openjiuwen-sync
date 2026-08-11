@@ -12,6 +12,7 @@ from bot1_pr_mirror.bot0_export_filter import purge_bot0_export_pending
 from bot1_pr_mirror.bot4_sync_filter import purge_bot4_sync_pending
 from bot1_pr_mirror.branch_repo import is_gitcode_rate_limited
 from bot1_pr_mirror.cla_guidance import build_cla_guidance_comment
+from bot1_pr_mirror.cla_recheck import pending_age_seconds, request_cla_assistant_recheck
 from bot1_pr_mirror.config import Bot1Config
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_pr_gate import GitHubPRGate
@@ -389,7 +390,7 @@ class PendingMirrorPoller:
 
         owner, repo = _split_github_repo(pending.github_repo)
         try:
-            def _run(token: str) -> tuple[dict, dict, bool]:
+            def _run(token: str) -> tuple[dict, dict, bool, bool]:
                 with GitHubPRGate(
                     owner,
                     repo,
@@ -400,9 +401,10 @@ class PendingMirrorPoller:
                     pr = gate.get_pr()
                     readiness = gate.is_ready_for_mirror(pr)
                     cla_unsuccessful = gate.has_unsuccessful_cla_status(pr)
-                    return pr, readiness, cla_unsuccessful
+                    cla_missing = gate.has_missing_cla_status(pr)
+                    return pr, readiness, cla_unsuccessful, cla_missing
 
-            pr, readiness, cla_unsuccessful = call_github_with_retry(
+            pr, readiness, cla_unsuccessful, cla_missing = call_github_with_retry(
                 self._config,
                 _run,
                 log_label=f"github gate {pending.state_key}",
@@ -464,6 +466,12 @@ class PendingMirrorPoller:
 
         if not readiness["ready"]:
             reason = str(readiness["reason"])
+            self._maybe_request_cla_recheck(
+                pending,
+                store,
+                pr=pr,
+                cla_missing=cla_missing,
+            )
             self._maybe_post_cla_guidance(
                 pending,
                 store,
@@ -617,6 +625,47 @@ class PendingMirrorPoller:
         if not pending.github_user and author:
             pending.github_user = author
         log("bot1", f"posted lfs guidance on {pending.state_key}")
+
+    def _maybe_request_cla_recheck(
+        self,
+        pending: PendingPR,
+        store: StateStore,
+        *,
+        pr: dict,
+        cla_missing: bool,
+    ) -> None:
+        if not cla_missing:
+            return
+        head_sha = normalize_sha(pending.head_sha) or normalize_sha(
+            str((pr.get("head") or {}).get("sha") or "")
+        )
+        if not head_sha:
+            return
+        if normalize_sha(pending.cla_recheck_head_sha) == head_sha:
+            return
+        age = pending_age_seconds(pr=pr, queued_at=pending.queued_at)
+        if age is None or age < self._config.cla_recheck_after_seconds:
+            return
+
+        owner, repo = _split_github_repo(pending.github_repo)
+        try:
+            request_cla_assistant_recheck(
+                owner,
+                repo,
+                pending.github_pr,
+                timeout=self._config.github_api_timeout_seconds,
+            )
+        except Exception as exc:
+            log("bot1", f"cla recheck warning for {pending.state_key}: {exc}")
+            return
+
+        pending.cla_recheck_head_sha = head_sha
+        store.add_pending_pr(pending)
+        log(
+            "bot1",
+            f"requested cla-assistant recheck for {pending.state_key} "
+            f"(sha={head_sha[:7]}, age={int(age)}s)",
+        )
 
     def _maybe_post_cla_guidance(
         self,

@@ -93,6 +93,9 @@ class Bot1Config:
     active_sync_cleanup_batch_size: int = 20
     # Cap per-PR mirror snapshots retained in state (oldest dropped).
     sync_snapshots_max: int = 20
+    # When a pending PR has no CLA commit status after this age, GET
+    # cla-assistant.io/check/... once per head SHA (public URL, no token).
+    cla_recheck_after_seconds: int = 600
 
     @property
     def bot0_state_file(self) -> Optional[Path]:
@@ -346,4 +349,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
             os.getenv("BOT1_ACTIVE_SYNC_CLEANUP_BATCH_SIZE", "20")
         ),
         sync_snapshots_max=max(1, int(os.getenv("BOT1_SYNC_SNAPSHOTS_MAX", "20"))),
+        cla_recheck_after_seconds=max(
+            0, int(os.getenv("BOT1_CLA_RECHECK_AFTER_SECONDS", "600"))
+        ),
     )
