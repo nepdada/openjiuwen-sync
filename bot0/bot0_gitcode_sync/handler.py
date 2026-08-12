@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+import httpx
 from gitcode_api import GitCode
 from gitcode_api._exceptions import GitCodeHTTPStatusError
 
@@ -17,7 +18,7 @@ from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError, GitSyn
 from bot0_gitcode_sync.github_auth import resolve_github_token
 from bot0_gitcode_sync.github_client import MERGE_COMMENT_BODY, GitHubSyncClient
 from bot0_gitcode_sync.metadata import GitHubMirrorRef, parse_github_mirror_ref
-from bot0_gitcode_sync.models.events import MergeEvent
+from bot0_gitcode_sync.models.events import BranchPushEvent, MergeEvent
 from bot0_gitcode_sync.models import SyncResult
 from bot0_gitcode_sync.native_pr_exporter import NativeExportResult, NativePrExporter
 from bot0_gitcode_sync.state import StateStore
@@ -44,6 +45,125 @@ class MergeEventHandler:
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+    def handle_event(self, event: MergeEvent | BranchPushEvent) -> SyncResult:
+        if isinstance(event, BranchPushEvent):
+            return self.handle_branch_push(event)
+        return self.handle(event)
+
+    def handle_branch_push(self, event: BranchPushEvent) -> SyncResult:
+        started = time.monotonic()
+        dedup_key = event.dedup_key
+
+        if self._store.is_processed(dedup_key):
+            log(
+                "bot0",
+                f"duplicate branch push repo={event.gitcode_repo_full} "
+                f"branch={event.branch} action={event.action}",
+            )
+            return SyncResult(
+                skipped=True,
+                reason="already_processed",
+                gitcode_repo=event.gitcode_repo_full,
+                target_branch=event.branch,
+                merge_commit_sha=event.commit_sha,
+                dedup_key=dedup_key,
+            )
+
+        github_repo = self._config.resolve_github_repo(event.gitcode_owner, event.gitcode_repo)
+        if not github_repo:
+            log(
+                "bot0",
+                f"no github mapping for gitcode repo {event.gitcode_repo_full}; "
+                f"skipping branch {event.action}",
+            )
+            return SyncResult(
+                skipped=True,
+                reason="no_github_mapping",
+                gitcode_repo=event.gitcode_repo_full,
+                target_branch=event.branch,
+                merge_commit_sha=event.commit_sha,
+                dedup_key=dedup_key,
+                duration_seconds=time.monotonic() - started,
+            )
+
+        target = self._config.resolve_gitcode_target(event.gitcode_owner, event.gitcode_repo)
+        if target is None:
+            return SyncResult(
+                skipped=True,
+                reason="unknown_gitcode_repo",
+                gitcode_repo=event.gitcode_repo_full,
+                target_branch=event.branch,
+                merge_commit_sha=event.commit_sha,
+                dedup_key=dedup_key,
+                duration_seconds=time.monotonic() - started,
+            )
+
+        github_push_sha = ""
+        if event.action == "create":
+            if self._config.skip_git_sync:
+                github_push_sha = event.commit_sha
+                log("bot0", "BOT0_SKIP_GIT_SYNC=1; skipping branch create push")
+            else:
+                github_push_sha = self._sync_named_branch(
+                    gitcode_owner=event.gitcode_owner,
+                    gitcode_repo=event.gitcode_repo,
+                    github_repo=github_repo,
+                    target=target,
+                    branch=event.branch,
+                    dedup_key=dedup_key,
+                )
+        elif event.action == "delete":
+            if self._config.skip_git_sync:
+                log("bot0", "BOT0_SKIP_GIT_SYNC=1; skipping branch delete")
+            else:
+                self._delete_github_branch(github_repo, event.branch, dedup_key=dedup_key)
+        else:
+            return SyncResult(
+                skipped=True,
+                reason="unknown_branch_action",
+                gitcode_repo=event.gitcode_repo_full,
+                target_branch=event.branch,
+                merge_commit_sha=event.commit_sha,
+                dedup_key=dedup_key,
+                duration_seconds=time.monotonic() - started,
+            )
+
+        duration = time.monotonic() - started
+        processed_at = datetime.now(timezone.utc).isoformat()
+        self._store.mark_processed(
+            dedup_key,
+            SyncRecord(
+                repo=event.gitcode_repo_full,
+                mr_id=0,
+                merge_sha=event.commit_sha,
+                target_branch=event.branch,
+                github_push_sha=github_push_sha,
+                github_repo=github_repo,
+                github_pr=None,
+                processed_at=processed_at,
+                duration_seconds=duration,
+            ),
+        )
+        # Allow the opposite action (delete↔create) for the same branch tip.
+        self._store.clear_processed(event.opposite_dedup_key())
+        log(
+            "bot0",
+            f"branch {event.action} synced repo={event.gitcode_repo_full} "
+            f"branch={event.branch} sha={event.commit_sha[:7]} "
+            f"github={github_repo} duration={duration:.2f}s",
+        )
+        return SyncResult(
+            skipped=False,
+            reason=f"branch_{event.action}",
+            gitcode_repo=event.gitcode_repo_full,
+            target_branch=event.branch,
+            merge_commit_sha=event.commit_sha,
+            github_push_sha=github_push_sha,
+            github_repo=github_repo,
+            duration_seconds=duration,
+            dedup_key=dedup_key,
+        )
 
     def handle(self, event: MergeEvent) -> SyncResult:
         started = time.monotonic()
@@ -197,7 +317,29 @@ class MergeEventHandler:
         )
 
     def _sync_branch(self, *, event: MergeEvent, github_repo: str, target) -> str:
-        workdir = self._repo_workdir(event.gitcode_owner, event.gitcode_repo)
+        return self._sync_named_branch(
+            gitcode_owner=event.gitcode_owner,
+            gitcode_repo=event.gitcode_repo,
+            github_repo=github_repo,
+            target=target,
+            branch=event.target_branch,
+            dedup_key=event.dedup_key,
+            merge_request_id=event.merge_request_id,
+        )
+
+    def _sync_named_branch(
+        self,
+        *,
+        gitcode_owner: str,
+        gitcode_repo: str,
+        github_repo: str,
+        target,
+        branch: str,
+        dedup_key: str,
+        merge_request_id: int = 0,
+    ) -> str:
+        gitcode_repo_full = f"{gitcode_owner}/{gitcode_repo}"
+        workdir = self._repo_workdir(gitcode_owner, gitcode_repo)
         syncer = GitCodeToGitHubSync(
             workdir=workdir,
             github_remote_url=self._config.github_remote_url(
@@ -209,7 +351,7 @@ class MergeEventHandler:
         )
 
         def _push() -> str:
-            return syncer.sync_branch(event.target_branch, force_push=self._config.force_push)
+            return syncer.sync_branch(branch, force_push=self._config.force_push)
 
         try:
             return retry_call(
@@ -220,25 +362,53 @@ class MergeEventHandler:
         except GitSyncError as exc:
             timed_out = isinstance(exc, GitSyncTimeoutError) or "timed out" in str(exc).lower()
             kind = "git_timeout" if timed_out else "git_sync_failed"
+            mr_part = f" mr={merge_request_id}" if merge_request_id else ""
             log(
                 "bot0",
                 f"github push failed after retries kind={kind} "
-                f"repo={event.gitcode_repo_full} mr={event.merge_request_id} "
-                f"branch={event.target_branch} dedup={event.dedup_key} "
+                f"repo={gitcode_repo_full}{mr_part} "
+                f"branch={branch} dedup={dedup_key} "
                 f"NOT marked processed (webhook already 202; no GitCode redelivery)\n"
                 f"{traceback.format_exc()}",
             )
             send_notification(
                 (
                     f"Bot0 {kind}: GitCode→GitHub branch sync failed.\n"
-                    f"repo={event.gitcode_repo_full} mr={event.merge_request_id} "
-                    f"branch={event.target_branch}\n"
-                    f"dedup={event.dedup_key}\n"
+                    f"repo={gitcode_repo_full}{mr_part} "
+                    f"branch={branch}\n"
+                    f"dedup={dedup_key}\n"
                     f"error={exc}\n"
                     f"NOT marked processed; webhook already returned 202 so GitCode "
-                    f"will not auto-redeliver. Re-run poll-once or replay the merge event."
+                    f"will not auto-redeliver. Re-run poll-once or replay the event."
                 ),
                 subject=f"[Bot0] {kind}",
+            )
+            raise
+
+    def _delete_github_branch(self, github_repo: str, branch: str, *, dedup_key: str) -> None:
+        def _delete() -> bool:
+            return self._github.delete_branch(github_repo, branch)
+
+        try:
+            retry_call(
+                _delete,
+                max_attempts=self._config.api_retry_attempts,
+                retry_on=(httpx.HTTPStatusError, httpx.RequestError),
+            )
+        except Exception as exc:
+            log(
+                "bot0",
+                f"github branch delete failed repo={github_repo} branch={branch} "
+                f"dedup={dedup_key}\n{traceback.format_exc()}",
+            )
+            send_notification(
+                (
+                    f"Bot0 github branch delete failed.\n"
+                    f"github_repo={github_repo} branch={branch}\n"
+                    f"dedup={dedup_key}\n"
+                    f"error={exc}"
+                ),
+                subject="[Bot0] branch delete failed",
             )
             raise
 

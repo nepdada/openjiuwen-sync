@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Union
+from urllib.parse import quote
 
 import httpx
 
@@ -435,9 +436,14 @@ class GitHubSyncClient:
         return [str(item.get("name") or "") for item in applied if item.get("name")]
 
     def delete_branch(self, github_repo: str, branch: str) -> bool:
-        """Delete a branch ref. Returns True when the branch is gone."""
+        """Delete a branch ref. Returns True when the branch is gone.
+
+        Branch names with ``/`` (e.g. ``feat/x``) are encoded as a single ref
+        path segment: ``heads%2Ffeat%2Fx``.
+        """
         owner, repo = self.split_repo(github_repo)
-        response = self._http.delete(f"/repos/{owner}/{repo}/git/refs/heads/{branch}")
+        ref = quote(f"heads/{branch}", safe="")
+        response = self._http.delete(f"/repos/{owner}/{repo}/git/refs/{ref}")
         if response.status_code == 204:
             return True
         if response.status_code == 404:

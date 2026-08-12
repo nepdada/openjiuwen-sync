@@ -8,7 +8,12 @@ import json
 from typing import Any, Optional
 from urllib.parse import parse_qs
 
-from bot0_gitcode_sync.models.events import MergeEvent, parse_merge_event
+from bot0_gitcode_sync.models.events import (
+    BranchPushEvent,
+    MergeEvent,
+    parse_merge_event,
+    parse_push_branch_event,
+)
 
 
 def verify_gitcode_token(header_value: str, *, secret: str) -> bool:
@@ -66,7 +71,7 @@ def parse_webhook_request(
     signature_header: str = "",
     secret: str = "",
     content_type: str = "",
-) -> Optional[MergeEvent]:
+) -> Optional[MergeEvent | BranchPushEvent]:
     if secret:
         if token_header and not verify_gitcode_token(token_header, secret=secret):
             raise ValueError("invalid GitCode webhook token")
@@ -80,4 +85,11 @@ def parse_webhook_request(
             raise ValueError("missing GitCode webhook authentication")
 
     payload = decode_webhook_payload(body, content_type=content_type)
+    # Push Hook first: only branch create/delete pass; tip updates return None fast.
+    push_event = parse_push_branch_event(payload, delivery_id=delivery_id)
+    if push_event is not None:
+        return push_event
+    kind = str(payload.get("object_kind") or payload.get("event_name") or "").lower()
+    if kind == "push":
+        return None
     return parse_merge_event(payload, delivery_id=delivery_id)

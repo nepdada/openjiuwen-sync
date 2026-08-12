@@ -33,6 +33,111 @@ class MergeEvent:
         )
 
 
+ZERO_GIT_SHA = "0" * 40
+
+
+@dataclass(frozen=True)
+class BranchPushEvent:
+    """GitCode Push Hook for branch create/delete only (not tip updates)."""
+
+    delivery_id: str
+    gitcode_owner: str
+    gitcode_repo: str
+    branch: str
+    action: str  # "create" | "delete"
+    commit_sha: str  # tip SHA for create; previous tip for delete
+
+    @property
+    def gitcode_repo_full(self) -> str:
+        return f"{self.gitcode_owner}/{self.gitcode_repo}"
+
+    @property
+    def dedup_key(self) -> str:
+        # Action-only (no tip SHA): delete→recreate same commit must re-sync.
+        # Opposite action clears this key on success (see handle_branch_push).
+        return f"push:{self.gitcode_repo_full}:{self.branch}:{self.action}"
+
+    def opposite_dedup_key(self) -> str:
+        other = "delete" if self.action == "create" else "create"
+        return f"push:{self.gitcode_repo_full}:{self.branch}:{other}"
+
+
+def _is_zero_sha(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    if not text:
+        return False
+    return set(text) == {"0"}
+
+
+def _branch_from_push_payload(payload: dict[str, Any]) -> str:
+    branch = str(payload.get("git_branch") or "").strip()
+    if branch:
+        return branch
+    ref = str(payload.get("ref") or "").strip()
+    if ref.startswith("refs/heads/"):
+        return ref[len("refs/heads/") :]
+    return ""
+
+
+def _is_push_payload(payload: dict[str, Any]) -> bool:
+    kind = str(payload.get("object_kind") or payload.get("event_name") or "").lower()
+    return kind == "push"
+
+
+def parse_push_branch_event(
+    payload: dict[str, Any],
+    *,
+    delivery_id: str = "",
+) -> Optional[BranchPushEvent]:
+    """Return create/delete branch events; ignore tip pushes, tags, default branch."""
+    if not _is_push_payload(payload):
+        return None
+
+    ref = str(payload.get("ref") or "").strip()
+    if not ref.startswith("refs/heads/"):
+        return None
+
+    branch = _branch_from_push_payload(payload)
+    if not branch:
+        return None
+
+    project = payload.get("project") or {}
+    default_branch = ""
+    if isinstance(project, dict):
+        default_branch = str(project.get("default_branch") or "").strip()
+    if default_branch and branch == default_branch:
+        return None
+
+    before = str(payload.get("before") or "").strip()
+    after = str(payload.get("after") or "").strip()
+    before_zero = _is_zero_sha(before)
+    after_zero = _is_zero_sha(after)
+
+    if before_zero and not after_zero:
+        action = "create"
+        commit_sha = normalize_sha(after)
+    elif after_zero and not before_zero:
+        action = "delete"
+        commit_sha = normalize_sha(before)
+    else:
+        # Normal commit push / force tip update — drop early.
+        return None
+
+    if not commit_sha:
+        return None
+
+    owner, repo = _repo_from_payload(payload)
+    delivery = (delivery_id or str(payload.get("uuid") or "")).strip()
+    return BranchPushEvent(
+        delivery_id=delivery,
+        gitcode_owner=owner,
+        gitcode_repo=repo,
+        branch=branch,
+        action=action,
+        commit_sha=commit_sha,
+    )
+
+
 def _repo_from_payload(payload: dict[str, Any]) -> tuple[str, str]:
     repository = payload.get("repository") or {}
     if repository.get("full_name"):

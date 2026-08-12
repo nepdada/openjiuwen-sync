@@ -130,6 +130,23 @@ def test_delete_branch_treats_404_as_success() -> None:
     client.close()
 
 
+def test_delete_branch_encodes_slashes_in_branch_name() -> None:
+    client = GitHubSyncClient("token")
+    response = httpx.Response(
+        204,
+        request=httpx.Request(
+            "DELETE",
+            "https://api.github.com/repos/org/repo/git/refs/heads%2Ffeat%2Fx",
+        ),
+    )
+    client._http.delete = MagicMock(return_value=response)  # type: ignore[method-assign]
+    assert client.delete_branch("org/repo", "feat/x") is True
+    client._http.delete.assert_called_once_with(
+        "/repos/org/repo/git/refs/heads%2Ffeat%2Fx"
+    )
+    client.close()
+
+
 def test_delete_branch_treats_missing_reference_422_as_success() -> None:
     client = GitHubSyncClient("token")
     response = httpx.Response(

@@ -241,6 +241,16 @@ class StateStore:
             self._state.processed[key] = record
             self._write_unlocked()
 
+    def clear_processed(self, key: str) -> bool:
+        """Remove one idempotency key if present. Returns True when removed."""
+        with self._exclusive():
+            self._reload_unlocked()
+            if key not in self._state.processed:
+                return False
+            del self._state.processed[key]
+            self._write_unlocked()
+            return True
+
     def get_native_export(self, key: str) -> Optional[NativeExportRecord]:
         with self._exclusive():
             self._reload_unlocked()

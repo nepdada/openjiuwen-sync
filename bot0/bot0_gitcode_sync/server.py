@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from bot0_gitcode_sync.handler import MergeEventHandler
 from bot0_gitcode_sync.git_sync import GitSyncError
+from bot0_gitcode_sync.models.events import BranchPushEvent
 from bot0_gitcode_sync.repo_queue import enqueue_repo_merge
 from bot0_gitcode_sync.webhook import parse_webhook_request
 from shared.logging.console import log
@@ -200,27 +201,41 @@ class WebhookServer:
                     worker_slots.acquire()
                     try:
                         with handler_factory() as handler:
-                            result = handler.handle(event)
+                            if hasattr(handler, "handle_event"):
+                                result = handler.handle_event(event)
+                            elif isinstance(event, BranchPushEvent):
+                                result = handler.handle_branch_push(event)
+                            else:
+                                result = handler.handle(event)
                         log(
                             "bot0",
                             f"webhook done dedup={event.dedup_key} "
                             f"reason={result.reason} skipped={result.skipped}",
                         )
                     except Exception as exc:
+                        if isinstance(event, BranchPushEvent):
+                            context = (
+                                f"repo={event.gitcode_repo_full} "
+                                f"branch={event.branch} action={event.action}"
+                            )
+                        else:
+                            context = (
+                                f"repo={event.gitcode_repo_full} "
+                                f"mr={event.merge_request_id}"
+                            )
                         log(
                             "bot0",
                             f"webhook handler failed dedup={event.dedup_key} "
-                            f"repo={event.gitcode_repo_full} mr={event.merge_request_id} "
+                            f"{context} "
                             f"NOT marked processed (webhook already 202; no GitCode redelivery)\n"
                             f"{traceback.format_exc()}",
                         )
-                        # Git sync failures already notify from MergeEventHandler._sync_branch.
+                        # Git sync failures already notify from MergeEventHandler.
                         if not isinstance(exc, GitSyncError):
                             send_notification(
                                 (
                                     f"Bot0 webhook handle failed.\n"
-                                    f"repo={event.gitcode_repo_full} "
-                                    f"mr={event.merge_request_id}\n"
+                                    f"{context}\n"
                                     f"dedup={event.dedup_key}\n"
                                     f"error={exc}\n"
                                     f"NOT marked processed; no GitCode redelivery after 202."
@@ -232,16 +247,30 @@ class WebhookServer:
                         worker_slots.release()
 
                 enqueue_repo_merge(event.gitcode_repo_full, _work)
-                self._json(
-                    202,
-                    {
-                        "status": "accepted",
-                        "dedup_key": event.dedup_key,
-                        "gitcode_repo": event.gitcode_repo_full,
-                        "merge_request_id": event.merge_request_id,
-                        "target_branch": event.target_branch,
-                    },
-                )
+                if isinstance(event, BranchPushEvent):
+                    self._json(
+                        202,
+                        {
+                            "status": "accepted",
+                            "kind": "branch_push",
+                            "action": event.action,
+                            "dedup_key": event.dedup_key,
+                            "gitcode_repo": event.gitcode_repo_full,
+                            "branch": event.branch,
+                        },
+                    )
+                else:
+                    self._json(
+                        202,
+                        {
+                            "status": "accepted",
+                            "kind": "merge",
+                            "dedup_key": event.dedup_key,
+                            "gitcode_repo": event.gitcode_repo_full,
+                            "merge_request_id": event.merge_request_id,
+                            "target_branch": event.target_branch,
+                        },
+                    )
 
             def _json(self, status: int, payload: dict) -> None:
                 try:

@@ -2,11 +2,13 @@
 
 监听 GitCode **Merge Request / Pull Request merged** 事件（webhook 或 poll），将 GitCode **target branch** 同步到 GitHub 同名分支，并按 MR 类型做 GitHub 侧收尾。
 
+同一 webhook URL 也可接收 **Push Hook**：仅同步**非默认分支**的 **create/delete**（`before`/`after` 一方为全 0）；普通 commit push 立即 `ignored`，不入队。
+
 ## 职责边界
 
 | Bot | 方向 | 职责 |
 |-----|------|------|
-| **Bot 0** | GitCode → GitHub | MR 合入后同步目标分支；镜像 MR 收尾；**原生 GitCode MR** 可导出为 GitHub PR + 后台评论同步 |
+| **Bot 0** | GitCode → GitHub | MR 合入后同步目标分支；非默认分支建/删同步；镜像 MR 收尾；**原生 GitCode MR** 可导出为 GitHub PR + 后台评论同步 |
 | **Bot 1** | GitHub → GitCode | PR 镜像 + CI MR |
 | **Bot 2** | GitCode → GitHub | 镜像 MR 的 CI 结果回写；镜像 MR 评论同步（与 Bot0 共用黑白名单规则） |
 

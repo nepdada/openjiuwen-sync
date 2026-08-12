@@ -393,13 +393,15 @@ kubectl -n prow get svc bot0-gitcode-sync
 | ------------ | --------------------------------------------------------------------------- |
 | URL          | `https://<host>/bot0/gitcode/webhook` |
 | Secret Token | 与 `bot0-webhook` Secret / `gitcode-webhook-secret` 一致                       |
-| 触发事件         | **Merge Request events** → 勾选 **Merged**（或等价「合入」事件）                         |
+| 触发事件         | **Merge Request events** → 勾选 **Merged**；另勾选 **Push events**（Bot0 只处理建/删分支，普通 commit push 秒拒） |
 | SSL 验证       | 开启（使用 §8a/8c 正式证书）                                                          |
 
 
 请求头：GitCode 会发送 `X-Gitcode-Token` 或 `X-GitLab-Token`（Bot 0 均支持）。
 
-**投递成功判定**：Bot 0 收到 merged 事件后**立即返回** `202 Accepted`，实际 `git push` 在后台执行（可能 1–5 分钟）。  
+**Push 过滤**：仅当 `before`/`after` 一方为全 0（建/删分支）、`refs/heads/*`、且非 `project.default_branch` 时入队同步到 GitHub 同名分支；其余 Push 返回 `202 ignored`。
+
+**投递成功判定**：Bot 0 收到 merged / 合格 branch push 后**立即返回** `202 Accepted`，实际 `git push` / 删分支在后台执行（可能 1–5 分钟）。  
 合入后查看 `kubectl logs` 与 GitHub 目标分支 commit 是否更新。
 
 ---
