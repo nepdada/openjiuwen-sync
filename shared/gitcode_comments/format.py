@@ -6,14 +6,35 @@ import re
 
 META_START = "<!-- bot2-ci-writeback -->"
 
-_HASH_AUTOLINK_RE = re.compile(r"(?<![\w=/&])#(\d+)(?!\d)")
+# Space/punct-prefixed #N, plus #N after non-ASCII (CJK ``这个#1958``).
+# ASCII identifiers (foo#123) and HTML entities (&#9989) stay intact.
+_HASH_AUTOLINK_RE = re.compile(
+    r"(?:(?<![\w=/&])|(?<=[^\x00-\x7F]))#(\d+)(?!\d)"
+)
 _FENCED_BLOCK_RE = re.compile(r"(```[\s\S]*?```)", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"(`[^`\n]+`)")
 _MARKDOWN_LINK_RE = re.compile(r"(\[[^\]]*\]\([^)]*\))")
 
 
+def _whitespace_token_at(text: str, index: int) -> str:
+    start = index
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    end = index
+    while end < len(text) and not text[end].isspace():
+        end += 1
+    return text[start:end]
+
+
+def _escape_hash_match(match: re.Match[str]) -> str:
+    # Bare URLs with CJK paths can end in ``#123``; leave those fragments alone.
+    if "://" in _whitespace_token_at(match.string, match.start()):
+        return match.group(0)
+    return f"#\u200b{match.group(1)}"
+
+
 def _escape_hash_segment(segment: str) -> str:
-    return _HASH_AUTOLINK_RE.sub(lambda match: f"#\u200b{match.group(1)}", segment)
+    return _HASH_AUTOLINK_RE.sub(_escape_hash_match, segment)
 
 
 def _neutralize_outside_protected_regions(segment: str) -> str:

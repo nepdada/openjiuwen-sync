@@ -29,6 +29,21 @@ def test_neutralize_preserves_html_numeric_entities() -> None:
     assert "&#\u200b9989" not in escaped
 
 
+def test_neutralize_cjk_adjacent_bare_hash() -> None:
+    escaped = neutralize_github_hash_autolinks("参见这个#1958")
+    assert escaped == "参见这个#\u200b1958"
+    assert "#1958" not in escaped.replace("#\u200b1958", "")
+
+
+def test_neutralize_preserves_hash_fragment_on_cjk_url() -> None:
+    url = "https://example.com/对话#1958"
+    body = f"见 {url} 以及这个#9"
+    escaped = neutralize_github_hash_autolinks(body)
+    assert url in escaped
+    assert "#\u200b9" in escaped
+    assert "对话#\u200b1958" not in escaped
+
+
 def test_neutralize_preserves_gitcode_issue_markdown_links() -> None:
     link = "[#1246](https://gitcode.com/openJiuwen/agent-core/issues/1246)"
     body = f"参见 {link}，以及纯文本 #1"

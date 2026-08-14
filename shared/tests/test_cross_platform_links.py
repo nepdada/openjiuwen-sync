@@ -36,6 +36,17 @@ def test_prepare_gitcode_to_github_neutralizes_then_rewrites() -> None:
     assert "[#18]" not in out
 
 
+def test_prepare_gitcode_to_github_neutralizes_cjk_adjacent_hash() -> None:
+    out = prepare_gitcode_to_github_body(
+        "参见这个#1958 以及 https://example.com/对话#7",
+        github_repo="openJiuwen-ai/test-sync",
+        lookup=None,
+    )
+    assert "#\u200b1958" in out
+    assert "https://example.com/对话#7" in out
+    assert "对话#\u200b7" not in out
+
+
 def test_prepare_github_to_gitcode_rewrites_mapped_hash() -> None:
     def lookup(repo: str, number: int) -> MappedGitcodeIssue | None:
         if repo == "openJiuwen-ai/test-sync" and number == 42:
