@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
-
 from shared.config.mirror_map import MirrorMap, MirrorTarget
+from shared.config.repo_aliases import ReverseMapResult
 
-
-@dataclass(frozen=True)
-class ReverseMapResult:
-    status: Literal["ok", "unmapped", "ambiguous"]
-    github_repo: str = ""
-    candidates: tuple[str, ...] = ()
+__all__ = [
+    "ReverseMapResult",
+    "is_mapped_gitcode_repo",
+    "resolve_gitcode_target",
+    "resolve_github_repo",
+]
 
 
 def resolve_gitcode_target(
@@ -22,34 +20,7 @@ def resolve_gitcode_target(
 
 
 def resolve_github_repo(mirror_map: MirrorMap, gitcode_repo: str) -> ReverseMapResult:
-    cleaned = (gitcode_repo or "").strip().strip("/")
-    if "/" not in cleaned:
-        return ReverseMapResult(status="unmapped")
-    owner, repo = cleaned.split("/", 1)
-    owner = owner.strip()
-    repo = repo.strip()
-    if not owner or not repo:
-        return ReverseMapResult(status="unmapped")
-
-    matches = [
-        github_key
-        for github_key, target in mirror_map.entries.items()
-        if target.gitcode_owner.lower() == owner.lower()
-        and target.gitcode_repo.lower() == repo.lower()
-    ]
-    if len(matches) == 1:
-        return ReverseMapResult(status="ok", github_repo=matches[0])
-    if len(matches) > 1:
-        return ReverseMapResult(status="ambiguous", candidates=tuple(sorted(matches)))
-    if mirror_map.default is not None:
-        default = mirror_map.default
-        if (
-            default.gitcode_owner.lower() == owner.lower()
-            and default.gitcode_repo.lower() == repo.lower()
-        ):
-            # Legacy single-target mode: caller must supply default github repo via env.
-            return ReverseMapResult(status="unmapped")
-    return ReverseMapResult(status="unmapped")
+    return mirror_map.reverse_github_repo(gitcode_repo)
 
 
 def is_mapped_gitcode_repo(mirror_map: MirrorMap, gitcode_repo: str) -> bool:

@@ -256,3 +256,74 @@ def test_load_config_optional_pr_state_files(
     assert cfg.bot1_state_file == tmp_path / "bot1.json"
     assert cfg.bot4_state_file == tmp_path / "bot4.json"
     assert cfg.bot0_state_file == tmp_path / "bot0.json"
+
+
+def _renamed_map() -> MirrorMap:
+    from shared.config.repo_aliases import build_repo_aliases
+
+    entries = {
+        "gh/new": MirrorTarget("gc", "new"),
+        "gh/other": MirrorTarget("gc", "other"),
+    }
+    return MirrorMap(
+        entries=entries,
+        aliases=build_repo_aliases(
+            entries=entries,
+            default=None,
+            raw="gh/old=gh/new gc/old=gc/new",
+        ),
+    )
+
+
+def test_body_rewriter_pr_via_bot1_former_gitcode_name(tmp_path: Path) -> None:
+    bot1 = tmp_path / "bot1-state.json"
+    bot1.write_text(
+        """
+        {"syncs": {"gh/old#9": {
+            "status": "active",
+            "github_repo": "gh/old",
+            "github_pr": 9,
+            "gitcode_owner": "gc",
+            "gitcode_repo": "old",
+            "gitcode_pr_number": 70
+        }}}
+        """,
+        encoding="utf-8",
+    )
+    state = StateStore(tmp_path / "state.json", mirror_map=_renamed_map())
+    rewriter = BodyRewriter(state, bot1_state_file=bot1)
+    out = rewriter.gitcode_to_github(
+        "[!70](https://gitcode.com/gc/new/merge_requests/70)",
+        github_repo="gh/new",
+    )
+    assert out == "#9"
+
+
+def test_body_rewriter_pr_via_bot0_former_gitcode_name(tmp_path: Path) -> None:
+    import json
+
+    bot0 = tmp_path / "bot0-state.json"
+    bot0.write_text(
+        json.dumps(
+            {
+                "native_exports": {
+                    "gc/old#46:abc": {
+                        "gitcode_repo": "gc/old",
+                        "merge_request_id": 46,
+                        "merge_commit_sha": "abc",
+                        "github_repo": "gh/old",
+                        "github_pr_number": 120,
+                        "export_status": "merged",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = StateStore(tmp_path / "state.json", mirror_map=_renamed_map())
+    rewriter = BodyRewriter(state, bot0_state_file=bot0)
+    out = rewriter.gitcode_to_github(
+        "[!46](https://gitcode.com/gc/new/merge_requests/46)",
+        github_repo="gh/new",
+    )
+    assert out == "#120"

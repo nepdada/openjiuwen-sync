@@ -16,6 +16,23 @@ class _MappingLookup(Protocol):
         self, github_repo: str, github_issue_number: int
     ) -> Optional[IssueMapping]: ...
 
+    @property
+    def mirror_map(self) -> object | None: ...
+
+
+def _canonical_gitcode(store: _MappingLookup, gitcode_repo: str) -> str:
+    mm = getattr(store, "mirror_map", None)
+    if mm is None:
+        return gitcode_repo
+    return mm.canonicalize_gitcode(gitcode_repo)
+
+
+def _canonical_github(store: _MappingLookup, github_repo: str) -> str:
+    mm = getattr(store, "mirror_map", None)
+    if mm is None:
+        return github_repo
+    return mm.canonicalize_github(github_repo)
+
 
 def canonical_pair_key(gitcode_repo: str, gitcode_iid: int) -> str:
     return f"issue_pair:{issue_key(gitcode_repo, gitcode_iid)}"
@@ -42,8 +59,10 @@ def resolve_gitcode_lane_key(store: _MappingLookup, event: IssueEvent) -> str:
     on the same GitCode issue strictly serial (avoids unmapped→pair lane split).
     ``store`` is unused but kept for call-site symmetry with the GitHub resolver.
     """
-    del store
-    return canonical_pair_key(event.gitcode_repo, event.gitcode_issue_number)
+    return canonical_pair_key(
+        _canonical_gitcode(store, event.gitcode_repo),
+        event.gitcode_issue_number,
+    )
 
 
 def resolve_github_lane_key(store: _MappingLookup, event: GitHubIssueEvent) -> str:
@@ -54,5 +73,7 @@ def resolve_github_lane_key(store: _MappingLookup, event: GitHubIssueEvent) -> s
     later label/type/edit run in parallel (GitHub create storms that rewrite
     type/labels via GitCode intermediate webhooks).
     """
-    del store
-    return github_issue_key(event.github_repo, event.github_issue_number)
+    return github_issue_key(
+        _canonical_github(store, event.github_repo),
+        event.github_issue_number,
+    )

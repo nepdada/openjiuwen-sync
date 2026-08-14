@@ -25,6 +25,7 @@ from .mirror_map import (
     normalize_github_repo,
     parse_mirror_map_raw,
 )
+from .repo_aliases import RepoAliases, ReverseMapResult
 
 __all__ = [
     "DEFAULT_ENV_FILES",
@@ -32,8 +33,8 @@ __all__ = [
     "DEFAULT_GITHUB_FORK_TOKEN_FILES",
     "DEFAULT_GITCODE_TOKEN_FILES",
     "first_existing_file",
-    "MirrorMap",
-    "MirrorTarget",
+    "RepoAliases",
+    "ReverseMapResult",
     "load_env_file_into_os",
     "load_mirror_map",
     "normalize_env_value",

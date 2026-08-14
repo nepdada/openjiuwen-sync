@@ -748,9 +748,9 @@ def run_sync(cfg: Bot5Config) -> int:
     auth = GitHubAppAuth(cfg.github_app)
     print("[bot5] GitHub auth: GitHub App (shared with bot0)", flush=True)
 
-    issue_index = Bot3IssueIndex(cfg.bot3_state_file)
-    bot1_pr_index = Bot1PrIndex(cfg.bot1_state_file)
-    bot4_pr_index = Bot4PrIndex(cfg.bot4_state_file)
+    issue_index = Bot3IssueIndex(cfg.bot3_state_file, mirror_map=cfg.mirror_map)
+    bot1_pr_index = Bot1PrIndex(cfg.bot1_state_file, mirror_map=cfg.mirror_map)
+    bot4_pr_index = Bot4PrIndex(cfg.bot4_state_file, mirror_map=cfg.mirror_map)
     issue_lookup = issue_index.lookup if cfg.bot3_state_file is not None else None
     pr_lookup = compose_gitcode_pr_lookups(
         bot1_pr_index.lookup_by_gitcode if cfg.bot1_state_file is not None else None,

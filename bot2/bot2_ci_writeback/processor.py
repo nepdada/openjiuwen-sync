@@ -206,6 +206,7 @@ class CIResultProcessor:
             max_comments_per_pr=self._config.max_comments_per_pr,
             is_inactive_skip=self._store.is_inactive_skip,
             mark_inactive_skip=_mark,
+            mirror_map=self._config.mirror_map,
         )
 
     def _get_github(self) -> GitHubWritebackClient:

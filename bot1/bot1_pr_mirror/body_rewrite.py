@@ -12,6 +12,7 @@ from shared.bot0_native_export_registry import (
     lookup_gitcode_pr_by_github as lookup_bot0_pr,
 )
 from shared.bot4_pr_sync import strip_bot4_meta
+from shared.config.mirror_map import MirrorMap
 from shared.cross_platform_links import (
     MappedGitcodeIssue,
     MappedGitcodePr,
@@ -31,6 +32,7 @@ def rewrite_github_pr_body_for_gitcode(
     bot4_state_file: Optional[Path] = None,
     bot0_state_files: Optional[Sequence[Path]] = None,
     bot0_state_file: Optional[Path] = None,
+    mirror_map: Optional[MirrorMap] = None,
 ) -> str:
     """Map GitHub issue/PR refs to GitCode links; leave unmapped refs unchanged.
 
@@ -66,6 +68,7 @@ def rewrite_github_pr_body_for_gitcode(
             bot3_state_file,
             github_repo=repo,
             github_issue_number=number,
+            mirror_map=mirror_map,
         )
         if mapped is None:
             return None
@@ -100,6 +103,7 @@ def rewrite_github_pr_body_for_gitcode(
             bot4_state_file,
             github_repo=repo,
             github_pr=number,
+            mirror_map=mirror_map,
         )
         if mapped is None:
             return None
@@ -115,6 +119,7 @@ def rewrite_github_pr_body_for_gitcode(
             github_repo=repo,
             github_pr=number,
             log_tag="bot1",
+            mirror_map=mirror_map,
         )
         if mapped is None:
             return None

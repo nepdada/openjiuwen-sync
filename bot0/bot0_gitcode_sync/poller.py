@@ -25,7 +25,9 @@ class MergeSyncPoller:
         scanner: Optional[GitCodeMergeScanner] = None,
     ) -> None:
         self._config = config
-        self._store_factory = store_factory or (lambda: get_state_store(config.state_file))
+        self._store_factory = store_factory or (
+            lambda: get_state_store(config.state_file, mirror_map=config.mirror_map)
+        )
         self._handler_factory = handler_factory or (
             lambda: MergeEventHandler(config, self._store_factory())
         )

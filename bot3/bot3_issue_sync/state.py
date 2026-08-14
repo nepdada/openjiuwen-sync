@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Optional, TypeVar
 
+from .logutil import log
+
 if TYPE_CHECKING:
     from shared.config.mirror_map import MirrorMap
 
@@ -260,12 +262,15 @@ def _merge_states(
     deleted_pendings: set[str] | None = None,
     locally_added_pendings: set[str] | None = None,
     locally_added_comments: set[str] | None = None,
+    deleted_issues: set[str] | None = None,
 ) -> _Bot3State:
     """Union disk + in-memory mutations for cross-process save safety."""
     issues = dict(disk.issues)
     for key, mapping in memory.issues.items():
         existing = issues.get(key)
         issues[key] = mapping if existing is None else _prefer_newer(existing, mapping)
+    for key in deleted_issues or ():
+        issues.pop(key, None)
 
     comments = _merge_comments(
         disk.comments,
@@ -367,12 +372,14 @@ class StateStore:
         reload_on_save: bool = True,
         pretty_json: bool = False,
         pending_webhook_max: int = DEFAULT_PENDING_WEBHOOK_MAX,
+        mirror_map: "MirrorMap | None" = None,
     ) -> None:
         self._path = path
         self._lock = threading.RLock()
         self._lock_path = path.with_suffix(path.suffix + ".lock")
         self._deleted_comments: set[str] = set()
         self._deleted_pendings: set[str] = set()
+        self._deleted_issues: set[str] = set()
         # Pendings/comments created by this process and not yet known to be on
         # disk. Prevents merge-on-save from resurrecting peer-deleted rows that
         # still linger in memory from an older shared-PVC snapshot.
@@ -381,6 +388,7 @@ class StateStore:
         self._reload_on_save = bool(reload_on_save)
         self._pretty_json = bool(pretty_json)
         self._pending_webhook_max = max(1, int(pending_webhook_max))
+        self._mirror_map = mirror_map
         self._dirty = False
         self._loaded_mtime: float | None = None
         self._last_comment_prune_mono: float = 0.0
@@ -424,6 +432,7 @@ class StateStore:
             deleted_pendings=self._deleted_pendings,
             locally_added_pendings=self._locally_added_pendings,
             locally_added_comments=self._locally_added_comments,
+            deleted_issues=self._deleted_issues,
         )
         # Anything present on disk no longer needs the local-add carve-out.
         self._locally_added_pendings -= set(disk.pending_webhooks)
@@ -567,14 +576,197 @@ class StateStore:
                     deleted_pendings=self._deleted_pendings,
                     locally_added_pendings=self._locally_added_pendings,
                     locally_added_comments=self._locally_added_comments,
+                    deleted_issues=self._deleted_issues,
                 )
             self._deleted_comments.clear()
             self._deleted_pendings.clear()
+            self._deleted_issues.clear()
             self._write_unlocked(self._state)
             # After a successful write, local adds are durable on disk.
             self._locally_added_pendings -= set(self._state.pending_webhooks)
             self._locally_added_comments -= set(self._state.comments)
             self._dirty = False
+
+    def canonicalize_all(self, *, dry_run: bool = False) -> dict[str, object]:
+        """Move former-name keys to the current map names. ``dry_run`` does not write."""
+        stats: dict[str, object] = {
+            "moved": 0,
+            "collisions": 0,
+            "unchanged": 0,
+            "dry_run": dry_run,
+        }
+        with self._exclusive():
+            self._sync_from_disk_if_stale_unlocked()
+            seen: set[str] = set()
+            for key in list(self._state.issues):
+                mapping = self._state.issues.get(key)
+                if mapping is None:
+                    continue
+                number = mapping.gitcode_issue_number
+                canonical_gc = self._canonical_gitcode(mapping.gitcode_repo)
+                identity = issue_key(canonical_gc, number)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                mm = self._mirror_map
+                if mm is None or not mm.involved_gitcode(mapping.gitcode_repo):
+                    stats["unchanged"] = int(stats["unchanged"]) + 1
+                    continue
+                names = self._gitcode_lookup_names(mapping.gitcode_repo)
+                present = [
+                    issue_key(name, number)
+                    for name in names
+                    if issue_key(name, number) in self._state.issues
+                ]
+                canonical_key = issue_key(canonical_gc, number)
+                if canonical_key in self._state.issues and any(
+                    item != canonical_key for item in present
+                ):
+                    log(
+                        "bot3",
+                        f"rename_collision issue {canonical_key} and {present[0]}; "
+                        "keeping both",
+                    )
+                    stats["collisions"] = int(stats["collisions"]) + 1
+                    continue
+                before = set(self._state.issues)
+                self._get_issue_unlocked(mapping.gitcode_repo, number)
+                after = set(self._state.issues)
+                if before != after:
+                    stats["moved"] = int(stats["moved"]) + 1
+                else:
+                    stats["unchanged"] = int(stats["unchanged"]) + 1
+            if dry_run:
+                self._state = self._load_unlocked()
+                self._dirty = False
+                self._deleted_issues.clear()
+                self._deleted_comments.clear()
+                return stats
+            if self._dirty:
+                self._deleted_comments.clear()
+                self._deleted_pendings.clear()
+                self._deleted_issues.clear()
+                self._write_unlocked(self._state)
+                self._locally_added_pendings -= set(self._state.pending_webhooks)
+                self._locally_added_comments -= set(self._state.comments)
+                self._dirty = False
+        return stats
+
+    @property
+    def mirror_map(self) -> "MirrorMap | None":
+        return self._mirror_map
+
+    def _canonical_gitcode(self, gitcode_repo: str) -> str:
+        mm = self._mirror_map
+        if mm is None:
+            return gitcode_repo
+        return mm.canonicalize_gitcode(gitcode_repo)
+
+    def _canonical_github(self, github_repo: str) -> str:
+        mm = self._mirror_map
+        if mm is None:
+            return github_repo
+        return mm.canonicalize_github(github_repo)
+
+    def _gitcode_lookup_names(self, gitcode_repo: str) -> tuple[str, ...]:
+        mm = self._mirror_map
+        if mm is None or not mm.involved_gitcode(gitcode_repo):
+            return (gitcode_repo,)
+        return mm.lookup_names_gitcode(gitcode_repo)
+
+    def _github_lookup_names(self, github_repo: str) -> tuple[str, ...]:
+        mm = self._mirror_map
+        if mm is None or not mm.involved_github(github_repo):
+            return (github_repo,)
+        return mm.lookup_names_github(github_repo)
+
+    def _migrate_issue_unlocked(
+        self, mapping: IssueMapping, found_key: str
+    ) -> IssueMapping:
+        canonical_gc = self._canonical_gitcode(mapping.gitcode_repo)
+        canonical_gh = self._canonical_github(mapping.github_repo)
+        number = mapping.gitcode_issue_number
+        canonical_key = issue_key(canonical_gc, number)
+        if (
+            found_key == canonical_key
+            and mapping.gitcode_repo == canonical_gc
+            and mapping.github_repo == canonical_gh
+        ):
+            return mapping
+
+        collision = False
+        for name in self._gitcode_lookup_names(mapping.gitcode_repo):
+            key = issue_key(name, number)
+            if key in self._state.issues and key != found_key:
+                if key == canonical_key or found_key != canonical_key:
+                    collision = True
+                    break
+        if collision and canonical_key in self._state.issues:
+            log(
+                "bot3",
+                f"rename_collision issue {found_key} and {canonical_key}; "
+                "keeping both",
+            )
+            return self._state.issues[canonical_key]
+
+        mapping.gitcode_repo = canonical_gc
+        mapping.github_repo = canonical_gh
+        if found_key != canonical_key:
+            self._state.issues.pop(found_key, None)
+            self._deleted_issues.add(found_key)
+            log("bot3", f"renamed issue mapping {found_key} -> {canonical_key}")
+        self._state.issues[canonical_key] = mapping
+
+        for name in self._gitcode_lookup_names(canonical_gc):
+            old_prefix = f"{name}#{number}#"
+            for comment_key_name in list(self._state.comments):
+                if not comment_key_name.startswith(old_prefix):
+                    continue
+                comment = self._state.comments.pop(comment_key_name)
+                self._deleted_comments.add(comment_key_name)
+                self._locally_added_comments.discard(comment_key_name)
+                comment.gitcode_repo = canonical_gc
+                comment.github_repo = self._canonical_github(comment.github_repo)
+                new_comment_key = comment_key(
+                    comment.gitcode_repo,
+                    comment.gitcode_issue_number,
+                    comment.gitcode_comment_id,
+                )
+                self._state.comments[new_comment_key] = comment
+                self._locally_added_comments.add(new_comment_key)
+                self._deleted_comments.discard(new_comment_key)
+
+        _rebuild_indexes(self._state)
+        self._dirty = True
+        return mapping
+
+    def _get_issue_unlocked(
+        self, gitcode_repo: str, number: int
+    ) -> Optional[IssueMapping]:
+        names = self._gitcode_lookup_names(gitcode_repo)
+        canonical = names[0] if names else gitcode_repo
+        canonical_key = issue_key(canonical, number)
+        if canonical_key in self._state.issues:
+            mapping = self._state.issues[canonical_key]
+            extra = [
+                issue_key(name, number)
+                for name in names[1:]
+                if issue_key(name, number) in self._state.issues
+            ]
+            if extra:
+                log(
+                    "bot3",
+                    f"rename_collision issue {canonical_key} and {extra[0]}; "
+                    "keeping both",
+                )
+                return mapping
+            return self._migrate_issue_unlocked(mapping, canonical_key)
+        for name in names[1:]:
+            key = issue_key(name, number)
+            mapping = self._state.issues.get(key)
+            if mapping is not None:
+                return self._migrate_issue_unlocked(mapping, key)
+        return None
 
     def mark_dirty(self) -> None:
         with self._lock:
@@ -589,26 +781,24 @@ class StateStore:
     def get_issue(self, gitcode_repo: str, number: int) -> Optional[IssueMapping]:
         with self._lock:
             self._sync_from_disk_if_stale_unlocked()
-            return self._state.issues.get(issue_key(gitcode_repo, number))
+            return self._get_issue_unlocked(gitcode_repo, number)
 
     def put_issue(self, mapping: IssueMapping) -> None:
         with self._lock:
+            mapping.gitcode_repo = self._canonical_gitcode(mapping.gitcode_repo)
+            mapping.github_repo = self._canonical_github(mapping.github_repo)
             key = issue_key(mapping.gitcode_repo, mapping.gitcode_issue_number)
             now = _utc_now()
             if not mapping.created_at:
                 mapping.created_at = now
             mapping.updated_at = now
+            for name in self._gitcode_lookup_names(mapping.gitcode_repo):
+                old_key = issue_key(name, mapping.gitcode_issue_number)
+                if old_key != key and old_key in self._state.issues:
+                    self._state.issues.pop(old_key, None)
+                    self._deleted_issues.add(old_key)
             self._state.issues[key] = mapping
-            if mapping.gitcode_issue_id:
-                index_key = _issue_id_index_key(
-                    mapping.gitcode_repo, mapping.gitcode_issue_id
-                )
-                self._state.issue_id_index[index_key] = key
-            if mapping.github_repo and mapping.github_issue_number:
-                gh_key = github_issue_index_key(
-                    mapping.github_repo, mapping.github_issue_number
-                )
-                self._state.github_issue_index[gh_key] = key
+            _rebuild_indexes(self._state)
             self._dirty = True
 
     def get_issue_by_github(
@@ -616,11 +806,16 @@ class StateStore:
     ) -> Optional[IssueMapping]:
         with self._lock:
             self._sync_from_disk_if_stale_unlocked()
-            gh_key = github_issue_index_key(github_repo, github_issue_number)
-            primary_key = self._state.github_issue_index.get(gh_key)
-            if primary_key is None:
-                return None
-            return self._state.issues.get(primary_key)
+            for name in self._github_lookup_names(github_repo):
+                gh_key = github_issue_index_key(name, github_issue_number)
+                primary_key = self._state.github_issue_index.get(gh_key)
+                if primary_key is None:
+                    continue
+                mapping = self._state.issues.get(primary_key)
+                if mapping is None:
+                    continue
+                return self._migrate_issue_unlocked(mapping, primary_key)
+            return None
 
     def set_issue_sync_meta(
         self,
@@ -636,7 +831,7 @@ class StateStore:
         title_hash: str | None = None,
     ) -> None:
         with self._lock:
-            mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
+            mapping = self._get_issue_unlocked(gitcode_repo, gitcode_issue_number)
             if mapping is None:
                 return
             mapping.body_hash = body_hash
@@ -665,7 +860,7 @@ class StateStore:
     ) -> None:
         """Record a title-only write without touching body hashes."""
         with self._lock:
-            mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
+            mapping = self._get_issue_unlocked(gitcode_repo, gitcode_issue_number)
             if mapping is None:
                 return
             mapping.title_hash = title_hash
@@ -683,7 +878,7 @@ class StateStore:
         touch_reverse_write: bool = False,
     ) -> None:
         with self._lock:
-            mapping = self._state.issues.get(issue_key(gitcode_repo, gitcode_issue_number))
+            mapping = self._get_issue_unlocked(gitcode_repo, gitcode_issue_number)
             if mapping is None:
                 return
             mapping.field_hash = field_hash
@@ -704,9 +899,7 @@ class StateStore:
     ) -> None:
         """Record close time for comment retention; clear on reopen."""
         with self._lock:
-            mapping = self._state.issues.get(
-                issue_key(gitcode_repo, gitcode_issue_number)
-            )
+            mapping = self._get_issue_unlocked(gitcode_repo, gitcode_issue_number)
             if mapping is None:
                 return
             if closed:
@@ -721,28 +914,50 @@ class StateStore:
     ) -> Optional[IssueMapping]:
         with self._lock:
             self._sync_from_disk_if_stale_unlocked()
-            index_key = _issue_id_index_key(gitcode_repo, issue_id)
-            primary_key = self._state.issue_id_index.get(index_key)
-            if primary_key is None:
-                return None
-            return self._state.issues.get(primary_key)
+            for name in self._gitcode_lookup_names(gitcode_repo):
+                index_key = _issue_id_index_key(name, issue_id)
+                primary_key = self._state.issue_id_index.get(index_key)
+                if primary_key is None:
+                    continue
+                mapping = self._state.issues.get(primary_key)
+                if mapping is None:
+                    continue
+                return self._migrate_issue_unlocked(mapping, primary_key)
+            return None
 
     def get_comment(
         self, gitcode_repo: str, issue_number: int, comment_id: str
     ) -> Optional[CommentMapping]:
         with self._lock:
             self._sync_from_disk_if_stale_unlocked()
-            return self._state.comments.get(
-                comment_key(gitcode_repo, issue_number, comment_id)
-            )
+            self._get_issue_unlocked(gitcode_repo, issue_number)
+            for name in self._gitcode_lookup_names(gitcode_repo):
+                item = self._state.comments.get(
+                    comment_key(name, issue_number, comment_id)
+                )
+                if item is not None:
+                    return item
+            return None
 
     def put_comment(self, mapping: CommentMapping) -> None:
         with self._lock:
+            mapping.gitcode_repo = self._canonical_gitcode(mapping.gitcode_repo)
+            mapping.github_repo = self._canonical_github(mapping.github_repo)
             key = comment_key(
                 mapping.gitcode_repo,
                 mapping.gitcode_issue_number,
                 mapping.gitcode_comment_id,
             )
+            for name in self._gitcode_lookup_names(mapping.gitcode_repo):
+                old_key = comment_key(
+                    name,
+                    mapping.gitcode_issue_number,
+                    mapping.gitcode_comment_id,
+                )
+                if old_key != key and old_key in self._state.comments:
+                    self._state.comments.pop(old_key, None)
+                    self._deleted_comments.add(old_key)
+                    self._locally_added_comments.discard(old_key)
             existing = self._state.comments.get(key)
             if (
                 existing is not None
@@ -777,20 +992,39 @@ class StateStore:
     ) -> Optional[CommentMapping]:
         with self._lock:
             self._sync_from_disk_if_stale_unlocked()
-            gh_key = github_comment_index_key(github_repo, github_comment_id)
-            primary_key = self._state.github_comment_index.get(gh_key)
-            if primary_key is None:
-                return None
-            return self._state.comments.get(primary_key)
+            for name in self._github_lookup_names(github_repo):
+                gh_key = github_comment_index_key(name, github_comment_id)
+                primary_key = self._state.github_comment_index.get(gh_key)
+                if primary_key is None:
+                    continue
+                comment = self._state.comments.get(primary_key)
+                if comment is None:
+                    continue
+                self._get_issue_unlocked(
+                    comment.gitcode_repo, comment.gitcode_issue_number
+                )
+                canonical_key = comment_key(
+                    self._canonical_gitcode(comment.gitcode_repo),
+                    comment.gitcode_issue_number,
+                    comment.gitcode_comment_id,
+                )
+                return self._state.comments.get(canonical_key, comment)
+            return None
 
     def delete_comment(
         self, gitcode_repo: str, issue_number: int, comment_id: str
     ) -> None:
         with self._lock:
-            key = comment_key(gitcode_repo, issue_number, comment_id)
-            mapping = self._state.comments.pop(key, None)
-            self._deleted_comments.add(key)
-            self._locally_added_comments.discard(key)
+            mapping = None
+            key = ""
+            for name in self._gitcode_lookup_names(gitcode_repo):
+                candidate = comment_key(name, issue_number, comment_id)
+                item = self._state.comments.pop(candidate, None)
+                self._deleted_comments.add(candidate)
+                self._locally_added_comments.discard(candidate)
+                if item is not None and mapping is None:
+                    mapping = item
+                    key = candidate
             if mapping is None:
                 return
             if mapping.github_repo and mapping.github_comment_id:
@@ -1071,6 +1305,7 @@ def get_state_store(
     reload_on_save: bool = True,
     pretty_json: bool = False,
     pending_webhook_max: int = DEFAULT_PENDING_WEBHOOK_MAX,
+    mirror_map: "MirrorMap | None" = None,
 ) -> StateStore:
     key = str(path.resolve())
     with _STATE_STORE_GUARD:
@@ -1082,6 +1317,7 @@ def get_state_store(
             reload_on_save=reload_on_save,
             pretty_json=pretty_json,
             pending_webhook_max=pending_webhook_max,
+            mirror_map=mirror_map,
         )
         _STATE_STORES[key] = store
         return store

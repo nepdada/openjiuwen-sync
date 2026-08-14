@@ -16,6 +16,22 @@ from .server import start_server
 from .state import StateStore, get_state_store
 
 
+def cmd_state_canonicalize(args: argparse.Namespace) -> int:
+    import json
+
+    config = load_config()
+    store = get_state_store(
+        config.state_file,
+        reload_on_save=config.state_reload_on_save,
+        pretty_json=config.state_pretty_json,
+        pending_webhook_max=config.pending_webhook_max,
+        mirror_map=config.mirror_map,
+    )
+    stats = store.canonicalize_all(dry_run=args.dry_run)
+    print(json.dumps(stats, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _log_reconcile_todo(command: str) -> int:
     log("bot3", f"{command}: reconciliation is not implemented yet")
     return 0
@@ -36,6 +52,7 @@ def cmd_serve(_: argparse.Namespace) -> int:
         reload_on_save=config.state_reload_on_save,
         pretty_json=config.state_pretty_json,
         pending_webhook_max=config.pending_webhook_max,
+        mirror_map=config.mirror_map,
     )
     auth = GitHubAppAuth(config.github_app)
     client = GitHubIssuesClient(
@@ -103,6 +120,16 @@ def main(argv: list[str] | None = None) -> int:
     ):
         subparser = subparsers.add_parser(command, help=help_text)
         subparser.set_defaults(func=handler)
+    canonicalize = subparsers.add_parser(
+        "state-canonicalize",
+        help="Rewrite former-name state keys to current BOT_MIRROR_MAP names",
+    )
+    canonicalize.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report only, do not write state",
+    )
+    canonicalize.set_defaults(func=cmd_state_canonicalize)
     args = parser.parse_args(argv)
     return args.func(args)
 

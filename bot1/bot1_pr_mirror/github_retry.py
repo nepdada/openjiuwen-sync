@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 from typing import Callable, Optional, TYPE_CHECKING, TypeVar
 
-from shared.config.mirror_map import normalize_github_repo
 from shared.github_app import GitHubAppAuth
 from shared.logging.console import log
 from shared.retry import is_transient_github_error
@@ -74,7 +73,7 @@ def github_token_for_repo(config: Bot1Config, github_repo: str) -> str:
         return tokens[0]
 
     repos = sorted(config.mirror_map.mapped_github_repos())
-    key = normalize_github_repo(github_repo)
+    key = config.mirror_map.canonicalize_github(github_repo)
     if key in repos:
         index = repos.index(key)
     else:

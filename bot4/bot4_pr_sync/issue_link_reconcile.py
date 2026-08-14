@@ -205,6 +205,7 @@ class IssueLinkReconciler:
                 self._bot3_state_file,
                 github_repo=mapping.github_repo,
                 github_issue_number=issue,
+                mirror_map=self._store.mirror_map,
             )
             if found is None:
                 return None
@@ -217,6 +218,7 @@ class IssueLinkReconciler:
                 self._bot3_state_file,
                 gitcode_repo=mapping.gitcode_repo,
                 gitcode_issue_number=issue,
+                mirror_map=self._store.mirror_map,
             )
             if found is None:
                 return None

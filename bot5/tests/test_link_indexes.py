@@ -146,3 +146,96 @@ def test_bot4_index_missing_and_corrupt(tmp_path: Path) -> None:
     bad = tmp_path / "bad.json"
     bad.write_text("{", encoding="utf-8")
     assert Bot4PrIndex(bad).lookup("gc/r", 1) is None
+
+
+def _renamed_map():
+    from shared.config.mirror_map import MirrorMap, MirrorTarget
+    from shared.config.repo_aliases import build_repo_aliases
+
+    entries = {
+        "gh/new": MirrorTarget("gc", "new"),
+        "gh/other": MirrorTarget("gc", "other"),
+    }
+    return MirrorMap(
+        entries=entries,
+        aliases=build_repo_aliases(
+            entries=entries,
+            default=None,
+            raw="gh/old=gh/new gc/old=gc/new",
+        ),
+    )
+
+
+def test_bot3_index_lookup_former_gitcode_name(tmp_path: Path) -> None:
+    path = tmp_path / "bot3-issue-state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "issues": {
+                    "gc/old#1": {
+                        "gitcode_repo": "gc/old",
+                        "gitcode_issue_number": 1,
+                        "github_repo": "gh/old",
+                        "github_issue_number": 10,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    index = Bot3IssueIndex(path, mirror_map=_renamed_map())
+    mapped = index.lookup("gc/new", 1)
+    assert mapped is not None
+    assert mapped.github_repo == "gh/new"
+    assert mapped.github_issue_number == 10
+    assert Bot3IssueIndex(path).lookup("gc/new", 1) is None
+
+
+def test_bot1_index_lookup_former_gitcode_name(tmp_path: Path) -> None:
+    path = tmp_path / "bot1-state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "syncs": {
+                    "gh/old#7": {
+                        "status": "active",
+                        "github_repo": "gh/old",
+                        "github_pr": 7,
+                        "gitcode_owner": "gc",
+                        "gitcode_repo": "old",
+                        "gitcode_pr_number": 42,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    index = Bot1PrIndex(path, mirror_map=_renamed_map())
+    mapped = index.lookup_by_gitcode("gc/new", 42)
+    assert mapped is not None
+    assert mapped.github_repo == "gh/new"
+    assert mapped.github_pr == 7
+
+
+def test_bot4_index_lookup_former_gitcode_name(tmp_path: Path) -> None:
+    path = tmp_path / "bot4-pr-state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mappings": {
+                    "gc/old#9": {
+                        "gitcode_repo": "gc/old",
+                        "gitcode_mr": 9,
+                        "github_repo": "gh/old",
+                        "github_pr": 90,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    index = Bot4PrIndex(path, mirror_map=_renamed_map())
+    mapped = index.lookup("gc/new", 9)
+    assert mapped is not None
+    assert mapped.github_repo == "gh/new"
+    assert mapped.github_pr == 90

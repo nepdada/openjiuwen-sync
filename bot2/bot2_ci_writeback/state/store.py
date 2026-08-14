@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from bot2_ci_writeback.models.writeback import WritebackPayload
+from shared.logging.console import log
+
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
 
 
 @dataclass
@@ -105,9 +110,10 @@ class Bot2State:
 
 
 class StateStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, mirror_map: "MirrorMap | None" = None) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self._mirror_map = mirror_map
         self._state = self._load()
 
     def _load(self) -> Bot2State:
@@ -222,6 +228,101 @@ class StateStore:
             }
             self._path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    def canonicalize_all(self, *, dry_run: bool = False) -> dict[str, object]:
+        """Move former-name keys to the current map names. ``dry_run`` does not write.
+
+        Stop this process before a real write: Bot2 state has no flock.
+        """
+        stats: dict[str, object] = {
+            "moved": 0,
+            "collisions": 0,
+            "unchanged": 0,
+            "dry_run": dry_run,
+        }
+        should_save = False
+        with self._lock:
+            snapshot = copy.deepcopy(self._state) if dry_run else None
+            seen: set[str] = set()
+            for key in list(self._state.gitcode_sync):
+                repo, sep, num_s = key.rpartition("#")
+                if not sep:
+                    stats["unchanged"] = int(stats["unchanged"]) + 1
+                    continue
+                mm = self._mirror_map
+                if mm is None or not mm.involved_gitcode(repo):
+                    stats["unchanged"] = int(stats["unchanged"]) + 1
+                    continue
+                identity = f"{mm.canonicalize_gitcode(repo)}#{num_s}"
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                names = mm.lookup_names_gitcode(repo)
+                present = [
+                    f"{name}#{num_s}"
+                    for name in names
+                    if f"{name}#{num_s}" in self._state.gitcode_sync
+                ]
+                if identity in self._state.gitcode_sync and any(
+                    item != identity for item in present
+                ):
+                    log(
+                        "bot2",
+                        f"rename_collision gitcode_sync {identity} and {present[0]}; "
+                        "keeping both",
+                    )
+                    stats["collisions"] = int(stats["collisions"]) + 1
+                    continue
+                before = set(self._state.gitcode_sync)
+                self._resolve_gitcode_pr_key(key)
+                after = set(self._state.gitcode_sync)
+                if before != after:
+                    stats["moved"] = int(stats["moved"]) + 1
+                else:
+                    stats["unchanged"] = int(stats["unchanged"]) + 1
+            self._canonicalize_dedup_unlocked(stats)
+            if dry_run:
+                self._state = snapshot  # type: ignore[assignment]
+                return stats
+            should_save = int(stats["moved"]) > 0
+        if should_save:
+            self.save()
+        return stats
+
+    def _canonicalize_dedup_unlocked(self, stats: dict[str, object]) -> None:
+        mm = self._mirror_map
+        if mm is None:
+            return
+        seen: set[str] = set()
+        for key in list(self._state.dedup):
+            repo, sep, rest = key.partition("#")
+            if not sep or not mm.involved_github(repo):
+                continue
+            canonical = f"{mm.canonicalize_github(repo)}#{rest}"
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            aliases = [
+                f"{name}#{rest}"
+                for name in mm.lookup_names_github(repo)
+                if f"{name}#{rest}" in self._state.dedup
+            ]
+            if not aliases:
+                continue
+            if canonical in self._state.dedup and any(
+                item != canonical for item in aliases
+            ):
+                stats["collisions"] = int(stats["collisions"]) + 1
+                continue
+            found = aliases[0]
+            if found == canonical:
+                continue
+            record = self._state.dedup.pop(found)
+            record.key = canonical
+            record.github_repo = mm.canonicalize_github(repo)
+            self._state.dedup[canonical] = record
+            stats["moved"] = int(stats["moved"]) + 1
+            log("bot2", f"renamed dedup {found} -> {canonical}")
+
     @staticmethod
     def dedup_key(payload: WritebackPayload) -> str:
         if payload.gitcode_comment_id is not None:
@@ -238,28 +339,85 @@ class StateStore:
     def gitcode_pr_key(gitcode_owner: str, gitcode_repo: str, gitcode_pr_number: int) -> str:
         return f"{gitcode_owner}/{gitcode_repo}#{gitcode_pr_number}"
 
+    def _resolve_gitcode_pr_key(self, gitcode_pr_key: str) -> str:
+        mm = self._mirror_map
+        repo, sep, number = gitcode_pr_key.rpartition("#")
+        if not sep or mm is None or not mm.involved_gitcode(repo):
+            return gitcode_pr_key
+        names = mm.lookup_names_gitcode(repo)
+        canonical_key = f"{names[0]}#{number}"
+        found = [
+            f"{name}#{number}"
+            for name in names
+            if f"{name}#{number}" in self._state.gitcode_sync
+        ]
+        if not found:
+            return canonical_key
+        if canonical_key in self._state.gitcode_sync and any(
+            key != canonical_key for key in found
+        ):
+            log(
+                "bot2",
+                f"rename_collision gitcode_sync {canonical_key} and {found[0]}; "
+                "keeping both",
+            )
+            return canonical_key
+        found_key = found[0]
+        if found_key != canonical_key:
+            self._state.gitcode_sync[canonical_key] = self._state.gitcode_sync.pop(
+                found_key
+            )
+            log("bot2", f"renamed gitcode_sync {found_key} -> {canonical_key}")
+        return canonical_key
+
+    def _gitcode_sync_get(self, gitcode_pr_key: str) -> Optional[GitCodePRSyncState]:
+        return self._state.gitcode_sync.get(self._resolve_gitcode_pr_key(gitcode_pr_key))
+
+    def _gitcode_sync_ensure(self, gitcode_pr_key: str) -> GitCodePRSyncState:
+        key = self._resolve_gitcode_pr_key(gitcode_pr_key)
+        return self._state.gitcode_sync.setdefault(key, GitCodePRSyncState())
+
+    def _dedup_keys(self, payload: WritebackPayload) -> tuple[str, ...]:
+        mm = self._mirror_map
+        if mm is None or not mm.involved_github(payload.github_repo):
+            return (self.dedup_key(payload),)
+        keys: list[str] = []
+        for name in mm.lookup_names_github(payload.github_repo):
+            keys.append(
+                self.dedup_key(
+                    WritebackPayload(
+                        github_repo=name,
+                        github_pr=payload.github_pr,
+                        head_sha=payload.head_sha,
+                        status=payload.status,
+                        gitcode_comment_id=payload.gitcode_comment_id,
+                    )
+                )
+            )
+        return tuple(keys)
+
     def get_synced_comment_ids(self, gitcode_pr_key: str) -> set[str]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return set()
             return set(state.synced_comment_ids)
 
     def get_last_synced_labels(self, gitcode_pr_key: str) -> tuple[str, ...]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return ()
             return tuple(state.last_synced_labels)
 
     def mark_labels_synced(self, gitcode_pr_key: str, labels: tuple[str, ...]) -> None:
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.last_synced_labels = list(labels)
 
     def get_github_comment_id(self, gitcode_pr_key: str, gitcode_comment_id: str) -> Optional[int]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return None
             value = state.github_comment_ids.get(str(gitcode_comment_id))
@@ -267,7 +425,7 @@ class StateStore:
 
     def is_github_review_comment(self, gitcode_pr_key: str, gitcode_comment_id: str) -> bool:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return False
             gc_id = str(gitcode_comment_id)
@@ -289,20 +447,20 @@ class StateStore:
         kind: str = "issue",
     ) -> None:
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.github_comment_ids[str(gitcode_comment_id)] = int(github_comment_id)
             if kind == "review" and str(gitcode_comment_id) not in state.github_review_comment_ids:
                 state.github_review_comment_ids.append(str(gitcode_comment_id))
 
     def mark_comment_synced(self, gitcode_pr_key: str, comment_id: str) -> None:
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             if comment_id not in state.synced_comment_ids:
                 state.synced_comment_ids.append(comment_id)
 
     def get_synced_github_comment_ids(self, gitcode_pr_key: str) -> set[str]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return set()
             return set(state.synced_github_comment_ids)
@@ -311,7 +469,7 @@ class StateStore:
         self, gitcode_pr_key: str, github_comment_id: str | int
     ) -> Optional[str]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return None
             value = state.gitcode_comment_ids_from_github.get(str(github_comment_id))
@@ -321,7 +479,7 @@ class StateStore:
         self, gitcode_pr_key: str, github_comment_id: str | int
     ) -> bool:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return False
             return str(github_comment_id) in set(state.gitcode_review_comment_ids)
@@ -336,7 +494,7 @@ class StateStore:
     ) -> None:
         github_id = str(github_comment_id)
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.gitcode_comment_ids_from_github[github_id] = str(gitcode_comment_id)
             if github_id not in state.synced_github_comment_ids:
                 state.synced_github_comment_ids.append(github_id)
@@ -345,7 +503,7 @@ class StateStore:
 
     def get_synced_github_review_ids(self, gitcode_pr_key: str) -> set[str]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return set()
             return set(state.synced_github_review_ids)
@@ -358,7 +516,7 @@ class StateStore:
     ) -> None:
         review_id = str(github_review_id)
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             if review_id not in state.synced_github_review_ids:
                 state.synced_github_review_ids.append(review_id)
             # Namespace review submissions so they don't collide with comment ids.
@@ -370,7 +528,7 @@ class StateStore:
         self, gitcode_pr_key: str, discussion_id: str
     ) -> Optional[bool]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return None
             key = str(discussion_id)
@@ -382,14 +540,14 @@ class StateStore:
         self, gitcode_pr_key: str, discussion_id: str, resolved: bool
     ) -> None:
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.gitcode_discussion_resolved[str(discussion_id)] = bool(resolved)
 
     def get_github_review_thread_id(
         self, gitcode_pr_key: str, github_comment_id: str | int
     ) -> Optional[str]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return None
             value = state.github_review_thread_ids.get(str(github_comment_id))
@@ -405,7 +563,7 @@ class StateStore:
         if not tid:
             return
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.github_review_thread_ids[str(github_comment_id)] = tid
 
     def remap_gitcode_id_from_github(
@@ -423,7 +581,7 @@ class StateStore:
             return
         github_id = str(github_comment_id)
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.gitcode_comment_ids_from_github[github_id] = new_id
             mapped_gh = state.github_comment_ids.pop(old_id, None)
             if mapped_gh is not None:
@@ -471,7 +629,7 @@ class StateStore:
             "kind": kind,
         }
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.comment_sync_meta[gc_key] = dict(payload)
             state.comment_sync_meta[gh_key] = dict(payload)
 
@@ -480,7 +638,7 @@ class StateStore:
     ) -> Optional[dict[str, str]]:
         key = self.meta_key(side, comment_id)
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return None
             raw = state.comment_sync_meta.get(key)
@@ -495,7 +653,7 @@ class StateStore:
     ) -> None:
         """Remove id maps + meta for a mirrored pair (after delete sync)."""
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return
             gc_id = str(gitcode_comment_id) if gitcode_comment_id is not None else ""
@@ -543,7 +701,7 @@ class StateStore:
         """Resolve a GitHub comment id to a GitCode id (forward map or reverse map)."""
         github_id = str(github_comment_id)
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return None
             mapped = state.gitcode_comment_ids_from_github.get(github_id)
@@ -561,7 +719,7 @@ class StateStore:
         """Resolve a GitCode comment id to a GitHub id (either map direction)."""
         gc_id = str(gitcode_comment_id)
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return None
             mapped = state.github_comment_ids.get(gc_id)
@@ -574,14 +732,14 @@ class StateStore:
 
     def list_probe_github_comment_ids(self, gitcode_pr_key: str) -> dict[str, int]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return {}
             return dict(state.github_comment_ids)
 
     def list_probe_github_review_comment_ids(self, gitcode_pr_key: str) -> set[str]:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return set()
             return set(state.github_review_comment_ids)
@@ -592,7 +750,7 @@ class StateStore:
         github_comment_id: Optional[int] = None
         suffix = f"@gc-comment-{comment_id}"
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is not None:
                 mapped = state.github_comment_ids.pop(comment_id, None)
                 if mapped is not None:
@@ -620,12 +778,12 @@ class StateStore:
 
     def is_cleaned_up(self, gitcode_pr_key: str) -> bool:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             return bool(state and state.cleaned_up)
 
     def mark_cleaned_up(self, gitcode_pr_key: str, *, cleaned_up_at: str) -> None:
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.cleaned_up = True
             state.cleaned_up_at = cleaned_up_at
             # Cleanup is done; drop comment maps. Keep cleaned_up tombstone for
@@ -634,12 +792,12 @@ class StateStore:
 
     def is_inactive_skip(self, gitcode_pr_key: str) -> bool:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             return bool(state and state.inactive_skip)
 
     def inactive_skip_reason(self, gitcode_pr_key: str) -> str:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             return str(state.inactive_skip_reason) if state else ""
 
     def mark_inactive_skip(
@@ -650,7 +808,7 @@ class StateStore:
         skipped_at: str,
     ) -> None:
         with self._lock:
-            state = self._state.gitcode_sync.setdefault(gitcode_pr_key, GitCodePRSyncState())
+            state = self._gitcode_sync_ensure(gitcode_pr_key)
             state.inactive_skip = True
             state.inactive_skip_reason = str(reason or "").strip() or "terminal"
             state.inactive_skip_at = skipped_at
@@ -659,7 +817,7 @@ class StateStore:
 
     def clear_inactive_skip(self, gitcode_pr_key: str) -> None:
         with self._lock:
-            state = self._state.gitcode_sync.get(gitcode_pr_key)
+            state = self._gitcode_sync_get(gitcode_pr_key)
             if state is None:
                 return
             state.inactive_skip = False
@@ -699,11 +857,16 @@ class StateStore:
         gitcode_repo: str,
         include_cleaned: bool = False,
     ) -> list[int]:
-        prefix = f"{gitcode_owner}/{gitcode_repo}#"
+        mm = self._mirror_map
+        full = f"{gitcode_owner}/{gitcode_repo}"
+        if mm is not None and mm.involved_gitcode(full):
+            prefixes = tuple(f"{name}#" for name in mm.lookup_names_gitcode(full))
+        else:
+            prefixes = (f"{full}#",)
         numbers: list[int] = []
         with self._lock:
             for key, state in self._state.gitcode_sync.items():
-                if not key.startswith(prefix):
+                if not key.startswith(prefixes):
                     continue
                 if not include_cleaned and state.cleaned_up:
                     continue
@@ -717,14 +880,23 @@ class StateStore:
 
     def is_duplicate(self, payload: WritebackPayload) -> bool:
         with self._lock:
-            return self.dedup_key(payload) in self._state.dedup
+            return any(key in self._state.dedup for key in self._dedup_keys(payload))
 
     def mark_written(self, payload: WritebackPayload, *, written_at: str) -> None:
-        key = self.dedup_key(payload)
+        keys = self._dedup_keys(payload)
+        canonical_key = keys[0]
+        mm = self._mirror_map
+        github_repo = (
+            mm.canonicalize_github(payload.github_repo)
+            if mm is not None
+            else payload.github_repo
+        )
         with self._lock:
-            self._state.dedup[key] = DedupRecord(
-                key=key,
-                github_repo=payload.github_repo,
+            for key in keys[1:]:
+                self._state.dedup.pop(key, None)
+            self._state.dedup[canonical_key] = DedupRecord(
+                key=canonical_key,
+                github_repo=github_repo,
                 github_pr=payload.github_pr,
                 head_sha=payload.head_sha,
                 ci_status=payload.status.value,
@@ -749,16 +921,16 @@ class StateStore:
 
         Returns ``False`` when the item is abandoned after ``max_attempts``.
         """
-        key = self.dedup_key(payload)
+        keys = set(self._dedup_keys(payload))
         with self._lock:
             for item in self._state.pending:
-                if self._pending_key(item) != key:
+                if self._pending_key(item) not in keys:
                     continue
                 item.attempts += 1
                 item.last_error = error
                 if max_attempts > 0 and item.attempts >= max_attempts:
                     self._state.pending = [
-                        x for x in self._state.pending if self._pending_key(x) != key
+                        x for x in self._state.pending if self._pending_key(x) not in keys
                     ]
                     return False
                 return True
@@ -778,10 +950,10 @@ class StateStore:
             return True
 
     def remove_pending(self, payload: WritebackPayload) -> None:
-        key = self.dedup_key(payload)
+        keys = set(self._dedup_keys(payload))
         with self._lock:
             self._state.pending = [
-                item for item in self._state.pending if self._pending_key(item) != key
+                item for item in self._state.pending if self._pending_key(item) not in keys
             ]
 
     @staticmethod

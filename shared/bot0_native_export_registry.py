@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 
+from shared.config.mirror_map import optional_same_gitcode, optional_same_github
 from shared.logging.console import log
+
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
 
 # Records that created a GitHub PR (skip failed / skipped-in-base without a PR).
 _USABLE_EXPORT_STATUSES = frozenset({"succeeded", "merged"})
@@ -70,6 +74,7 @@ def lookup_github_pr_by_gitcode(
     gitcode_repo: str,
     gitcode_mr: int,
     log_tag: str = "shared",
+    mirror_map: "MirrorMap | None" = None,
 ) -> Optional[Bot0NativeExportMapping]:
     """Return Bot0 native-export mapping for ``gitcode_repo#gitcode_mr``."""
     exports = _load_native_exports(path, log_tag=log_tag)
@@ -90,7 +95,10 @@ def lookup_github_pr_by_gitcode(
         mapped = _mapping_from_item(item)
         if mapped is None:
             continue
-        if mapped.gitcode_repo == want_repo and mapped.gitcode_mr == want_mr:
+        if (
+            optional_same_gitcode(mirror_map, mapped.gitcode_repo, want_repo)
+            and mapped.gitcode_mr == want_mr
+        ):
             return mapped
     return None
 
@@ -101,6 +109,7 @@ def lookup_gitcode_pr_by_github(
     github_repo: str,
     github_pr: int,
     log_tag: str = "shared",
+    mirror_map: "MirrorMap | None" = None,
 ) -> Optional[Bot0NativeExportMapping]:
     """Return Bot0 native-export mapping for ``github_repo#github_pr``."""
     exports = _load_native_exports(path, log_tag=log_tag)
@@ -121,6 +130,9 @@ def lookup_gitcode_pr_by_github(
         mapped = _mapping_from_item(item)
         if mapped is None:
             continue
-        if mapped.github_repo == want_repo and mapped.github_pr == want_pr:
+        if (
+            optional_same_github(mirror_map, mapped.github_repo, want_repo)
+            and mapped.github_pr == want_pr
+        ):
             return mapped
     return None

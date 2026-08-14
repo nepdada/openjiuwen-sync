@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .env import strip_quotes
+from .repo_aliases import RepoAliases, ReverseMapResult, build_repo_aliases, reverse_github_repo_from_map
 
 
 @dataclass(frozen=True)
@@ -54,15 +55,76 @@ class MirrorMap:
     entries: dict[str, MirrorTarget]
     default: Optional[MirrorTarget] = None
     github_fork_repos: dict[str, str] = field(default_factory=dict)
+    aliases: RepoAliases = field(default_factory=RepoAliases)
+
+    @property
+    def has_aliases(self) -> bool:
+        return self.aliases.has_aliases
+
+    def canonicalize_github(self, github_repo: str) -> str:
+        key = normalize_github_repo(github_repo)
+        return self.aliases.github_canonical.get(key, key)
+
+    def canonicalize_gitcode(self, gitcode_repo: str) -> str:
+        key = normalize_github_repo(gitcode_repo)
+        if not key:
+            return key
+        mapped = self.aliases.gitcode_canonical.get(key.lower())
+        if mapped:
+            return mapped
+        for target in self.unique_gitcode_targets():
+            if target.full_name.lower() == key.lower():
+                return target.full_name
+        if self.default is not None and self.default.full_name.lower() == key.lower():
+            return self.default.full_name
+        return key
+
+    def involved_github(self, github_repo: str) -> bool:
+        if not self.aliases.has_aliases:
+            return False
+        key = normalize_github_repo(github_repo)
+        return key in self.aliases.github_involved
+
+    def involved_gitcode(self, gitcode_repo: str) -> bool:
+        if not self.aliases.has_aliases:
+            return False
+        key = normalize_github_repo(gitcode_repo)
+        return key.lower() in self.aliases.gitcode_involved
+
+    def lookup_names_github(self, github_repo: str) -> tuple[str, ...]:
+        key = self.canonicalize_github(github_repo)
+        names = self.aliases.github_lookup.get(key)
+        if names:
+            return names
+        return (key,)
+
+    def lookup_names_gitcode(self, gitcode_repo: str) -> tuple[str, ...]:
+        key = self.canonicalize_gitcode(gitcode_repo)
+        names = self.aliases.gitcode_lookup.get(key)
+        if names:
+            return names
+        return (key,)
+
+    def same_github(self, left: str, right: str) -> bool:
+        return self.canonicalize_github(left) == self.canonicalize_github(right)
+
+    def same_gitcode(self, left: str, right: str) -> bool:
+        return (
+            self.canonicalize_gitcode(left).lower()
+            == self.canonicalize_gitcode(right).lower()
+        )
+
+    def reverse_github_repo(self, gitcode_repo: str) -> ReverseMapResult:
+        return reverse_github_repo_from_map(self, gitcode_repo)
 
     def resolve(self, github_repo: str) -> Optional[MirrorTarget]:
-        key = normalize_github_repo(github_repo)
+        key = self.canonicalize_github(github_repo)
         if key in self.entries:
             return self.entries[key]
         return self.default
 
     def resolve_github_fork(self, github_repo: str) -> Optional[str]:
-        key = normalize_github_repo(github_repo)
+        key = self.canonicalize_github(github_repo)
         if key in self.github_fork_repos:
             return self.github_fork_repos[key]
         if self.default is not None:
@@ -97,6 +159,9 @@ class MirrorMap:
         repo = (gitcode_repo or "").strip()
         if not owner or not repo:
             return None
+        canonical = self.canonicalize_gitcode(f"{owner}/{repo}")
+        if "/" in canonical:
+            owner, repo = canonical.split("/", 1)
         owner_l, repo_l = owner.lower(), repo.lower()
         for target in self.unique_gitcode_targets():
             if (
@@ -108,6 +173,36 @@ class MirrorMap:
 
     def mapped_github_repos(self) -> list[str]:
         return sorted(self.entries.keys())
+
+
+def optional_same_github(mirror_map: Optional["MirrorMap"], left: str, right: str) -> bool:
+    if mirror_map is None:
+        return left == right
+    return mirror_map.same_github(left, right)
+
+
+def optional_same_gitcode(mirror_map: Optional["MirrorMap"], left: str, right: str) -> bool:
+    if mirror_map is None:
+        return left == right
+    return mirror_map.same_gitcode(left, right)
+
+
+def optional_canonicalize_github(
+    mirror_map: Optional["MirrorMap"], github_repo: str
+) -> str:
+    key = normalize_github_repo(github_repo)
+    if mirror_map is None:
+        return key
+    return mirror_map.canonicalize_github(key)
+
+
+def optional_canonicalize_gitcode(
+    mirror_map: Optional["MirrorMap"], gitcode_repo: str
+) -> str:
+    key = normalize_github_repo(gitcode_repo)
+    if mirror_map is None:
+        return key
+    return mirror_map.canonicalize_gitcode(key)
 
 
 def normalize_github_repo(full_name: str) -> str:
@@ -234,13 +329,19 @@ def load_mirror_map() -> MirrorMap:
         entries.update(parsed_entries)
         github_forks.update(parsed_forks)
 
+    alias_raw = os.getenv("BOT_REPO_ALIASES", "").strip()
+
     if entries:
         applied_entries = _apply_global_branch_repo(entries)
         applied_forks = _apply_global_github_fork_repo(applied_entries, github_forks)
+        aliases = build_repo_aliases(
+            entries=applied_entries, default=None, raw=alias_raw
+        )
         return MirrorMap(
             entries=applied_entries,
             default=None,
             github_fork_repos=applied_forks,
+            aliases=aliases,
         )
 
     gitcode_owner = os.getenv("GITCODE_OWNER", "").strip()
@@ -249,7 +350,15 @@ def load_mirror_map() -> MirrorMap:
         default = MirrorTarget(gitcode_owner=gitcode_owner, gitcode_repo=gitcode_repo)
         applied = _apply_global_branch_repo({"__default__": default})
         forks = _apply_global_github_fork_repo(applied, {})
-        return MirrorMap(entries={}, default=applied["__default__"], github_fork_repos=forks)
+        aliases = build_repo_aliases(
+            entries={}, default=applied["__default__"], raw=alias_raw
+        )
+        return MirrorMap(
+            entries={},
+            default=applied["__default__"],
+            github_fork_repos=forks,
+            aliases=aliases,
+        )
 
     raise ValueError(
         "Configure BOT_MIRROR_MAP (or GITCODE_OWNER/GITCODE_REPO for legacy single mirror)"

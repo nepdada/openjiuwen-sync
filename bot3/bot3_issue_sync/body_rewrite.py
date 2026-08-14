@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from shared.bot0_native_export_registry import (
     lookup_gitcode_pr_by_github as lookup_bot0_gitcode_pr,
 )
 from shared.bot0_native_export_registry import (
     lookup_github_pr_by_gitcode as lookup_bot0_github_pr,
+)
+from shared.config.mirror_map import (
+    optional_canonicalize_gitcode,
+    optional_canonicalize_github,
 )
 from shared.cross_platform_links import (
     MappedGitcodeIssue,
@@ -26,12 +30,21 @@ from shared.cross_platform_links import (
 
 from .state import StateStore
 
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
+
 
 class _Bot1PrIndex:
     """Read-only view of Bot1 ``bot1-state.json`` active PR↔MR mappings."""
 
-    def __init__(self, path: Optional[Path]) -> None:
+    def __init__(
+        self,
+        path: Optional[Path],
+        *,
+        mirror_map: "MirrorMap | None" = None,
+    ) -> None:
         self._path = path
+        self._mirror_map = mirror_map
         self._lock = threading.Lock()
         self._mtime_ns: Optional[int] = None
         self._by_github: dict[tuple[str, int], MappedGitcodePr] = {}
@@ -41,13 +54,15 @@ class _Bot1PrIndex:
         self, github_repo: str, number: int
     ) -> Optional[MappedGitcodePr]:
         self._ensure_loaded()
-        return self._by_github.get(((github_repo or "").strip(), int(number)))
+        key = optional_canonicalize_github(self._mirror_map, github_repo)
+        return self._by_github.get((key, int(number)))
 
     def lookup_by_gitcode(
         self, gitcode_repo: str, number: int
     ) -> Optional[MappedGithubPr]:
         self._ensure_loaded()
-        return self._by_gitcode.get(((gitcode_repo or "").strip(), int(number)))
+        key = optional_canonicalize_gitcode(self._mirror_map, gitcode_repo)
+        return self._by_gitcode.get((key, int(number)))
 
     def _ensure_loaded(self) -> None:
         path = self._path
@@ -92,12 +107,19 @@ class _Bot1PrIndex:
                         continue
                     if not gh_repo or gh_pr <= 0 or not owner or not repo or gc_pr <= 0:
                         continue
+                    gh_repo = optional_canonicalize_github(self._mirror_map, gh_repo)
+                    gc_full = optional_canonicalize_gitcode(
+                        self._mirror_map, f"{owner}/{repo}"
+                    )
+                    gc_owner, _, gc_name = gc_full.partition("/")
+                    if not gc_owner or not gc_name:
+                        gc_owner, gc_name = owner, repo
                     by_gh[(gh_repo, gh_pr)] = MappedGitcodePr(
-                        gitcode_owner=owner,
-                        gitcode_repo=repo,
+                        gitcode_owner=gc_owner,
+                        gitcode_repo=gc_name,
                         gitcode_pr_number=gc_pr,
                     )
-                    by_gc[(f"{owner}/{repo}", gc_pr)] = MappedGithubPr(
+                    by_gc[(gc_full, gc_pr)] = MappedGithubPr(
                         github_repo=gh_repo,
                         github_pr=gh_pr,
                     )
@@ -109,8 +131,14 @@ class _Bot1PrIndex:
 class _Bot4PrIndex:
     """Read-only view of Bot4 ``bot4-pr-state.json`` GitCode↔GitHub PR mappings."""
 
-    def __init__(self, path: Optional[Path]) -> None:
+    def __init__(
+        self,
+        path: Optional[Path],
+        *,
+        mirror_map: "MirrorMap | None" = None,
+    ) -> None:
         self._path = path
+        self._mirror_map = mirror_map
         self._lock = threading.Lock()
         self._mtime_ns: Optional[int] = None
         self._by_gitcode: dict[tuple[str, int], MappedGithubPr] = {}
@@ -120,13 +148,15 @@ class _Bot4PrIndex:
         self, gitcode_repo: str, number: int
     ) -> Optional[MappedGithubPr]:
         self._ensure_loaded()
-        return self._by_gitcode.get(((gitcode_repo or "").strip(), int(number)))
+        key = optional_canonicalize_gitcode(self._mirror_map, gitcode_repo)
+        return self._by_gitcode.get((key, int(number)))
 
     def lookup_by_github(
         self, github_repo: str, number: int
     ) -> Optional[MappedGitcodePr]:
         self._ensure_loaded()
-        return self._by_github.get(((github_repo or "").strip(), int(number)))
+        key = optional_canonicalize_github(self._mirror_map, github_repo)
+        return self._by_github.get((key, int(number)))
 
     def _ensure_loaded(self) -> None:
         path = self._path
@@ -174,6 +204,9 @@ class _Bot4PrIndex:
                     owner, repo = owner.strip(), repo.strip()
                     if not owner or not repo:
                         continue
+                    gc_repo = optional_canonicalize_gitcode(self._mirror_map, gc_repo)
+                    gh_repo = optional_canonicalize_github(self._mirror_map, gh_repo)
+                    owner, _, repo = gc_repo.partition("/")
                     by_gc[(gc_repo, gc_mr)] = MappedGithubPr(
                         github_repo=gh_repo,
                         github_pr=gh_pr,
@@ -200,8 +233,9 @@ class BodyRewriter:
         bot0_state_file: Optional[Path] = None,
     ) -> None:
         self._state = state
-        self._bot1 = _Bot1PrIndex(bot1_state_file)
-        self._bot4 = _Bot4PrIndex(bot4_state_file)
+        mm = state.mirror_map
+        self._bot1 = _Bot1PrIndex(bot1_state_file, mirror_map=mm)
+        self._bot4 = _Bot4PrIndex(bot4_state_file, mirror_map=mm)
         self._bot0_state_file = bot0_state_file
 
     def gitcode_to_github(self, body: str, *, github_repo: str) -> str:
@@ -266,11 +300,14 @@ class BodyRewriter:
             gitcode_repo=gitcode_repo,
             gitcode_mr=number,
             log_tag="bot3",
+            mirror_map=self._state.mirror_map,
         )
         if mapped is None:
             return None
         return MappedGithubPr(
-            github_repo=mapped.github_repo,
+            github_repo=optional_canonicalize_github(
+                self._state.mirror_map, mapped.github_repo
+            ),
             github_pr=mapped.github_pr,
         )
 
@@ -284,6 +321,7 @@ class BodyRewriter:
             github_repo=github_repo,
             github_pr=number,
             log_tag="bot3",
+            mirror_map=self._state.mirror_map,
         )
         if mapped is None:
             return None
@@ -291,8 +329,14 @@ class BodyRewriter:
         owner, repo = owner.strip(), repo.strip()
         if not owner or not repo:
             return None
+        gc_full = optional_canonicalize_gitcode(
+            self._state.mirror_map, f"{owner}/{repo}"
+        )
+        gc_owner, _, gc_name = gc_full.partition("/")
+        if not gc_owner or not gc_name:
+            gc_owner, gc_name = owner, repo
         return MappedGitcodePr(
-            gitcode_owner=owner,
-            gitcode_repo=repo,
+            gitcode_owner=gc_owner,
+            gitcode_repo=gc_name,
             gitcode_pr_number=mapped.gitcode_mr,
         )

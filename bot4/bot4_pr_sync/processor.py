@@ -633,11 +633,17 @@ class PrSyncProcessor:
     ) -> Optional[int]:
         candidates: list[int] = []
         cached = self._store.get_mapping(event.gitcode_repo_full, mr.merge_request_id)
-        if cached and cached.github_pr > 0 and cached.github_repo == github_repo:
+        if cached and cached.github_pr > 0 and self._config.mirror_map.same_github(
+            cached.github_repo, github_repo
+        ):
             candidates.append(cached.github_pr)
 
         meta = parse_bot4_meta(mr.description)
-        if meta and meta.github_repo == github_repo and meta.github_pr > 0:
+        if (
+            meta
+            and self._config.mirror_map.same_github(meta.github_repo, github_repo)
+            and meta.github_pr > 0
+        ):
             if meta.github_pr not in candidates:
                 candidates.append(meta.github_pr)
 

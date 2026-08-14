@@ -22,7 +22,7 @@ from shared.logging.console import log
 
 
 def _handler_factory(config: Bot1Config) -> PREventHandler:
-    store = JsonFileStateStore(config.state_file)
+    store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
     return PREventHandler(config, store)
 
 
@@ -53,7 +53,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         log("bot1", "github auth=pat")
     poller = PendingMirrorPoller(
         config,
-        store_factory=lambda: JsonFileStateStore(config.state_file),
+        store_factory=lambda: JsonFileStateStore(config.state_file, mirror_map=config.mirror_map),
         handler_factory=lambda: _handler_factory(config),
         github_scan=False,
     )
@@ -131,7 +131,7 @@ def cmd_handle(args: argparse.Namespace) -> int:
 
 def cmd_state_prune(args: argparse.Namespace) -> int:
     config = load_config()
-    store = JsonFileStateStore(config.state_file)
+    store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
     stats = prune_bot1_state(
         config,
         store,
@@ -143,9 +143,17 @@ def cmd_state_prune(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_state_canonicalize(args: argparse.Namespace) -> int:
+    config = load_config()
+    store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
+    stats = store.canonicalize_all(dry_run=args.dry_run)
+    print(json.dumps(stats, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_query(args: argparse.Namespace) -> int:
     config = load_config()
-    store = JsonFileStateStore(config.state_file)
+    store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
     if args.github_pr and args.github_repo:
         data = query_by_github_pr(store, github_repo=args.github_repo, github_pr=int(args.github_pr))
         print(json.dumps(data or {"found": False}, indent=2, ensure_ascii=False))
@@ -189,6 +197,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip GitHub API checks for orphan pending entries",
     )
     state_prune.set_defaults(func=cmd_state_prune)
+
+    state_canonicalize = sub.add_parser(
+        "state-canonicalize",
+        help="Rewrite former-name state keys to current BOT_MIRROR_MAP names",
+    )
+    state_canonicalize.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report only, do not write state",
+    )
+    state_canonicalize.set_defaults(func=cmd_state_canonicalize)
 
     query = sub.add_parser("query", help="Query sync state (for Bot 2)")
     query.add_argument("--github-repo", help="e.g. org/repo")

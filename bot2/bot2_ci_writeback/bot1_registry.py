@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from shared.config.mirror_map import MirrorTarget
+from shared.config.mirror_map import MirrorMap, MirrorTarget, optional_same_gitcode, optional_same_github
 from shared.logging.console import log
 
 
@@ -14,6 +14,8 @@ def load_bot1_last_head_sha(
     path: Path,
     target: MirrorTarget,
     gitcode_pr_number: int,
+    *,
+    mirror_map: MirrorMap | None = None,
 ) -> Optional[str]:
     """Return Bot 1 ``last_head_sha`` for a tracked GitCode MR, if recorded."""
     if not path.is_file():
@@ -26,9 +28,8 @@ def load_bot1_last_head_sha(
     for item in (raw.get("syncs") or {}).values():
         if not isinstance(item, dict):
             continue
-        if item.get("gitcode_owner") != target.gitcode_owner:
-            continue
-        if item.get("gitcode_repo") != target.gitcode_repo:
+        item_full = f"{item.get('gitcode_owner')}/{item.get('gitcode_repo')}"
+        if not optional_same_gitcode(mirror_map, item_full, target.full_name):
             continue
         number = item.get("gitcode_pr_number")
         try:
@@ -47,6 +48,7 @@ def load_gitcode_pr_numbers(
     *,
     active_only: bool = True,
     quiet: bool = False,
+    mirror_map: MirrorMap | None = None,
 ) -> list[int]:
     """Return GitCode PR numbers recorded by Bot 1 for ``target``."""
     if not path.is_file():
@@ -63,9 +65,8 @@ def load_gitcode_pr_numbers(
             continue
         if active_only and str(item.get("status") or "active") != "active":
             continue
-        if item.get("gitcode_owner") != target.gitcode_owner:
-            continue
-        if item.get("gitcode_repo") != target.gitcode_repo:
+        item_full = f"{item.get('gitcode_owner')}/{item.get('gitcode_repo')}"
+        if not optional_same_gitcode(mirror_map, item_full, target.full_name):
             continue
         number = item.get("gitcode_pr_number")
         if number is None:
@@ -91,6 +92,7 @@ def find_gitcode_pr_for_github(
     github_repo: str,
     github_pr: int,
     preferred_target: Optional[MirrorTarget] = None,
+    mirror_map: MirrorMap | None = None,
 ) -> Optional[tuple[str, str, int]]:
     """Return ``(gitcode_owner, gitcode_repo, gitcode_pr)`` for a GitHub PR from Bot 1 state."""
     if not path.is_file():
@@ -112,7 +114,9 @@ def find_gitcode_pr_for_github(
             continue
         if str(item.get("status") or "active") != "active":
             continue
-        if str(item.get("github_repo") or "").strip() != want_repo:
+        if not optional_same_github(
+            mirror_map, str(item.get("github_repo") or "").strip(), want_repo
+        ):
             continue
         try:
             if int(item.get("github_pr")) != want_pr:

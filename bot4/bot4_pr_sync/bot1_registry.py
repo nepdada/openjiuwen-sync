@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 
+from shared.config.mirror_map import optional_same_gitcode
 from shared.logging.console import log
+
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,7 @@ def lookup_github_pr_by_gitcode(
     *,
     gitcode_repo: str,
     gitcode_mr: int,
+    mirror_map: "MirrorMap | None" = None,
 ) -> Optional[Bot1PrMapping]:
     """Return the Bot1 mirror mapping for ``gitcode_repo#gitcode_mr``, if present."""
     syncs = _load_bot1_syncs(path)
@@ -80,6 +85,9 @@ def lookup_github_pr_by_gitcode(
         mapped = _mapping_from_item(item)
         if mapped is None:
             continue
-        if mapped.gitcode_repo == want_repo and mapped.gitcode_mr == want_mr:
+        if (
+            optional_same_gitcode(mirror_map, mapped.gitcode_repo, want_repo)
+            and mapped.gitcode_mr == want_mr
+        ):
             return mapped
     return None

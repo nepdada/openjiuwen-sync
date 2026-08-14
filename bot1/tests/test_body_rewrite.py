@@ -186,3 +186,101 @@ def test_rewrite_prefers_bot1_store_over_bot4(tmp_path: Path) -> None:
         bot4_state_file=bot4,
     )
     assert out == "See [!55](https://gitcode.com/openJiuwen/test-sync/merge_requests/55)"
+
+
+def _renamed_map():
+    from shared.config.mirror_map import MirrorMap, MirrorTarget
+    from shared.config.repo_aliases import build_repo_aliases
+
+    entries = {
+        "gh/new": MirrorTarget("gc", "new"),
+        "gh/other": MirrorTarget("gc", "other"),
+    }
+    return MirrorMap(
+        entries=entries,
+        aliases=build_repo_aliases(
+            entries=entries,
+            default=None,
+            raw="gh/old=gh/new gc/old=gc/new",
+        ),
+    )
+
+
+def test_rewrite_maps_bot3_issue_former_github_name(tmp_path: Path) -> None:
+    state = tmp_path / "bot3-issue-state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "issues": {
+                    "gc/old#18": {
+                        "gitcode_repo": "gc/old",
+                        "gitcode_issue_number": 18,
+                        "github_repo": "gh/old",
+                        "github_issue_number": 42,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = rewrite_github_pr_body_for_gitcode(
+        "Fixes #42",
+        github_repo="gh/new",
+        bot3_state_file=state,
+        mirror_map=_renamed_map(),
+    )
+    assert out == "Fixes [#18](https://gitcode.com/gc/old/issues/18)"
+
+
+def test_rewrite_maps_bot4_pr_former_github_name(tmp_path: Path) -> None:
+    bot4 = tmp_path / "bot4-pr-state.json"
+    bot4.write_text(
+        json.dumps(
+            {
+                "mappings": {
+                    "gc/old#70": {
+                        "gitcode_repo": "gc/old",
+                        "gitcode_mr": 70,
+                        "github_repo": "gh/old",
+                        "github_pr": 9,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = rewrite_github_pr_body_for_gitcode(
+        "See [#9](https://github.com/gh/new/pull/9)",
+        github_repo="gh/new",
+        bot4_state_file=bot4,
+        mirror_map=_renamed_map(),
+    )
+    assert out == "See [!70](https://gitcode.com/gc/old/merge_requests/70)"
+
+
+def test_rewrite_maps_bot0_former_github_name(tmp_path: Path) -> None:
+    bot0 = tmp_path / "bot0-state.json"
+    bot0.write_text(
+        json.dumps(
+            {
+                "native_exports": {
+                    "gc/old#46:abc": {
+                        "gitcode_repo": "gc/old",
+                        "merge_request_id": 46,
+                        "merge_commit_sha": "abc",
+                        "github_repo": "gh/old",
+                        "github_pr_number": 120,
+                        "export_status": "merged",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = rewrite_github_pr_body_for_gitcode(
+        "See #120",
+        github_repo="gh/new",
+        bot0_state_files=(bot0,),
+        mirror_map=_renamed_map(),
+    )
+    assert out == "See [!46](https://gitcode.com/gc/old/merge_requests/46)"

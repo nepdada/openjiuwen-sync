@@ -46,7 +46,7 @@ from bot2_ci_writeback.scanner.mirror_filter import (
     pull_source_branch,
     pull_title,
 )
-from shared.config.mirror_map import MirrorTarget
+from shared.config.mirror_map import MirrorMap, MirrorTarget
 from shared.logging.console import log
 
 GitHubPROpenChecker = Callable[[str, int], bool]
@@ -69,6 +69,7 @@ class GitCodeScanner:
         max_comments_per_pr: int = 0,
         is_inactive_skip: Optional[InactiveSkipChecker] = None,
         mark_inactive_skip: Optional[InactiveSkipMarker] = None,
+        mirror_map: Optional[MirrorMap] = None,
     ) -> None:
         self._client = client
         self._target = target
@@ -80,6 +81,7 @@ class GitCodeScanner:
         self._max_comments_per_pr = max(0, int(max_comments_per_pr))
         self._is_inactive_skip = is_inactive_skip
         self._mark_inactive_skip = mark_inactive_skip
+        self._mirror_map = mirror_map
 
     def list_active_mirror_prs(
         self,
@@ -270,6 +272,7 @@ class GitCodeScanner:
                     backport_only=True,
                     active_only=True,
                     quiet=True,
+                    mirror_map=self._mirror_map,
                 )
             )
         return sorted(numbers)
@@ -282,6 +285,7 @@ class GitCodeScanner:
             self._target,
             active_only=active_only,
             quiet=not active_only,
+            mirror_map=self._mirror_map,
         )
 
     def _bot4_pr_numbers(self) -> list[int]:
@@ -290,6 +294,7 @@ class GitCodeScanner:
         return bot4_registry.load_gitcode_pr_numbers(
             self._bot4_state_file,
             self._target,
+            mirror_map=self._mirror_map,
         )
 
     def _bot1_last_head_sha(self, gitcode_pr_number: int) -> Optional[str]:
@@ -299,6 +304,7 @@ class GitCodeScanner:
             self._bot1_state_file,
             self._target,
             gitcode_pr_number,
+            mirror_map=self._mirror_map,
         )
 
     def _branch_tip_sha(self, branch_name: str) -> str:

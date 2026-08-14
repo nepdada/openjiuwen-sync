@@ -19,7 +19,7 @@ from bot2_ci_writeback.webhook import start_webhook_server
 
 def cmd_poll(args: argparse.Namespace) -> int:
     config = load_config()
-    store = StateStore(config.state_file)
+    store = StateStore(config.state_file, mirror_map=config.mirror_map)
     health = HealthServer(host=config.listen_host, port=config.listen_port)
     health.start_background()
     poller = Poller(config, store)
@@ -33,7 +33,7 @@ def cmd_poll(args: argparse.Namespace) -> int:
 
 def cmd_once(args: argparse.Namespace) -> int:
     config = load_config()
-    store = StateStore(config.state_file)
+    store = StateStore(config.state_file, mirror_map=config.mirror_map)
     with CIResultProcessor(config, store) as processor:
         if args.gitcode_pr:
             snapshot = None
@@ -45,6 +45,7 @@ def cmd_once(args: argparse.Namespace) -> int:
                     bot4_state_file=config.bot4_state_file,
                     list_tracked_pr_numbers=store.list_tracked_gitcode_pr_numbers,
                     max_comments_per_pr=config.max_comments_per_pr,
+                    mirror_map=config.mirror_map,
                 )  # noqa: SLF001
                 snapshot = scanner.scan_pr(int(args.gitcode_pr))
                 if snapshot is not None:
@@ -68,13 +69,21 @@ def cmd_once(args: argparse.Namespace) -> int:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     config = load_config()
-    store = StateStore(config.state_file)
+    store = StateStore(config.state_file, mirror_map=config.mirror_map)
     server = start_webhook_server(config, store)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         server.shutdown()
         _log_shutdown()
+    return 0
+
+
+def cmd_state_canonicalize(args: argparse.Namespace) -> int:
+    config = load_config()
+    store = StateStore(config.state_file, mirror_map=config.mirror_map)
+    stats = store.canonicalize_all(dry_run=args.dry_run)
+    print(json.dumps(stats, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -126,6 +135,17 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument("--force", action="store_true")
     probe.add_argument("--human", action="store_true")
     probe.set_defaults(func=lambda args: probe_comments_main(_probe_argv(args)))
+
+    canonicalize = sub.add_parser(
+        "state-canonicalize",
+        help="Rewrite former-name state keys to current BOT_MIRROR_MAP names",
+    )
+    canonicalize.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report only, do not write. Stop Bot2 before a real write (no flock).",
+    )
+    canonicalize.set_defaults(func=cmd_state_canonicalize)
 
     args = parser.parse_args(argv)
     return args.func(args)
