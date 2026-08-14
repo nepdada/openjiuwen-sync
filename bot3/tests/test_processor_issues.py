@@ -1116,3 +1116,58 @@ def test_create_reuses_prefetched_detail_for_enrich(
     field_updates = [kw for _, _, kw in fake_gh.updated if "labels" in kw]
     assert field_updates[-1]["labels"] == ["api"]
     assert field_updates[-1]["type"] == "需求"
+
+
+def test_forward_skips_stale_gitcode_default_fields_during_storm(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """GitHub #3052: GC default Experience-Feedback must not wipe bug/type.
+
+    After GH→GC create, GitCode often webhooks an incomplete snapshot (default
+    type + unspecified priority, no ordinary labels) before our type/label
+    PATCH lands. That update must not replace GitHub fields — even when the
+    body does not hash-match (non-echo path).
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "User bug report"
+    intended = issue_field_fingerprint(
+        labels=["bug"], priority=None, issue_type="Bug-Report"
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=intended,
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    # Body differs → not an edit-echo; still a create-storm field snapshot.
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "title": "GitHub title",
+            "body": body + "\n<!-- gitcode wrap -->",
+            "labels": (),
+            "priority": "1",
+            "issue_type": "Experience-Feedback",
+        }
+    )
+
+    processor.process(event)
+    field_updates = [
+        kw for _, _, kw in fake_gh.updated if "labels" in kw or "type" in kw
+    ]
+    assert field_updates == []

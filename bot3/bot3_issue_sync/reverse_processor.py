@@ -537,6 +537,13 @@ class ReverseIssueSyncProcessor:
             github_issue_number=event.github_issue_number,
         )
         user_body = self._gitcode_user_body(event.body, event.github_repo)
+        # Stamp field_hash + field_write_at *before* label/type enrichment.
+        # GitCode fires IssueUpdated with default type (e.g. Experience-Feedback)
+        # as soon as the issue exists; that webhook must hit the storm window
+        # instead of wiping GitHub labels/type (see jiuwenswarm#3052).
+        intended_field_hash = issue_field_fingerprint(
+            labels=labels, priority=priority, issue_type=issue_type
+        )
         self._state.put_issue(mapping)
         self._state.set_issue_sync_meta(
             gitcode_repo,
@@ -544,6 +551,7 @@ class ReverseIssueSyncProcessor:
             body_hash=hash_user_body(user_body),
             last_write_source="gitcode",
             last_write_at=datetime.now(timezone.utc).isoformat(),
+            field_hash=intended_field_hash,
             github_body_hash=hash_user_body(event.body),
             gitcode_body_hash=hash_user_body(user_body),
             title_hash=hash_title(event.title),

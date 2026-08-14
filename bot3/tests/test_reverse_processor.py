@@ -851,3 +851,39 @@ def test_github_comment_delete_removes_gitcode_when_reverse_state_sync_enabled(
     assert gitcode.deleted_comments == [("gc/repo", 13)]
     assert state.get_comment_by_github("gh/repo", 11) is None
     assert state.get_comment("gc/repo", 3, "13") is None
+
+
+def test_reverse_create_stamps_field_storm_before_enrichment(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """field_write_at must exist before slow type/label PATCH (GC webhooks race)."""
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    snapshots: list[tuple[str, str]] = []
+
+    class ObservingGitCode(FakeGitCode):
+        def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
+            mapping = store.get_issue(repo, number)
+            snapshots.append(
+                (
+                    (mapping.field_hash if mapping else ""),
+                    (mapping.field_write_at if mapping else ""),
+                )
+            )
+            return super().update_issue(repo, number, **kwargs)
+
+    store = StateStore(tmp_path / "state.json")
+    gitcode = ObservingGitCode()
+    ReverseIssueSyncProcessor(cfg, store, gitcode).process(
+        opened_event(labels=("bug",), issue_type="Bug-Report")
+    )
+
+    assert snapshots, "enrichment should PATCH the new GitCode issue"
+    field_hash, field_write_at = snapshots[0]
+    assert field_write_at
+    assert field_hash == issue_field_fingerprint(
+        labels=["bug"], priority=None, issue_type="Bug-Report"
+    )
+    mapping = store.get_issue("gc/repo", 1)
+    assert mapping is not None
+    assert mapping.field_write_at

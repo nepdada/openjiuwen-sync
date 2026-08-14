@@ -1141,6 +1141,7 @@ class IssueSyncProcessor:
             inbound_side="gitcode",
             side_body_hash=mapping.gitcode_body_hash or None,
         )
+        field_kwargs = self._inbound_field_patch(mapping, event)
         if full_echo or body_known:
             patch: dict[str, Any] = {}
             # Body is known (echo or stale rewrite) — never rewrite body, but
@@ -1148,20 +1149,7 @@ class IssueSyncProcessor:
             inbound_title_hash = hash_title(event.title)
             if inbound_title_hash != (mapping.title_hash or ""):
                 patch["title"] = event.title
-            if self._event_has_field_signal(event):
-                field_kwargs = self._field_kwargs(event)
-                if field_kwargs:
-                    inbound_fp = issue_field_fingerprint(
-                        labels=list(event.labels) if event.labels is not None else None,
-                        priority=event.priority,
-                        issue_type=event.issue_type,
-                    )
-                    fields_unchanged = bool(
-                        mapping.field_hash and inbound_fp == mapping.field_hash
-                    )
-                    storm = self._recent_field_write(mapping, within_seconds=60)
-                    if not fields_unchanged and not storm:
-                        patch.update(field_kwargs)
+            patch.update(field_kwargs)
             if not patch:
                 return "skipped"
             self._update_issue_resilient(
@@ -1188,13 +1176,33 @@ class IssueSyncProcessor:
                 mapping.github_repo,
                 github_issue_number=mapping.github_issue_number,
             ),
-            **self._field_kwargs(event),
+            **field_kwargs,
         )
         self._set_issue_sync_meta(event, github_repo=mapping.github_repo)
         if event.gitcode_issue_id and not mapping.gitcode_issue_id:
             mapping.gitcode_issue_id = event.gitcode_issue_id
             self._persist_mapping(mapping)
         return "updated"
+
+    def _inbound_field_patch(
+        self, mapping: IssueMapping, event: IssueEvent
+    ) -> dict[str, Any]:
+        """Labels/type to apply, or ``{}`` when this webhook is a field echo/storm."""
+        if not self._event_has_field_signal(event):
+            return {}
+        kwargs = self._field_kwargs(event)
+        if not kwargs:
+            return {}
+        inbound_fp = issue_field_fingerprint(
+            labels=list(event.labels) if event.labels is not None else None,
+            priority=event.priority,
+            issue_type=event.issue_type,
+        )
+        if mapping.field_hash and inbound_fp == mapping.field_hash:
+            return {}
+        if self._recent_field_write(mapping, within_seconds=60):
+            return {}
+        return kwargs
 
     @staticmethod
     def _recent_field_write(mapping: IssueMapping, *, within_seconds: float) -> bool:
