@@ -14,14 +14,14 @@ from bot4_pr_sync.state import PrMapping, StateStore
 from shared.backport_pr import BACKPORT_TITLE_MARKER
 from shared.bot4_pr_sync import format_bot4_meta
 from shared.config.mirror_map import MirrorMap, MirrorTarget
+from shared.config.repo_aliases import build_repo_aliases
 from shared.github_app import GitHubAppCredentials
 
 
-def _config(tmp_path: Path) -> Bot4Config:
-    mirror = MirrorMap(
-        entries={"openJiuwen-ai/test-sync": MirrorTarget("openJiuwen", "test-sync")},
-        github_fork_repos={"openJiuwen-ai/test-sync": "openjiuwenai/test-sync"},
-    )
+def _config(tmp_path: Path, *, aliases: str = "") -> Bot4Config:
+    entries = {
+        "openJiuwen-ai/test-sync": MirrorTarget("openJiuwen", "test-sync"),
+    }
     return Bot4Config(
         github_app=GitHubAppCredentials(
             app_id="1",
@@ -31,7 +31,11 @@ def _config(tmp_path: Path) -> Bot4Config:
         ),
         github_fork_token="fork-token",
         gitcode_token="gc-token",
-        mirror_map=mirror,
+        mirror_map=MirrorMap(
+            entries=entries,
+            github_fork_repos={"openJiuwen-ai/test-sync": "openjiuwenai/test-sync"},
+            aliases=build_repo_aliases(entries=entries, default=None, raw=aliases),
+        ),
         github_clone_url_template="https://x-access-token:{token}@github.com/{owner}/{repo}.git",
         gitcode_clone_url_template="https://oauth2:{token}@gitcode.com/{owner}/{repo}.git",
         data_dir=tmp_path,
@@ -48,6 +52,16 @@ def _config(tmp_path: Path) -> Bot4Config:
         api_retry_attempts=1,
         api_timeout_seconds=5,
         github_fork_token_configured=True,
+    )
+
+
+def _renamed_config(tmp_path: Path) -> Bot4Config:
+    return _config(
+        tmp_path,
+        aliases=(
+            "openJiuwen-ai/old-sync=openJiuwen-ai/test-sync "
+            "openJiuwen/old-sync=openJiuwen/test-sync"
+        ),
     )
 
 
@@ -411,6 +425,40 @@ def test_processor_skips_already_synced(tmp_path: Path) -> None:
     assert store.has_delivery("d-noop") is True
 
 
+def test_processor_skips_already_synced_after_github_rename(tmp_path: Path) -> None:
+    config = _renamed_config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/old-sync",
+        github_pr=77,
+        github_branch="sync/pr-9",
+    )
+    body = f"body text\n\n{meta}"
+    store.upsert_mapping(
+        PrMapping(
+            gitcode_repo="openJiuwen/test-sync",
+            gitcode_mr=9,
+            github_repo="openJiuwen-ai/old-sync",
+            github_pr=77,
+            github_branch="sync/pr-9",
+            head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    )
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=body)
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock()
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=MagicMock()
+    )
+    action = processor.process(_event(description=body, delivery_id="d-rename-noop"))
+    assert action == "skipped"
+    github.create_pull_request.assert_not_called()
+    assert store.has_delivery("d-rename-noop") is True
+
+
 def test_processor_cleanup_closes_github_pr_and_deletes_fork_branch(
     tmp_path: Path,
 ) -> None:
@@ -490,6 +538,45 @@ def test_processor_cleanup_resolves_mapping_from_meta(tmp_path: Path) -> None:
         "openjiuwenai/test-sync", "sync/pr-9"
     )
     assert store.has_delivery("d-cleanup-meta") is True
+
+
+def test_processor_cleanup_resolves_mapping_from_meta_after_github_rename(
+    tmp_path: Path,
+) -> None:
+    config = _renamed_config(tmp_path)
+    store = StateStore(config.state_file)
+    meta = format_bot4_meta(
+        gitcode_repo="openJiuwen/test-sync",
+        gitcode_mr=9,
+        github_repo="openJiuwen-ai/old-sync",
+        github_pr=88,
+        github_branch="sync/pr-9",
+    )
+    body = f"body text\n\n{meta}"
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull(description=body, state="closed")
+    github = MagicMock()
+    github_fork = MagicMock()
+    github.get_pr_state.return_value = "open"
+    github_fork.delete_branch.return_value = True
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    action = processor.process(
+        _event(
+            action="closed",
+            state="closed",
+            description=body,
+            delivery_id="d-cleanup-meta-rename",
+            labels=(),
+        )
+    )
+    assert action == "cleaned"
+    github.close_pull_request.assert_called_once_with("openJiuwen-ai/test-sync", 88)
+    github_fork.delete_branch.assert_called_once_with(
+        "openjiuwenai/test-sync", "sync/pr-9"
+    )
 
 
 def test_processor_cleanup_skips_when_no_mapping(tmp_path: Path) -> None:

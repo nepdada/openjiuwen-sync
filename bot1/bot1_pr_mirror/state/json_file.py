@@ -177,26 +177,33 @@ class JsonFileStateStore:
         pending.state_key = f"{pending.github_repo}#{pending.github_pr}"
         return pending
 
+    def _resolve_aliased_entry(
+        self, table: dict[str, Any], state_key: str, *, label: str
+    ) -> Optional[tuple[str, str, dict[str, Any]]]:
+        keys = self._github_lookup_keys(state_key)
+        canonical_key = keys[0]
+        found = [key for key in keys if key in table]
+        if not found:
+            return None
+        if canonical_key in table and any(key != canonical_key for key in found):
+            log(
+                "bot1",
+                f"rename_collision {label} {canonical_key} and {found[0]}; keeping both",
+            )
+            return ("keep", canonical_key, table[canonical_key])
+        return ("rewrite", found[0], table[found[0]])
+
     def get_sync(self, state_key: str) -> Optional[MirrorSyncRecord]:
         with self._exclusive():
             data = self._read_unlocked()
             syncs = data.setdefault("syncs", {})
-            keys = self._github_lookup_keys(state_key)
-            canonical_key = keys[0]
-            found = [key for key in keys if key in syncs]
-            if not found:
+            resolved = self._resolve_aliased_entry(syncs, state_key, label="sync")
+            if resolved is None:
                 return None
-            if canonical_key in syncs and any(key != canonical_key for key in found):
-                log(
-                    "bot1",
-                    f"rename_collision sync {canonical_key} and {found[0]}; keeping both",
-                )
-                return MirrorSyncRecord.from_dict(syncs[canonical_key])
-            found_key = found[0]
-            stored = syncs[found_key]
-            record = self._rewrite_sync_record(
-                MirrorSyncRecord.from_dict(stored)
-            )
+            action, found_key, stored = resolved
+            if action == "keep":
+                return MirrorSyncRecord.from_dict(stored)
+            record = self._rewrite_sync_record(MirrorSyncRecord.from_dict(stored))
             changed = (
                 found_key != record.state_key
                 or stored.get("github_repo") != record.github_repo
@@ -227,7 +234,10 @@ class JsonFileStateStore:
 
     def list_active_syncs(self) -> list[MirrorSyncRecord]:
         with self._exclusive():
-            syncs = self._read_unlocked().get("syncs", {})
+            data = self._read_unlocked()
+            syncs = data.setdefault("syncs", {})
+            if self._migrate_github_table_unlocked(syncs, label="sync"):
+                self._write_unlocked(data)
             records = [MirrorSyncRecord.from_dict(raw) for raw in syncs.values()]
         return [r for r in records if r.status == "active"]
 
@@ -263,19 +273,15 @@ class JsonFileStateStore:
         with self._exclusive():
             data = self._read_unlocked()
             pending_prs = data.setdefault("pending_prs", {})
-            keys = self._github_lookup_keys(state_key)
-            canonical_key = keys[0]
-            found = [key for key in keys if key in pending_prs]
-            if not found:
+            resolved = self._resolve_aliased_entry(
+                pending_prs, state_key, label="pending"
+            )
+            if resolved is None:
                 return None
-            if canonical_key in pending_prs and any(key != canonical_key for key in found):
-                log(
-                    "bot1",
-                    f"rename_collision pending {canonical_key} and {found[0]}; keeping both",
-                )
-                return PendingPR.from_dict(pending_prs[canonical_key])
-            found_key = found[0]
-            pending = self._rewrite_pending(PendingPR.from_dict(pending_prs[found_key]))
+            action, found_key, stored = resolved
+            if action == "keep":
+                return PendingPR.from_dict(stored)
+            pending = self._rewrite_pending(PendingPR.from_dict(stored))
             if found_key != pending.state_key:
                 pending_prs.pop(found_key, None)
                 log("bot1", f"renamed pending PR {found_key} -> {pending.state_key}")
@@ -285,7 +291,10 @@ class JsonFileStateStore:
 
     def list_pending_prs(self) -> list[PendingPR]:
         with self._exclusive():
-            pending_prs = self._read_unlocked().get("pending_prs", {})
+            data = self._read_unlocked()
+            pending_prs = data.setdefault("pending_prs", {})
+            if self._migrate_github_table_unlocked(pending_prs, label="pending"):
+                self._write_unlocked(data)
             return [PendingPR.from_dict(raw) for raw in pending_prs.values()]
 
     def canonicalize_all(self, *, dry_run: bool = False) -> dict[str, object]:
@@ -299,27 +308,41 @@ class JsonFileStateStore:
         with self._exclusive():
             data = self._read_unlocked()
             changed = False
-            changed |= self._canonicalize_github_table(
-                data.setdefault("syncs", {}),
-                rewrite=lambda raw: self._rewrite_sync_record(
-                    MirrorSyncRecord.from_dict(raw)
-                ).to_dict(),
-                key_of=lambda raw: str(raw.get("state_key") or ""),
-                label="sync",
-                stats=stats,
+            changed |= self._migrate_github_table_unlocked(
+                data.setdefault("syncs", {}), label="sync", stats=stats
             )
-            changed |= self._canonicalize_github_table(
-                data.setdefault("pending_prs", {}),
-                rewrite=lambda raw: self._rewrite_pending(
-                    PendingPR.from_dict(raw)
-                ).to_dict(),
-                key_of=lambda raw: str(raw.get("state_key") or ""),
-                label="pending",
-                stats=stats,
+            changed |= self._migrate_github_table_unlocked(
+                data.setdefault("pending_prs", {}), label="pending", stats=stats
             )
             if changed and not dry_run:
                 self._write_unlocked(data)
         return stats
+
+    def _rewrite_sync_raw(self, raw: dict[str, Any]) -> dict[str, Any]:
+        return self._rewrite_sync_record(MirrorSyncRecord.from_dict(raw)).to_dict()
+
+    def _rewrite_pending_raw(self, raw: dict[str, Any]) -> dict[str, Any]:
+        return self._rewrite_pending(PendingPR.from_dict(raw)).to_dict()
+
+    def _migrate_github_table_unlocked(
+        self,
+        table: dict[str, Any],
+        *,
+        label: str,
+        stats: Optional[dict[str, object]] = None,
+    ) -> bool:
+        if stats is None:
+            stats = {"moved": 0, "collisions": 0, "unchanged": 0, "dry_run": False}
+        rewrite = (
+            self._rewrite_sync_raw if label == "sync" else self._rewrite_pending_raw
+        )
+        return self._canonicalize_github_table(
+            table,
+            rewrite=rewrite,
+            key_of=lambda raw: str(raw.get("state_key") or ""),
+            label=label,
+            stats=stats,
+        )
 
     def _canonicalize_github_table(
         self,
@@ -357,6 +380,11 @@ class JsonFileStateStore:
                 stats["collisions"] = int(stats["collisions"]) + 1
                 continue
             found_key = found[0]
+            if found_key == canonical_key:
+                stored_repo = str(table[found_key].get("github_repo") or repo)
+                if stored_repo == self._canonical_github(repo):
+                    stats["unchanged"] = int(stats["unchanged"]) + 1
+                    continue
             rewritten = rewrite(table[found_key])
             new_key = key_of(rewritten) or canonical_key
             if found_key == new_key and table[found_key] == rewritten:

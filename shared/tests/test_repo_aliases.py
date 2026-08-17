@@ -28,6 +28,12 @@ def test_empty_aliases_do_not_involve_unrelated_repos() -> None:
     )
 
 
+def test_empty_aliases_do_not_casefold_gitcode_to_map_spelling() -> None:
+    mm = _map()
+    assert mm.canonicalize_gitcode("OpenJiuwen/workswarm") == "OpenJiuwen/workswarm"
+    assert mm.same_gitcode("OpenJiuwen/workswarm", "openJiuwen/workswarm") is True
+
+
 def test_github_alias_canonicalizes_and_lists_lookup_names(monkeypatch) -> None:
     monkeypatch.setenv(
         "BOT_MIRROR_MAP",

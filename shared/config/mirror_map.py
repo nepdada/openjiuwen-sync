@@ -72,6 +72,8 @@ class MirrorMap:
         mapped = self.aliases.gitcode_canonical.get(key.lower())
         if mapped:
             return mapped
+        if not self.involved_gitcode(key):
+            return key
         for target in self.unique_gitcode_targets():
             if target.full_name.lower() == key.lower():
                 return target.full_name

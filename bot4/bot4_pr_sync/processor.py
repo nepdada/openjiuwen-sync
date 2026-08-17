@@ -158,7 +158,7 @@ class PrSyncProcessor:
             head_sha
             and cached
             and cached.github_pr > 0
-            and cached.github_repo == github_repo
+            and self._config.mirror_map.same_github(cached.github_repo, github_repo)
             and cached.head_sha == head_sha
             and existing_meta
             and existing_meta.github_pr == cached.github_pr
@@ -476,7 +476,10 @@ class PrSyncProcessor:
         if (
             cached
             and cached.github_pr > 0
-            and (not cached.github_repo or cached.github_repo == github_repo)
+            and (
+                not cached.github_repo
+                or self._config.mirror_map.same_github(cached.github_repo, github_repo)
+            )
         ):
             fork_repo = cached.github_fork_repo or self._config.resolve_github_fork_repo(
                 github_repo
@@ -504,7 +507,7 @@ class PrSyncProcessor:
         meta = parse_bot4_meta(body)
         if meta is None:
             return None
-        if meta.github_repo.lower() != github_repo.lower():
+        if not self._config.mirror_map.same_github(meta.github_repo, github_repo):
             log(
                 "bot4",
                 f"cleanup meta github_repo mismatch {event.state_key}: "

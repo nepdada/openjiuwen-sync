@@ -137,9 +137,8 @@ def find_gitcode_pr_for_github(
         return None
     if preferred_target is not None:
         for owner, repo, number in matches:
-            if (
-                owner == preferred_target.gitcode_owner
-                and repo == preferred_target.gitcode_repo
+            if optional_same_gitcode(
+                mirror_map, f"{owner}/{repo}", preferred_target.full_name
             ):
                 return owner, repo, number
     return matches[0]

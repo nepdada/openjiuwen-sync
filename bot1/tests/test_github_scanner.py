@@ -6,12 +6,15 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
+
 from bot1_pr_mirror.github_scanner import GitHubPRScanner
 from bot1_pr_mirror.handler import PREventHandler
 from bot1_pr_mirror.models.events import parse_pull_request_event
-from bot1_pr_mirror.models.state import MirrorSyncRecord
+from bot1_pr_mirror.models.state import MirrorSyncRecord, ProcessResult
 from bot1_pr_mirror.state import JsonFileStateStore
 from shared.config.mirror_map import MirrorMap, MirrorTarget
+from shared.config.repo_aliases import build_repo_aliases
 
 from bot1_pr_mirror.config import Bot1Config
 
@@ -19,13 +22,22 @@ from bot1_pr_mirror.config import Bot1Config
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def _config(tmp_path) -> Bot1Config:
+def _config(tmp_path, *, github_aliases: str = "") -> Bot1Config:
     target = MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo-mirror")
+    entries = {"acme/demo": target}
     return Bot1Config(
         github_token="gh-test",
         gitcode_token="gc-test",
         gitcode_branch_token="gc-test",
-        mirror_map=MirrorMap(entries={"acme/demo": target}, default=target),
+        mirror_map=MirrorMap(
+            entries=entries,
+            default=target,
+            aliases=build_repo_aliases(
+                entries=entries,
+                default=None,
+                raw=github_aliases,
+            ),
+        ),
         github_clone_url_template="https://example.com/{owner}/{repo}.git",
         gitcode_push_url_template="https://gitcode.example/{owner}/{repo}.git",
         state_file=tmp_path / "state.json",
@@ -143,3 +155,46 @@ def test_scanner_triggers_cleanup_when_pr_no_longer_open(tmp_path) -> None:
     record = store.get_sync(opened.state_key)
     assert record is not None
     assert record.status == "cleaned"
+
+
+def test_scanner_cleanup_matches_former_github_repo(tmp_path) -> None:
+    config = _config(tmp_path, github_aliases="acme/old=acme/demo")
+    record = MirrorSyncRecord(
+        state_key="acme/old#123",
+        github_pr=123,
+        github_repo="acme/old",
+        mirror_branch="github-pr-123",
+        gitcode_owner="gc-org",
+        gitcode_repo="demo-mirror",
+        base_branch="main",
+        status="active",
+    )
+    store = MagicMock()
+    store.list_active_syncs.return_value = [record]
+    store.get_pending_pr.return_value = None
+    store.get_sync.return_value = record
+
+    mock_client = MagicMock()
+    mock_client.__enter__ = MagicMock(return_value=mock_client)
+    mock_client.__exit__ = MagicMock(return_value=False)
+    mock_client.list_open_pull_requests.return_value = []
+    missing = MagicMock()
+    missing.status_code = 404
+    mock_client.get_pull_request.side_effect = httpx.HTTPStatusError(
+        "missing",
+        request=MagicMock(),
+        response=missing,
+    )
+
+    handler = MagicMock()
+    handler.handle.return_value = ProcessResult(
+        action="cleaned",
+        state_key=record.state_key,
+        skipped=False,
+        reason="cleaned",
+    )
+    scanner = GitHubPRScanner(config, client_factory=lambda _token: mock_client)
+    outcomes = scanner.discover(store, handler)
+
+    handler.handle.assert_called_once()
+    assert any(item.reason == "cleaned" for item in outcomes)

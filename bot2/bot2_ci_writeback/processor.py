@@ -468,10 +468,13 @@ class CIResultProcessor:
                 github_repo=github_repo,
                 github_pr=github_pr,
                 preferred_target=target,
+                mirror_map=self._config.mirror_map,
             )
             if found is not None:
                 owner, repo, number = found
-                if owner == target.gitcode_owner and repo == target.gitcode_repo:
+                if self._config.mirror_map.same_gitcode(
+                    f"{owner}/{repo}", target.full_name
+                ):
                     return number
 
         bot4_path = self._config.bot4_state_file
@@ -481,10 +484,13 @@ class CIResultProcessor:
                 github_repo=github_repo,
                 github_pr=github_pr,
                 preferred_target=target,
+                mirror_map=self._config.mirror_map,
             )
             if found is not None:
                 owner, repo, number = found
-                if owner == target.gitcode_owner and repo == target.gitcode_repo:
+                if self._config.mirror_map.same_gitcode(
+                    f"{owner}/{repo}", target.full_name
+                ):
                     return number
 
         bot4_mr = self._lookup_gitcode_pr_via_bot4_meta(
@@ -500,7 +506,9 @@ class CIResultProcessor:
             if snapshot is None:
                 continue
             if (
-                snapshot.metadata.github_repo == github_repo
+                self._config.mirror_map.same_github(
+                    snapshot.metadata.github_repo, github_repo
+                )
                 and snapshot.metadata.github_pr == github_pr
             ):
                 return pr_number
@@ -527,12 +535,11 @@ class CIResultProcessor:
         meta = parse_bot4_sync_meta(body)
         if meta is None:
             return None
-        if meta.github_repo.lower() != github_repo.lower():
+        if not self._config.mirror_map.same_github(meta.github_repo, github_repo):
             return None
         if meta.github_pr != github_pr:
             return None
-        expected = f"{target.gitcode_owner}/{target.gitcode_repo}".lower()
-        if meta.gitcode_repo.lower() != expected:
+        if not self._config.mirror_map.same_gitcode(meta.gitcode_repo, target.full_name):
             return None
         return meta.gitcode_mr
 

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from bot1_pr_mirror.models.state import MirrorSyncRecord, PendingPR
@@ -53,6 +54,115 @@ def test_get_sync_migrates_former_github_key(tmp_path: Path) -> None:
     raw = path.read_text(encoding="utf-8")
     assert "gh/new#1" in raw
     assert '"gh/old#1"' not in raw
+
+
+def test_list_active_syncs_migrates_former_github_key(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(
+        """
+{
+  "version": 1,
+  "deliveries": {},
+  "syncs": {
+    "gh/old#1": {
+      "state_key": "gh/old#1",
+      "github_pr": 1,
+      "github_repo": "gh/old",
+      "mirror_branch": "github-pr-1",
+      "gitcode_owner": "gc",
+      "gitcode_repo": "old",
+      "status": "active"
+    }
+  },
+  "pending_prs": {}
+}
+""".strip(),
+        encoding="utf-8",
+    )
+    store = JsonFileStateStore(path, mirror_map=_renamed_map())
+    records = store.list_active_syncs()
+    assert len(records) == 1
+    assert records[0].github_repo == "gh/new"
+    assert records[0].state_key == "gh/new#1"
+    raw = path.read_text(encoding="utf-8")
+    assert "gh/new#1" in raw
+    assert '"gh/old#1"' not in raw
+
+
+def test_list_active_syncs_skips_rewrite_when_key_already_canonical(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    sparse = {
+        "state_key": "gh/new#1",
+        "github_pr": 1,
+        "github_repo": "gh/new",
+        "mirror_branch": "github-pr-1",
+        "gitcode_owner": "gc",
+        "gitcode_repo": "new",
+        "status": "active",
+    }
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "deliveries": {},
+                "syncs": {"gh/new#1": sparse},
+                "pending_prs": {},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    before = path.read_text(encoding="utf-8")
+    store = JsonFileStateStore(path, mirror_map=_renamed_map())
+    records = store.list_active_syncs()
+    assert len(records) == 1
+    assert records[0].github_repo == "gh/new"
+    after = path.read_text(encoding="utf-8")
+    assert after == before
+    raw = json.loads(after)
+    assert "bot2" not in raw["syncs"]["gh/new#1"]
+    assert "snapshots" not in raw["syncs"]["gh/new#1"]
+
+
+def test_list_pending_prs_migrates_former_github_key(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(
+        """
+{
+  "version": 1,
+  "deliveries": {},
+  "syncs": {},
+  "pending_prs": {
+    "gh/old#3": {
+      "state_key": "gh/old#3",
+      "github_repo": "gh/old",
+      "github_pr": 3,
+      "head_repo": "fork/x",
+      "head_ref": "feature",
+      "head_sha": "abc",
+      "base_repo": "gh/old",
+      "base_ref": "main",
+      "base_sha": "def",
+      "pr_title": "t",
+      "pr_url": "https://github.com/gh/old/pull/3",
+      "last_action": "opened",
+      "queued_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "2026-01-01T00:00:00+00:00"
+    }
+  }
+}
+""".strip(),
+        encoding="utf-8",
+    )
+    store = JsonFileStateStore(path, mirror_map=_renamed_map())
+    pending = store.list_pending_prs()
+    assert len(pending) == 1
+    assert pending[0].github_repo == "gh/new"
+    assert pending[0].state_key == "gh/new#3"
+    raw = path.read_text(encoding="utf-8")
+    assert "gh/new#3" in raw
+    assert '"gh/old#3"' not in raw
 
 
 def test_uninvolved_sync_is_not_rewritten(tmp_path: Path) -> None:
