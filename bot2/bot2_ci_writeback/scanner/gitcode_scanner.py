@@ -11,6 +11,7 @@ from bot2_ci_writeback.bot1_registry import load_bot1_last_head_sha, load_gitcod
 from bot2_ci_writeback import bot4_registry
 from bot2_ci_writeback.metadata import (
     META_START,
+    canonicalize_meta_github_repo,
     latest_meta_comment_sha,
     mirror_metadata_from_bot4,
     parse_mirror_body,
@@ -475,6 +476,7 @@ class GitCodeScanner:
             meta = mirror_metadata_from_bot4(body, pull=pull)
         if meta is None:
             return None
+        meta = canonicalize_meta_github_repo(meta, self._mirror_map)
 
         number = pull_number(pull)
         if number is None:

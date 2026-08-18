@@ -26,6 +26,23 @@ class MirrorMetadata:
     base_sha: str = ""
 
 
+def canonicalize_meta_github_repo(
+    meta: MirrorMetadata, mirror_map: object
+) -> MirrorMetadata:
+    """Map a former GitHub repo name in MR-body metadata to the current one.
+
+    Metadata blocks are written once and keep the repo name from that moment, so
+    after a rename the body still points at the old repo and GitHub answers 301.
+    """
+    if mirror_map is None:
+        return meta
+    canonical = mirror_map.canonicalize_github(meta.github_repo)  # type: ignore[attr-defined]
+    if canonical == meta.github_repo:
+        return meta
+    log("bot2", f"meta github_repo {meta.github_repo} -> {canonical}")
+    return replace(meta, github_repo=canonical)
+
+
 def pull_head_sha(pull: object) -> str:
     """Return commit SHA at the MR source branch tip when the API provides it."""
     if isinstance(pull, dict):

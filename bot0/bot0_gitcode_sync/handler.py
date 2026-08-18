@@ -470,7 +470,18 @@ class MergeEventHandler:
         event: MergeEvent,
     ) -> GitHubMirrorRef:
         if ref.github_repo:
-            return ref
+            # Metadata blocks keep the repo name from when they were written, so
+            # after a rename the body still points at the old repo (GitHub 301s).
+            canonical = self._config.mirror_map.canonicalize_github(ref.github_repo)
+            if canonical == ref.github_repo:
+                return ref
+            log("bot0", f"meta github_repo {ref.github_repo} -> {canonical}")
+            return GitHubMirrorRef(
+                github_pr=ref.github_pr,
+                github_repo=canonical,
+                github_branch=ref.github_branch,
+                is_bot4=ref.is_bot4,
+            )
         resolved = self._config.resolve_github_repo(event.gitcode_owner, event.gitcode_repo)
         if resolved:
             return GitHubMirrorRef(
