@@ -187,13 +187,15 @@ class PrSyncProcessor:
         workdir = self._config.git_workdir / github_repo.replace("/", "__")
 
         try:
+            # Private forks are often visible only to GITHUB_FORK_TOKEN (PAT),
+            # not the GitHub App installation used for upstream PR APIs.
             ensure_github_fork_repo(
-                self._github,
+                self._github_fork,
                 upstream_repo=github_repo,
                 fork_repo=github_fork_repo,
             )
             verify_fork_belongs_to_upstream(
-                self._github,
+                self._github_fork,
                 upstream_repo=github_repo,
                 fork_repo=github_fork_repo,
             )

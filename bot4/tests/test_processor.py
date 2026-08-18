@@ -251,6 +251,55 @@ def test_processor_uses_list_labels_for_cla(tmp_path: Path, monkeypatch) -> None
     gitcode.pulls.list_labels.assert_called()
 
 
+def test_processor_checks_fork_with_fork_pat_not_app(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Private fork repos must be probed with GITHUB_FORK_TOKEN, not the App."""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _pull()
+    gitcode.pulls.list_labels.return_value = [{"name": "openJiuwen-cla/yes"}]
+    github = MagicMock(name="github-app")
+    github_fork = MagicMock(name="github-fork-pat")
+    github_fork.repo_owner_login.return_value = "openjiuwenai"
+    github_fork.wait_for_branch_sha.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.create_pull_request.return_value = 88
+    github.list_issue_labels.return_value = []
+
+    seen: dict[str, object] = {}
+
+    def _ensure(client, *, upstream_repo: str, fork_repo: str) -> bool:
+        seen["ensure"] = client
+        return False
+
+    def _verify(client, *, upstream_repo: str, fork_repo: str) -> None:
+        seen["verify"] = client
+
+    monkeypatch.setattr("bot4_pr_sync.processor.ensure_github_fork_repo", _ensure)
+    monkeypatch.setattr(
+        "bot4_pr_sync.processor.verify_fork_belongs_to_upstream", _verify
+    )
+
+    class FakeSync:
+        def __init__(self, **kwargs):
+            pass
+
+        def push_gitcode_ref_to_github_branch(self, **kwargs):
+            return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    monkeypatch.setattr("bot4_pr_sync.processor.GitCodeToGitHubSync", FakeSync)
+
+    processor = PrSyncProcessor(
+        config, store, gitcode=gitcode, github=github, github_fork=github_fork
+    )
+    assert processor.process(_event(delivery_id="d-fork-pat")) == "created"
+    assert seen["ensure"] is github_fork
+    assert seen["verify"] is github_fork
+    assert seen["ensure"] is not github
+
+
 def test_processor_creates_github_pr_with_meta_marker_for_bot1_skip(
     tmp_path: Path, monkeypatch
 ) -> None:
