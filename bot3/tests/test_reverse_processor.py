@@ -277,6 +277,52 @@ def test_create_echo_recovery_rejects_metadata_for_a_different_issue_or_target(
     assert gitcode.created == []
 
 
+def test_create_echo_recovery_accepts_former_repo_names(
+    tmp_path: Path,
+) -> None:
+    from shared.config.repo_aliases import build_repo_aliases
+
+    entries = {"gh/new": MirrorTarget("gc", "new")}
+    cfg = Bot3Config(
+        github_app=None,  # type: ignore[arg-type]
+        mirror_map=MirrorMap(
+            entries=entries,
+            aliases=build_repo_aliases(
+                entries=entries,
+                default=None,
+                raw="gh/old=gh/new gc/old=gc/new",
+            ),
+        ),
+        data_dir=tmp_path,
+        state_file=tmp_path / "state.json",
+        host="127.0.0.1",
+        port=8080,
+        webhook_secret="",
+        enable_reopen_sync=True,
+        api_retry_attempts=1,
+        api_timeout_seconds=1,
+    )
+    state = StateStore(tmp_path / "state.json", mirror_map=cfg.mirror_map)
+    gitcode = FakeGitCode()
+    body = format_github_issue_body(
+        body="GitCode body",
+        gitcode_repo="gc/old",
+        gitcode_issue_id="gc-12",
+        gitcode_issue_number=12,
+        gitcode_issue_url="https://gitcode.example/gc/old/issues/12",
+        github_repo="gh/old",
+        github_issue_number=7,
+    )
+    event = opened_event(github_repo="gh/new", body=body)
+    assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(event) == "recovered"
+    mapping = state.get_issue_by_github("gh/new", 7)
+    assert mapping is not None
+    assert mapping.gitcode_repo == "gc/new"
+    assert mapping.github_repo == "gh/new"
+    assert mapping.gitcode_issue_number == 12
+    assert gitcode.created == []
+
+
 def test_identity_metadata_is_rewritten_before_optional_field_enrichment(
     tmp_path: Path, cfg: Bot3Config
 ) -> None:

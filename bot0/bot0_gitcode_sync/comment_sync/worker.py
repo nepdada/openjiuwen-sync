@@ -78,7 +78,9 @@ class CommentSyncWorker:
                 break
 
     def run_once(self) -> int:
-        store = self._store or get_state_store(self._config.state_file)
+        store = self._store or get_state_store(
+            self._config.state_file, mirror_map=self._config.mirror_map
+        )
         prune_bot0_state(store, retention_days=self._config.state_prune_retention_days)
         jobs = store.list_pending_comment_sync_jobs(limit=50)
         if not jobs:

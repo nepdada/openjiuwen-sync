@@ -366,7 +366,10 @@ def run_probe(
             }
 
         meta = snapshot.metadata
-        mapping_ok = meta.github_repo == github_repo and meta.github_pr == github_pr
+        mapping_ok = (
+            config.mirror_map.same_github(meta.github_repo, github_repo)
+            and meta.github_pr == github_pr
+        )
         comments = scanner._list_comments(gitcode_mr)  # noqa: SLF001
         rows = classify_comments(
             comments,

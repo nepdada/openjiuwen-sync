@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from shared.config.mirror_map import MirrorTarget
+from shared.config.mirror_map import MirrorMap, MirrorTarget, optional_same_gitcode, optional_same_github
 from shared.logging.console import log
 
 
@@ -29,6 +29,7 @@ def load_gitcode_pr_numbers(
     quiet: bool = False,
     backport_only: bool = False,
     active_only: bool = False,
+    mirror_map: MirrorMap | None = None,
 ) -> list[int]:
     """Return GitCode MR numbers recorded by Bot 4 for ``target``.
 
@@ -52,7 +53,8 @@ def load_gitcode_pr_numbers(
         if split is None:
             continue
         owner, repo = split
-        if owner != target.gitcode_owner or repo != target.gitcode_repo:
+        item_full = f"{owner}/{repo}"
+        if not optional_same_gitcode(mirror_map, item_full, target.full_name):
             continue
         if backport_only and not bool(item.get("backport_pr")):
             continue
@@ -84,6 +86,7 @@ def find_gitcode_pr_for_github(
     github_repo: str,
     github_pr: int,
     preferred_target: Optional[MirrorTarget] = None,
+    mirror_map: MirrorMap | None = None,
 ) -> Optional[tuple[str, str, int]]:
     """Return ``(gitcode_owner, gitcode_repo, gitcode_mr)`` from Bot 4 state."""
     if not path.is_file():
@@ -103,7 +106,9 @@ def find_gitcode_pr_for_github(
     for item in (raw.get("mappings") or {}).values():
         if not isinstance(item, dict):
             continue
-        if str(item.get("github_repo") or "").strip() != want_repo:
+        if not optional_same_github(
+            mirror_map, str(item.get("github_repo") or "").strip(), want_repo
+        ):
             continue
         try:
             if int(item.get("github_pr")) != want_pr:
@@ -126,9 +131,8 @@ def find_gitcode_pr_for_github(
         return None
     if preferred_target is not None:
         for owner, repo, number in matches:
-            if (
-                owner == preferred_target.gitcode_owner
-                and repo == preferred_target.gitcode_repo
+            if optional_same_gitcode(
+                mirror_map, f"{owner}/{repo}", preferred_target.full_name
             ):
                 return owner, repo, number
     return matches[0]

@@ -251,6 +251,7 @@ class PREventHandler:
             store=self._store,
             bot4_state_file=self._config.bot4_state_file,
             bot0_state_files=self._config.bot0_state_files,
+            mirror_map=self._config.mirror_map,
         )
 
     def _ensure_pr_pair_visibility(
@@ -400,6 +401,7 @@ class PREventHandler:
                 bot3_path,
                 github_repo=event.github_repo,
                 github_issue_number=github_issue,
+                mirror_map=self._config.mirror_map,
             )
             if mapping is None:
                 return None
@@ -606,6 +608,7 @@ class PREventHandler:
                     bot3_path,
                     github_repo=record.github_repo,
                     github_issue_number=issue,
+                    mirror_map=self._config.mirror_map,
                 )
                 if mapping is None:
                     return None
@@ -618,6 +621,7 @@ class PREventHandler:
                     bot3_path,
                     gitcode_repo=preferred_gitcode_repo,
                     gitcode_issue_number=issue,
+                    mirror_map=self._config.mirror_map,
                 )
                 if mapping is None:
                     return None
@@ -760,6 +764,7 @@ class PREventHandler:
                 bot3_path,
                 gitcode_repo=gitcode_repo,
                 gitcode_issue_number=gitcode_issue,
+                mirror_map=self._config.mirror_map,
             )
             if mapping is None:
                 return None

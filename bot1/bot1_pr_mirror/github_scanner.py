@@ -123,7 +123,7 @@ class GitHubPRScanner:
             )
 
         for record in store.list_active_syncs():
-            if record.github_repo != github_repo:
+            if not self._config.mirror_map.same_github(record.github_repo, github_repo):
                 continue
             if record.github_pr in open_numbers:
                 continue

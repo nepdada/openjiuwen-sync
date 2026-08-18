@@ -8,6 +8,8 @@ from typing import Any
 
 from .logutil import log
 
+from shared.config.mirror_map import MirrorMap
+
 from .body_rewrite import BodyRewriter
 from .config import Bot3Config
 from .echo import (
@@ -46,7 +48,13 @@ _reverse_create_locks_guard = threading.Lock()
 _reverse_create_locks: dict[str, threading.Lock] = {}
 
 
-def _reverse_create_lock(github_repo: str, github_issue_number: int) -> threading.Lock:
+def _reverse_create_lock(
+    github_repo: str,
+    github_issue_number: int,
+    mirror_map: MirrorMap | None = None,
+) -> threading.Lock:
+    if mirror_map is not None:
+        github_repo = mirror_map.canonicalize_github(github_repo)
     key = f"{github_repo}#{int(github_issue_number)}"
     with _reverse_create_locks_guard:
         lock = _reverse_create_locks.get(key)
@@ -125,7 +133,9 @@ class ReverseIssueSyncProcessor:
     def _ensure_issue_mapping(
         self, event: GitHubIssueEvent, gitcode_repo: str
     ) -> IssueMapping | None:
-        lock = _reverse_create_lock(event.github_repo, event.github_issue_number)
+        lock = _reverse_create_lock(
+            event.github_repo, event.github_issue_number, self._config.mirror_map
+        )
         with lock:
             mapping = self._state.get_issue_by_github(
                 event.github_repo, event.github_issue_number
@@ -292,7 +302,9 @@ class ReverseIssueSyncProcessor:
                 return self._finish(event, "recovered", "recovered create-echo mapping")
             return self._finish(event, "skipped", "create echo")
 
-        lock = _reverse_create_lock(event.github_repo, event.github_issue_number)
+        lock = _reverse_create_lock(
+            event.github_repo, event.github_issue_number, self._config.mirror_map
+        )
         with lock:
             if self._state.get_issue_by_github(
                 event.github_repo, event.github_issue_number
@@ -486,10 +498,11 @@ class ReverseIssueSyncProcessor:
             or gitcode_number <= 0
         ):
             return False
-        if (
-            github_repo != event.github_repo
-            or github_number != event.github_issue_number
-            or meta_gitcode_repo != gitcode_repo
+        mirror_map = self._config.mirror_map
+        if not (
+            mirror_map.same_github(github_repo, event.github_repo)
+            and github_number == event.github_issue_number
+            and mirror_map.same_gitcode(meta_gitcode_repo, gitcode_repo)
         ):
             log(
                 "bot3",
@@ -503,7 +516,7 @@ class ReverseIssueSyncProcessor:
                 gitcode_repo=meta_gitcode_repo,
                 gitcode_issue_number=gitcode_number,
                 gitcode_issue_id=meta.get("gitcode_issue_id", ""),
-                github_repo=github_repo,
+                github_repo=event.github_repo,
                 github_issue_number=github_number,
             )
         )

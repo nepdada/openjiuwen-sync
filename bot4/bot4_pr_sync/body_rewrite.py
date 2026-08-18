@@ -47,6 +47,7 @@ def rewrite_gitcode_mr_body_for_github(
             bot3_state_file,
             gitcode_repo=repo,
             gitcode_issue_number=number,
+            mirror_map=mirror_map,
         )
         if mapped is None:
             return None
@@ -80,6 +81,7 @@ def rewrite_gitcode_mr_body_for_github(
             bot1_state_file,
             gitcode_repo=repo,
             gitcode_mr=number,
+            mirror_map=mirror_map,
         )
         if mapped is None:
             return None
@@ -96,6 +98,7 @@ def rewrite_gitcode_mr_body_for_github(
             gitcode_repo=repo,
             gitcode_mr=number,
             log_tag="bot4",
+            mirror_map=mirror_map,
         )
         if mapped is None:
             return None

@@ -11,7 +11,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
+
+from shared.logging.console import log
+
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
 
 
 @dataclass
@@ -277,15 +282,20 @@ def _pr_mapping_from_dict(item: dict[str, Any]) -> PrMapping:
 
 
 class StateStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, mirror_map: "MirrorMap | None" = None) -> None:
         self._path = path
         self._lock = threading.RLock()
+        self._mirror_map = mirror_map
         self._state = _Bot4State()
         self._load()
 
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def mirror_map(self) -> "MirrorMap | None":
+        return self._mirror_map
 
     def _load(self) -> None:
         if not self._path.exists():
@@ -346,11 +356,123 @@ class StateStore:
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
+    def _gitcode_lookup_keys(self, gitcode_repo: str, gitcode_mr: int) -> tuple[str, ...]:
+        mm = self._mirror_map
+        if mm is None or not mm.involved_gitcode(gitcode_repo):
+            return (mapping_key(gitcode_repo, gitcode_mr),)
+        return tuple(
+            mapping_key(name, gitcode_mr)
+            for name in mm.lookup_names_gitcode(gitcode_repo)
+        )
+
+    def _rewrite_mapping(self, mapping: PrMapping) -> PrMapping:
+        mm = self._mirror_map
+        if mm is None:
+            return mapping
+        mapping.gitcode_repo = mm.canonicalize_gitcode(mapping.gitcode_repo)
+        mapping.github_repo = mm.canonicalize_github(mapping.github_repo)
+        return mapping
+
+    def _get_mapping_unlocked(
+        self, gitcode_repo: str, gitcode_mr: int, *, persist: bool = True
+    ) -> Optional[PrMapping]:
+        keys = self._gitcode_lookup_keys(gitcode_repo, gitcode_mr)
+        canonical_key = keys[0]
+        found = [key for key in keys if key in self._state.mappings]
+        if not found:
+            return None
+        if canonical_key in self._state.mappings and any(
+            key != canonical_key for key in found
+        ):
+            log(
+                "bot4",
+                f"rename_collision mapping {canonical_key} and {found[0]}; keeping both",
+            )
+            return self._state.mappings[canonical_key]
+        found_key = found[0]
+        mapping = self._state.mappings[found_key]
+        old_gc = mapping.gitcode_repo
+        old_gh = mapping.github_repo
+        self._rewrite_mapping(mapping)
+        new_key = mapping_key(mapping.gitcode_repo, mapping.gitcode_mr)
+        if found_key != new_key:
+            self._state.mappings.pop(found_key, None)
+            log("bot4", f"renamed PR mapping {found_key} -> {new_key}")
+            self._state.mappings[new_key] = mapping
+            if persist:
+                self._write_unlocked()
+        elif mapping.gitcode_repo != old_gc or mapping.github_repo != old_gh:
+            if persist:
+                self._write_unlocked()
+        return mapping
+
+    def canonicalize_all(self, *, dry_run: bool = False) -> dict[str, object]:
+        """Move former-name keys to the current map names. ``dry_run`` does not write."""
+        stats: dict[str, object] = {
+            "moved": 0,
+            "collisions": 0,
+            "unchanged": 0,
+            "dry_run": dry_run,
+        }
+        with self._lock:
+            with self._flock():
+                self._load()
+                seen: set[str] = set()
+                changed = False
+                for key in list(self._state.mappings):
+                    repo, sep, num_s = key.rpartition("#")
+                    if not sep:
+                        stats["unchanged"] = int(stats["unchanged"]) + 1
+                        continue
+                    try:
+                        num = int(num_s)
+                    except ValueError:
+                        stats["unchanged"] = int(stats["unchanged"]) + 1
+                        continue
+                    mm = self._mirror_map
+                    identity = (
+                        mapping_key(mm.canonicalize_gitcode(repo), num)
+                        if mm is not None
+                        else key
+                    )
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    if mm is None or not mm.involved_gitcode(repo):
+                        stats["unchanged"] = int(stats["unchanged"]) + 1
+                        continue
+                    keys = self._gitcode_lookup_keys(repo, num)
+                    canonical_key = keys[0]
+                    found = [item for item in keys if item in self._state.mappings]
+                    if canonical_key in self._state.mappings and any(
+                        item != canonical_key for item in found
+                    ):
+                        log(
+                            "bot4",
+                            f"rename_collision mapping {canonical_key} and {found[0]}; "
+                            "keeping both",
+                        )
+                        stats["collisions"] = int(stats["collisions"]) + 1
+                        continue
+                    before = set(self._state.mappings)
+                    self._get_mapping_unlocked(repo, num, persist=False)
+                    after = set(self._state.mappings)
+                    if before != after:
+                        stats["moved"] = int(stats["moved"]) + 1
+                        changed = True
+                    else:
+                        stats["unchanged"] = int(stats["unchanged"]) + 1
+                if changed and not dry_run:
+                    self._write_unlocked()
+                elif dry_run and changed:
+                    self._load()
+        return stats
+
     def get_mapping(self, gitcode_repo: str, gitcode_mr: int) -> Optional[PrMapping]:
         with self._lock:
             with self._flock():
                 self._load()
-                return self._state.mappings.get(mapping_key(gitcode_repo, gitcode_mr))
+                return self._get_mapping_unlocked(gitcode_repo, gitcode_mr)
 
     def iter_mappings(self) -> list[PrMapping]:
         """Return a snapshot copy of all known mappings, reloaded from disk."""
@@ -367,10 +489,16 @@ class StateStore:
         with self._lock:
             with self._flock():
                 self._load()
+                self._rewrite_mapping(mapping)
                 key = mapping_key(mapping.gitcode_repo, mapping.gitcode_mr)
                 mapping.updated_at = mapping.updated_at or _utc_now()
                 if not (mapping.status or "").strip():
                     mapping.status = "active"
+                for old_key in self._gitcode_lookup_keys(
+                    mapping.gitcode_repo, mapping.gitcode_mr
+                ):
+                    if old_key != key:
+                        self._state.mappings.pop(old_key, None)
                 self._state.mappings[key] = mapping
                 self._write_unlocked()
                 return mapping
@@ -383,10 +511,10 @@ class StateStore:
         with self._lock:
             with self._flock():
                 self._load()
-                key = mapping_key(gitcode_repo, gitcode_mr)
-                mapping = self._state.mappings.get(key)
+                mapping = self._get_mapping_unlocked(gitcode_repo, gitcode_mr)
                 if mapping is None:
                     return False
+                key = mapping_key(mapping.gitcode_repo, mapping.gitcode_mr)
                 if mapping.status == "merged":
                     if not mapping.merged_at:
                         mapping.merged_at = mapping.updated_at or _utc_now()

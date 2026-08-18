@@ -56,7 +56,7 @@ class PendingMirrorPoller:
         self._config = config
         self._github_scan = github_scan
         self._store_factory = store_factory or (
-            lambda: JsonFileStateStore(config.state_file)
+            lambda: JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
         )
         self._handler_factory = handler_factory or (
             lambda: PREventHandler(config, self._store_factory())

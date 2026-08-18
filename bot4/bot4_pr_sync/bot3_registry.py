@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 
+from shared.config.mirror_map import optional_same_gitcode, optional_same_github
 from shared.logging.console import log
+
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,7 @@ def lookup_gitcode_issue_by_github(
     *,
     github_repo: str,
     github_issue_number: int,
+    mirror_map: "MirrorMap | None" = None,
 ) -> Optional[Bot3IssueMapping]:
     """Return the Bot3 mapping for ``github_repo#github_issue_number``, if present."""
     loaded = _load_bot3_issues(path)
@@ -85,13 +90,20 @@ def lookup_gitcode_issue_by_github(
     index = raw.get("github_issue_index") or {}
     primary_key = None
     if isinstance(index, dict):
-        primary_key = index.get(_github_issue_index_key(want_repo, want_issue))
+        names = (want_repo,)
+        if mirror_map is not None and mirror_map.involved_github(want_repo):
+            names = mirror_map.lookup_names_github(want_repo)
+        for name in names:
+            primary_key = index.get(_github_issue_index_key(name, want_issue))
+            if primary_key:
+                break
 
     if not primary_key:
         for key, item in issues.items():
             if not isinstance(item, dict):
                 continue
-            if str(item.get("github_repo") or "").strip() != want_repo:
+            stored = str(item.get("github_repo") or "").strip()
+            if not optional_same_github(mirror_map, stored, want_repo):
                 continue
             try:
                 if int(item.get("github_issue_number")) != want_issue:
@@ -114,6 +126,7 @@ def lookup_github_issue_by_gitcode(
     *,
     gitcode_repo: str,
     gitcode_issue_number: int,
+    mirror_map: "MirrorMap | None" = None,
 ) -> Optional[Bot3IssueMapping]:
     """Return the Bot3 mapping for ``gitcode_repo#gitcode_issue_number``, if present."""
     loaded = _load_bot3_issues(path)
@@ -129,15 +142,23 @@ def lookup_github_issue_by_gitcode(
         return None
 
     issues = loaded["issues"]
-    primary_key = _gitcode_issue_key(want_repo, want_issue)
-    item = issues.get(primary_key)
+    names = (want_repo,)
+    if mirror_map is not None and mirror_map.involved_gitcode(want_repo):
+        names = mirror_map.lookup_names_gitcode(want_repo)
+    item = None
+    for name in names:
+        candidate = issues.get(_gitcode_issue_key(name, want_issue))
+        if isinstance(candidate, dict):
+            item = candidate
+            break
 
     if not isinstance(item, dict):
         item = None
         for _key, candidate in issues.items():
             if not isinstance(candidate, dict):
                 continue
-            if str(candidate.get("gitcode_repo") or "").strip() != want_repo:
+            stored = str(candidate.get("gitcode_repo") or "").strip()
+            if not optional_same_gitcode(mirror_map, stored, want_repo):
                 continue
             try:
                 if int(candidate.get("gitcode_issue_number")) != want_issue:

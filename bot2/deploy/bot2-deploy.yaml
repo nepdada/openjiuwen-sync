@@ -1,6 +1,7 @@
 # Bot 2: GitCode CI results → GitHub PR writeback (webhook serve + reconcile).
 # GitHub auth: GitHub App Secret `bot2-studio-github-app` (shared with studio).
 # Webhook secrets: shared Secret `bot2-webhook` (same as studio).
+# Branch fork tip/cleanup: Secret `bot1-gitcode-branch-token` (same PAT as Bot1).
 # Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 1 / Bot 3 Tide).
 #
 #   export BOT2_IMAGE=your-registry/bot2-ci-writeback:TAG
@@ -55,6 +56,8 @@ spec:
               value: /data/bot4/bot4-pr-state.json
             - name: GITCODE_TOKEN_FILE
               value: /secrets/gitcode-token/token
+            - name: GITCODE_BRANCH_TOKEN_FILE
+              value: /secrets/gitcode-branch-token/token
             # GitHub App (reuse studio Secret; files under /opt/prowx-secrets
             # bot2-studio-github-app-id / -installation-id feed this Secret)
             - name: GITHUB_APP_ID
@@ -116,6 +119,9 @@ spec:
             - name: gitcode-token
               mountPath: /secrets/gitcode-token
               readOnly: true
+            - name: gitcode-branch-token
+              mountPath: /secrets/gitcode-branch-token
+              readOnly: true
           livenessProbe:
             httpGet:
               path: /health
@@ -157,6 +163,10 @@ spec:
         - name: gitcode-token
           secret:
             secretName: gitcode-token
+        - name: gitcode-branch-token
+          secret:
+            secretName: bot1-gitcode-branch-token
+            optional: true
 ---
 apiVersion: v1
 kind: Service

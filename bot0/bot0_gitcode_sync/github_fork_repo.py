@@ -16,6 +16,9 @@ def ensure_github_fork_repo(
 ) -> bool:
     """Ensure ``fork_repo`` exists; fork from ``upstream_repo`` when missing.
 
+    Call with the fork PAT client (``GITHUB_FORK_TOKEN``). Private forks under
+    the fork owner are often invisible to the upstream GitHub App token.
+
     Returns True when a new fork was created.
     """
     if client.repo_exists(fork_repo):

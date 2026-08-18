@@ -158,7 +158,7 @@ class PrSyncProcessor:
             head_sha
             and cached
             and cached.github_pr > 0
-            and cached.github_repo == github_repo
+            and self._config.mirror_map.same_github(cached.github_repo, github_repo)
             and cached.head_sha == head_sha
             and existing_meta
             and existing_meta.github_pr == cached.github_pr
@@ -187,13 +187,15 @@ class PrSyncProcessor:
         workdir = self._config.git_workdir / github_repo.replace("/", "__")
 
         try:
+            # Private forks are often visible only to GITHUB_FORK_TOKEN (PAT),
+            # not the GitHub App installation used for upstream PR APIs.
             ensure_github_fork_repo(
-                self._github,
+                self._github_fork,
                 upstream_repo=github_repo,
                 fork_repo=github_fork_repo,
             )
             verify_fork_belongs_to_upstream(
-                self._github,
+                self._github_fork,
                 upstream_repo=github_repo,
                 fork_repo=github_fork_repo,
             )
@@ -476,7 +478,10 @@ class PrSyncProcessor:
         if (
             cached
             and cached.github_pr > 0
-            and (not cached.github_repo or cached.github_repo == github_repo)
+            and (
+                not cached.github_repo
+                or self._config.mirror_map.same_github(cached.github_repo, github_repo)
+            )
         ):
             fork_repo = cached.github_fork_repo or self._config.resolve_github_fork_repo(
                 github_repo
@@ -504,7 +509,7 @@ class PrSyncProcessor:
         meta = parse_bot4_meta(body)
         if meta is None:
             return None
-        if meta.github_repo.lower() != github_repo.lower():
+        if not self._config.mirror_map.same_github(meta.github_repo, github_repo):
             log(
                 "bot4",
                 f"cleanup meta github_repo mismatch {event.state_key}: "
@@ -633,11 +638,17 @@ class PrSyncProcessor:
     ) -> Optional[int]:
         candidates: list[int] = []
         cached = self._store.get_mapping(event.gitcode_repo_full, mr.merge_request_id)
-        if cached and cached.github_pr > 0 and cached.github_repo == github_repo:
+        if cached and cached.github_pr > 0 and self._config.mirror_map.same_github(
+            cached.github_repo, github_repo
+        ):
             candidates.append(cached.github_pr)
 
         meta = parse_bot4_meta(mr.description)
-        if meta and meta.github_repo == github_repo and meta.github_pr > 0:
+        if (
+            meta
+            and self._config.mirror_map.same_github(meta.github_repo, github_repo)
+            and meta.github_pr > 0
+        ):
             if meta.github_pr not in candidates:
                 candidates.append(meta.github_pr)
 

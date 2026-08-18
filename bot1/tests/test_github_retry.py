@@ -83,6 +83,30 @@ def test_github_token_for_repo_spreads_across_pool(tmp_path: Path) -> None:
     assert github_token_for_repo(config_many, "acme/repo-3") == "gh-primary"
 
 
+def test_github_token_for_repo_uses_canonical_alias(tmp_path: Path) -> None:
+    from shared.config.repo_aliases import build_repo_aliases
+
+    entries = {
+        "acme/new": MirrorTarget(gitcode_owner="gc-org", gitcode_repo="demo"),
+        "acme/other": MirrorTarget(gitcode_owner="gc-org", gitcode_repo="other"),
+    }
+    config = _config(
+        tmp_path,
+        github_poll_tokens=("gh-poll-a", "gh-poll-b"),
+        mirror_map=MirrorMap(
+            entries=entries,
+            aliases=build_repo_aliases(
+                entries=entries,
+                default=None,
+                raw="acme/old=acme/new",
+            ),
+        ),
+    )
+    assert github_token_for_repo(config, "acme/old") == github_token_for_repo(
+        config, "acme/new"
+    )
+
+
 def test_github_tokens_for_repo_puts_preferred_first(tmp_path: Path) -> None:
     config = _config(tmp_path, github_poll_tokens=("gh-poll-a", "gh-poll-b"))
     ordered = github_tokens_for_repo(config, "acme/demo")

@@ -21,6 +21,7 @@ from bot3_issue_sync.metadata import (
 from bot3_issue_sync.processor import IssueSyncProcessor
 from bot3_issue_sync.state import IssueMapping, StateStore
 from shared.config.mirror_map import MirrorMap, MirrorTarget
+from shared.config.repo_aliases import build_repo_aliases
 
 
 class FakeGH:
@@ -709,6 +710,57 @@ def test_recovery_does_not_match_issue_url_prefix(
     assert processor.process(event) == "created"
     assert fake_gh.created != []
     assert fake_gh.updated[0][1] == 1
+
+
+def test_recovery_matches_former_gitcode_repo_without_url_equality(
+    tmp_path: Path, fake_gh: FakeGH
+) -> None:
+    entries = {"gh/new": MirrorTarget("gc", "new")}
+    cfg = Bot3Config(
+        github_app=None,  # type: ignore[arg-type]
+        mirror_map=MirrorMap(
+            entries=entries,
+            aliases=build_repo_aliases(
+                entries=entries,
+                default=None,
+                raw="gh/old=gh/new gc/old=gc/new",
+            ),
+        ),
+        data_dir=tmp_path,
+        state_file=tmp_path / "state.json",
+        host="127.0.0.1",
+        port=8080,
+        webhook_secret="",
+        enable_reopen_sync=True,
+        api_retry_attempts=1,
+        api_timeout_seconds=1,
+    )
+    event = opened_event(
+        gitcode_repo="gc/new",
+        html_url="https://gitcode.example/gc/new/issues/7",
+    )
+    fake_gh.issues = [
+        {
+            "number": 42,
+            "body": format_github_issue_body(
+                body=event.body,
+                gitcode_repo="gc/old",
+                gitcode_issue_id=event.gitcode_issue_id,
+                gitcode_issue_number=event.gitcode_issue_number,
+                gitcode_issue_url="https://gitcode.example/gc/old/issues/7",
+                github_repo="gh/new",
+                github_issue_number=42,
+            ),
+        }
+    ]
+    state = StateStore(tmp_path / "state.json", mirror_map=cfg.mirror_map)
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+
+    assert processor.process(event) == "updated"
+    assert fake_gh.created == []
+    mapping = state.get_issue("gc/new", 7)
+    assert mapping is not None
+    assert mapping.github_issue_number == 42
 
 
 def test_reopen_when_enabled(

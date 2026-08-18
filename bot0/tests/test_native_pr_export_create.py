@@ -89,6 +89,77 @@ def _native_pull() -> SimpleNamespace:
     )
 
 
+def test_exporter_probes_fork_with_fork_pat_not_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Private forks must be probed with GITHUB_FORK_TOKEN, not the App client."""
+    from dataclasses import replace
+
+    payload = json.loads((FIXTURES / "merge_request_merged.json").read_text(encoding="utf-8"))
+    payload["object_attributes"]["iid"] = 55
+    event = parse_merge_event(payload)
+    assert event is not None
+
+    config = replace(
+        _config(tmp_path),
+        github_token="app-or-pat",
+        github_fork_token="fork-pat",
+        github_fork_token_configured=True,
+    )
+    store = StateStore(config.state_file)
+    gitcode = MagicMock()
+    gitcode.pulls.get.return_value = _native_pull()
+    github = MagicMock(spec=GitHubSyncClient, name="github-app")
+    github.branch_exists.return_value = True
+    github.find_pull_request_by_head.return_value = None
+    github.commits_ahead.return_value = 1
+    github.create_pull_request.return_value = 88
+    github.merge_pull_request_single_method.return_value = "merge"
+    github.is_pr_merged.return_value = False
+    github.is_pr_open.return_value = True
+    github.create_pr_comment.return_value = 1
+    github.add_labels.return_value = ["merged"]
+
+    fork_client = MagicMock(spec=GitHubSyncClient, name="github-fork-pat")
+    fork_client.repo_owner_login.return_value = "openjiuwenai"
+    fork_client.get_branch_sha.return_value = "a3977a061293990bb059aeecae7c2a5f0d87182b"
+
+    seen: dict[str, object] = {}
+
+    def _ensure(client, *, upstream_repo: str, fork_repo: str) -> bool:
+        seen["ensure"] = client
+        return False
+
+    def _verify(client, *, upstream_repo: str, fork_repo: str) -> None:
+        seen["verify"] = client
+
+    exporter = NativePrExporter(config, store, gitcode=gitcode, github=github)
+    monkeypatch.setattr(exporter, "_github_fork_client", lambda: fork_client)
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.native_pr_exporter.ensure_github_fork_repo", _ensure
+    )
+    monkeypatch.setattr(
+        "bot0_gitcode_sync.native_pr_exporter.verify_fork_belongs_to_upstream", _verify
+    )
+    monkeypatch.setattr(exporter, "_push_export_branch", MagicMock())
+
+    result = exporter.export(
+        event,
+        github_repo="openJiuwen-ai/test-sync",
+        workdir=tmp_path / "git",
+        target=MirrorTarget(gitcode_owner="openJiuwen", gitcode_repo="test-sync"),
+    )
+
+    assert result.github_pr_number == 88
+    assert seen["ensure"] is fork_client
+    assert seen["verify"] is fork_client
+    assert seen["ensure"] is not github
+    fork_client.get_branch_sha.assert_called()
+    fork_client.repo_owner_login.assert_called()
+    github.get_branch_sha.assert_not_called()
+    github.repo_owner_login.assert_not_called()
+
+
 def test_exporter_reuses_existing_pr_on_duplicate_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = json.loads((FIXTURES / "merge_request_merged.json").read_text(encoding="utf-8"))
     payload["object_attributes"]["iid"] = 42

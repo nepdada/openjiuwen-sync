@@ -10,6 +10,8 @@ import httpx
 
 from .logutil import log
 
+from shared.config.mirror_map import MirrorMap
+
 from .body_rewrite import BodyRewriter
 from .config import Bot3Config
 from .echo import (
@@ -48,7 +50,13 @@ _issue_create_locks: dict[str, threading.Lock] = {}
 _issue_create_locks_guard = threading.Lock()
 
 
-def _issue_create_lock(gitcode_repo: str, gitcode_issue_number: int) -> threading.Lock:
+def _issue_create_lock(
+    gitcode_repo: str,
+    gitcode_issue_number: int,
+    mirror_map: MirrorMap | None = None,
+) -> threading.Lock:
+    if mirror_map is not None:
+        gitcode_repo = mirror_map.canonicalize_gitcode(gitcode_repo)
     key = issue_key(gitcode_repo, gitcode_issue_number)
     with _issue_create_locks_guard:
         lock = _issue_create_locks.get(key)
@@ -64,12 +72,21 @@ def find_github_issue_by_meta(
     gitcode_repo: str,
     issue_number: int,
     issue_url: str,
+    mirror_map: MirrorMap | None = None,
 ) -> int | None:
     """Find a mirrored issue by its hidden metadata or source URL."""
     github_issue_number, _ = _find_github_issue_match(
-        client, github_repo, gitcode_repo, issue_number, issue_url
+        client, github_repo, gitcode_repo, issue_number, issue_url, mirror_map
     )
     return github_issue_number
+
+
+def _same_gitcode(
+    mirror_map: MirrorMap | None, left: str, right: str
+) -> bool:
+    if mirror_map is None:
+        return left == right
+    return mirror_map.same_gitcode(left, right)
 
 
 def _find_github_issue_match(
@@ -78,6 +95,7 @@ def _find_github_issue_match(
     gitcode_repo: str,
     issue_number: int,
     issue_url: str,
+    mirror_map: MirrorMap | None = None,
 ) -> tuple[int | None, bool]:
     """Return a unique recovery match and whether multiple matches were found."""
     matches: set[int] = set()
@@ -96,9 +114,8 @@ def _find_github_issue_match(
         except (TypeError, ValueError):
             metadata = None
         if metadata and (
-            metadata.get("gitcode_repo") == gitcode_repo
+            _same_gitcode(mirror_map, metadata.get("gitcode_repo") or "", gitcode_repo)
             and metadata.get("gitcode_issue_number") == str(issue_number)
-            and metadata.get("gitcode_issue_url") == issue_url
         ):
             matches.add(number)
         elif _body_contains_source_url(body, issue_url):
@@ -116,6 +133,7 @@ def _find_github_comment_match(
     gitcode_issue_number: int,
     gitcode_comment_id: str,
     comment_url: str,
+    mirror_map: MirrorMap | None = None,
 ) -> tuple[int | None, bool]:
     """Return a unique mirrored comment match below one GitHub issue."""
     matches: set[int] = set()
@@ -138,10 +156,9 @@ def _find_github_comment_match(
         except (TypeError, ValueError):
             metadata = None
         if metadata and (
-            metadata.get("gitcode_repo") == gitcode_repo
+            _same_gitcode(mirror_map, metadata.get("gitcode_repo") or "", gitcode_repo)
             and metadata.get("gitcode_issue_number") == str(gitcode_issue_number)
             and metadata.get("gitcode_comment_id") == gitcode_comment_id
-            and metadata.get("gitcode_comment_url") == comment_url
         ):
             matches.add(comment_id)
         elif _body_contains_source_url(body, comment_url):
@@ -515,6 +532,7 @@ class IssueSyncProcessor:
             event.gitcode_issue_number,
             event.gitcode_comment_id,
             event.comment_html_url,
+            self._config.mirror_map,
         )
         if github_comment_id is None:
             return None, ambiguous_recovery
@@ -642,6 +660,7 @@ class IssueSyncProcessor:
             event.gitcode_repo,
             event.gitcode_issue_number,
             event.html_url,
+            self._config.mirror_map,
         )
         if issue_number is None:
             return None, False, ambiguous_recovery
@@ -875,7 +894,11 @@ class IssueSyncProcessor:
                 f"issue_type={event.issue_type!r} "
                 f"security_hole={event.security_hole!r}"
             )
-        lock = _issue_create_lock(event.gitcode_repo, event.gitcode_issue_number)
+        lock = _issue_create_lock(
+            event.gitcode_repo,
+            event.gitcode_issue_number,
+            self._config.mirror_map,
+        )
         with lock:
             mapping, _, ambiguous_recovery = self._get_or_recover(event, github_repo)
             if ambiguous_recovery:
@@ -1059,6 +1082,7 @@ class IssueSyncProcessor:
                 event.gitcode_issue_number,
                 comment_id,
                 comment_url,
+                self._config.mirror_map,
             )
             if ambiguous:
                 continue

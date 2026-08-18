@@ -10,10 +10,14 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, Optional, TYPE_CHECKING
 
+from shared.logging.console import log
 from shared.state_lock import exclusive_file_lock
 from shared.utils.sha import normalize_sha
+
+if TYPE_CHECKING:
+    from shared.config.mirror_map import MirrorMap
 
 COMMENT_SYNC_STATUS_PENDING = "pending"
 COMMENT_SYNC_STATUS_PARTIAL = "partial"
@@ -31,7 +35,9 @@ _shared_stores: dict[str, "StateStore"] = {}
 _shared_stores_guard = threading.Lock()
 
 
-def get_state_store(path: Path) -> "StateStore":
+def get_state_store(
+    path: Path, *, mirror_map: "MirrorMap | None" = None
+) -> "StateStore":
     """Return a process-wide shared ``StateStore`` for ``path``.
 
     Serve/poll handlers and the comment worker should use this so concurrent
@@ -43,8 +49,10 @@ def get_state_store(path: Path) -> "StateStore":
     with _shared_stores_guard:
         store = _shared_stores.get(key)
         if store is None:
-            store = StateStore(path)
+            store = StateStore(path, mirror_map=mirror_map)
             _shared_stores[key] = store
+        elif mirror_map is not None and store._mirror_map is None:
+            store._mirror_map = mirror_map
         return store
 
 
@@ -139,8 +147,9 @@ def _is_older_than(value: Optional[str], cutoff: datetime) -> bool:
 
 
 class StateStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, mirror_map: "MirrorMap | None" = None) -> None:
         self._path = path
+        self._mirror_map = mirror_map
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._exclusive():
             self._state = self._load_unlocked()
@@ -213,6 +222,80 @@ class StateStore:
         """
         return
 
+    def canonicalize_all(self, *, dry_run: bool = False) -> dict[str, object]:
+        """Move former-name keys to the current map names. ``dry_run`` does not write."""
+        stats: dict[str, object] = {
+            "moved": 0,
+            "collisions": 0,
+            "unchanged": 0,
+            "dry_run": dry_run,
+        }
+        with self._exclusive():
+            self._reload_unlocked()
+            changed = False
+            changed |= self._canonicalize_alias_table(
+                self._state.processed,
+                rewrite=self._rewrite_sync_record,
+                label="processed",
+                stats=stats,
+            )
+            changed |= self._canonicalize_alias_table(
+                self._state.native_exports,
+                rewrite=self._rewrite_native_export,
+                label="native_export",
+                stats=stats,
+            )
+            changed |= self._canonicalize_alias_table(
+                self._state.comment_sync_jobs,
+                rewrite=self._rewrite_comment_job,
+                label="comment_job",
+                stats=stats,
+            )
+            if changed and not dry_run:
+                self._write_unlocked()
+        return stats
+
+    def _canonicalize_alias_table(
+        self,
+        mapping: dict,
+        *,
+        rewrite,
+        label: str,
+        stats: dict[str, object],
+    ) -> bool:
+        changed = False
+        seen: set[str] = set()
+        for key in list(mapping):
+            aliases = self._alias_keys(key)
+            canonical = aliases[0]
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            if aliases == (key,):
+                stats["unchanged"] = int(stats["unchanged"]) + 1
+                continue
+            found = [item for item in aliases if item in mapping]
+            if canonical in mapping and any(item != canonical for item in found):
+                log(
+                    "bot0",
+                    f"rename_collision {label} {canonical} and {found[0]}; "
+                    "keeping both",
+                )
+                stats["collisions"] = int(stats["collisions"]) + 1
+                continue
+            migrated, did = self._migrate_mapping_key(
+                mapping,
+                key,
+                rewrite=rewrite,
+                label=label,
+            )
+            if did:
+                stats["moved"] = int(stats["moved"]) + 1
+                changed = True
+            else:
+                stats["unchanged"] = int(stats["unchanged"]) + 1
+        return changed
+
     @staticmethod
     def dedup_key(*, repo: str, mr_id: int, merge_sha: str) -> str:
         return f"{repo}:{mr_id}:{merge_sha}"
@@ -221,6 +304,81 @@ class StateStore:
     def comment_sync_job_key(*, gitcode_repo: str, gitcode_mr: int, merge_sha: str) -> str:
         return f"{gitcode_repo}:{gitcode_mr}:{normalize_sha(merge_sha)}"
 
+    def _alias_keys(self, key: str) -> tuple[str, ...]:
+        rest, sep, sha = key.rpartition(":")
+        if not sep:
+            return (key,)
+        repo, sep2, mr = rest.rpartition(":")
+        if not sep2 or "/" not in repo or ":" in repo:
+            return (key,)
+        try:
+            int(mr)
+        except ValueError:
+            return (key,)
+        mm = self._mirror_map
+        if mm is None or not mm.involved_gitcode(repo):
+            return (key,)
+        return tuple(f"{name}:{mr}:{sha}" for name in mm.lookup_names_gitcode(repo))
+
+    def _canonical_gitcode(self, repo: str) -> str:
+        mm = self._mirror_map
+        if mm is None:
+            return repo
+        return mm.canonicalize_gitcode(repo)
+
+    def _canonical_github(self, repo: str) -> str:
+        mm = self._mirror_map
+        if mm is None:
+            return repo
+        return mm.canonicalize_github(repo)
+
+    def _migrate_mapping_key(
+        self,
+        mapping: dict,
+        key: str,
+        *,
+        rewrite,
+        label: str,
+    ) -> tuple[str | None, bool]:
+        keys = self._alias_keys(key)
+        canonical_key = keys[0]
+        found = [item for item in keys if item in mapping]
+        if not found:
+            return None, False
+        if canonical_key in mapping and any(item != canonical_key for item in found):
+            log(
+                "bot0",
+                f"rename_collision {label} {canonical_key} and {found[0]}; keeping both",
+            )
+            return canonical_key, False
+        found_key = found[0]
+        record = mapping[found_key]
+        rewrite(record)
+        if found_key != canonical_key:
+            mapping.pop(found_key, None)
+            log("bot0", f"renamed {label} {found_key} -> {canonical_key}")
+            mapping[canonical_key] = record
+            return canonical_key, True
+        mapping[canonical_key] = record
+        return canonical_key, False
+
+    def _rewrite_sync_record(self, record: SyncRecord) -> None:
+        record.repo = self._canonical_gitcode(record.repo)
+        record.github_repo = self._canonical_github(record.github_repo)
+
+    def _rewrite_native_export(self, record: NativeExportRecord) -> None:
+        record.gitcode_repo = self._canonical_gitcode(record.gitcode_repo)
+        record.github_repo = self._canonical_github(record.github_repo)
+
+    def _rewrite_comment_job(self, record: CommentSyncJob) -> None:
+        record.gitcode_repo = self._canonical_gitcode(record.gitcode_repo)
+        record.github_repo = self._canonical_github(record.github_repo)
+        record.job_key = self.comment_sync_job_key(
+            gitcode_repo=record.gitcode_repo,
+            gitcode_mr=record.gitcode_mr,
+            merge_sha=record.merge_sha,
+        )
+
     @staticmethod
     def _now_iso() -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -228,44 +386,95 @@ class StateStore:
     def is_processed(self, key: str) -> bool:
         with self._exclusive():
             self._reload_unlocked()
-            return key in self._state.processed
+            migrated, changed = self._migrate_mapping_key(
+                self._state.processed,
+                key,
+                rewrite=self._rewrite_sync_record,
+                label="processed",
+            )
+            if changed:
+                self._write_unlocked()
+            return migrated is not None
 
     def get_record(self, key: str) -> Optional[SyncRecord]:
         with self._exclusive():
             self._reload_unlocked()
-            return self._state.processed.get(key)
+            migrated, changed = self._migrate_mapping_key(
+                self._state.processed,
+                key,
+                rewrite=self._rewrite_sync_record,
+                label="processed",
+            )
+            if changed:
+                self._write_unlocked()
+            if migrated is None:
+                return None
+            return self._state.processed.get(migrated)
 
     def mark_processed(self, key: str, record: SyncRecord) -> None:
         with self._exclusive():
             self._reload_unlocked()
-            self._state.processed[key] = record
+            self._rewrite_sync_record(record)
+            canonical = self._alias_keys(key)[0]
+            for alias in self._alias_keys(canonical):
+                if alias != canonical:
+                    self._state.processed.pop(alias, None)
+            self._state.processed[canonical] = record
             self._write_unlocked()
 
     def clear_processed(self, key: str) -> bool:
         """Remove one idempotency key if present. Returns True when removed."""
         with self._exclusive():
             self._reload_unlocked()
-            if key not in self._state.processed:
-                return False
-            del self._state.processed[key]
-            self._write_unlocked()
-            return True
+            removed = False
+            for alias in self._alias_keys(key):
+                if alias in self._state.processed:
+                    del self._state.processed[alias]
+                    removed = True
+            if removed:
+                self._write_unlocked()
+            return removed
 
     def get_native_export(self, key: str) -> Optional[NativeExportRecord]:
         with self._exclusive():
             self._reload_unlocked()
-            return self._state.native_exports.get(key)
+            migrated, changed = self._migrate_mapping_key(
+                self._state.native_exports,
+                key,
+                rewrite=self._rewrite_native_export,
+                label="native_export",
+            )
+            if changed:
+                self._write_unlocked()
+            if migrated is None:
+                return None
+            return self._state.native_exports.get(migrated)
 
     def mark_native_export(self, key: str, record: NativeExportRecord) -> None:
         with self._exclusive():
             self._reload_unlocked()
-            self._state.native_exports[key] = record
+            self._rewrite_native_export(record)
+            canonical = self._alias_keys(key)[0]
+            for alias in self._alias_keys(canonical):
+                if alias != canonical:
+                    self._state.native_exports.pop(alias, None)
+            self._state.native_exports[canonical] = record
             self._write_unlocked()
 
     def get_native_export_synced_comments(self, key: str) -> dict[str, str]:
         with self._exclusive():
             self._reload_unlocked()
-            record = self._state.native_exports.get(key)
+            migrated, changed = self._migrate_mapping_key(
+                self._state.native_exports,
+                key,
+                rewrite=self._rewrite_native_export,
+                label="native_export",
+            )
+            if changed:
+                self._write_unlocked()
+            if migrated is None:
+                return {}
+            record = self._state.native_exports.get(migrated)
             if record is None:
                 return {}
             return dict(record.synced_comments)
@@ -273,7 +482,17 @@ class StateStore:
     def is_native_export_review_comment(self, key: str, gitcode_comment_id: str) -> bool:
         with self._exclusive():
             self._reload_unlocked()
-            record = self._state.native_exports.get(key)
+            migrated, changed = self._migrate_mapping_key(
+                self._state.native_exports,
+                key,
+                rewrite=self._rewrite_native_export,
+                label="native_export",
+            )
+            if changed:
+                self._write_unlocked()
+            if migrated is None:
+                return False
+            record = self._state.native_exports.get(migrated)
             if record is None:
                 return False
             return gitcode_comment_id in record.review_comment_ids
@@ -288,7 +507,15 @@ class StateStore:
     ) -> None:
         with self._exclusive():
             self._reload_unlocked()
-            record = self._state.native_exports.get(key)
+            migrated, changed = self._migrate_mapping_key(
+                self._state.native_exports,
+                key,
+                rewrite=self._rewrite_native_export,
+                label="native_export",
+            )
+            if migrated is None:
+                return
+            record = self._state.native_exports.get(migrated)
             if record is None:
                 return
             record.synced_comments[gitcode_comment_id] = str(github_comment_id)
@@ -299,7 +526,17 @@ class StateStore:
     def get_comment_sync_job(self, job_key: str) -> Optional[CommentSyncJob]:
         with self._exclusive():
             self._reload_unlocked()
-            return self._state.comment_sync_jobs.get(job_key)
+            migrated, changed = self._migrate_mapping_key(
+                self._state.comment_sync_jobs,
+                job_key,
+                rewrite=self._rewrite_comment_job,
+                label="comment_sync_job",
+            )
+            if changed:
+                self._write_unlocked()
+            if migrated is None:
+                return None
+            return self._state.comment_sync_jobs.get(migrated)
 
     def upsert_comment_sync_job(
         self,
@@ -312,8 +549,18 @@ class StateStore:
         github_pr: int,
     ) -> CommentSyncJob:
         now = self._now_iso()
+        gitcode_repo = self._canonical_gitcode(gitcode_repo)
+        github_repo = self._canonical_github(github_repo)
+        job_key = self.comment_sync_job_key(
+            gitcode_repo=gitcode_repo,
+            gitcode_mr=gitcode_mr,
+            merge_sha=merge_sha,
+        )
         with self._exclusive():
             self._reload_unlocked()
+            for alias in self._alias_keys(job_key):
+                if alias != job_key:
+                    self._state.comment_sync_jobs.pop(alias, None)
             existing = self._state.comment_sync_jobs.get(job_key)
             if existing is None:
                 job = CommentSyncJob(

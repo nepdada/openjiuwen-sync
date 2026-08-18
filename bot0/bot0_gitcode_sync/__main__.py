@@ -20,7 +20,9 @@ from shared.logging.console import log
 
 
 def _handler_factory(config: Bot0Config, store: StateStore | None = None) -> MergeEventHandler:
-    return MergeEventHandler(config, store or get_state_store(config.state_file))
+    return MergeEventHandler(
+        config, store or get_state_store(config.state_file, mirror_map=config.mirror_map)
+    )
 
 
 def _log_startup_config(config: Bot0Config) -> None:
@@ -46,7 +48,7 @@ def _log_startup_config(config: Bot0Config) -> None:
 def cmd_serve(args: argparse.Namespace) -> int:
     config = load_config()
     _log_startup_config(config)
-    store = get_state_store(config.state_file)
+    store = get_state_store(config.state_file, mirror_map=config.mirror_map)
     CommentSyncWorker(config, store=store).start()
 
     def handler_factory() -> MergeEventHandler:
@@ -70,7 +72,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_poll(args: argparse.Namespace) -> int:
     config = load_config()
     _log_startup_config(config)
-    store = get_state_store(config.state_file)
+    store = get_state_store(config.state_file, mirror_map=config.mirror_map)
     CommentSyncWorker(config, store=store).start()
     health = HealthServer(host=config.listen_host, port=config.listen_port)
     health.start_background()
@@ -89,7 +91,7 @@ def cmd_poll(args: argparse.Namespace) -> int:
 
 def cmd_poll_once(args: argparse.Namespace) -> int:
     config = load_config()
-    store = get_state_store(config.state_file)
+    store = get_state_store(config.state_file, mirror_map=config.mirror_map)
     outcomes = MergeSyncPoller(
         config,
         store_factory=lambda: store,
@@ -119,6 +121,14 @@ def cmd_handle(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_state_canonicalize(args: argparse.Namespace) -> int:
+    config = load_config()
+    store = get_state_store(config.state_file, mirror_map=config.mirror_map)
+    stats = store.canonicalize_all(dry_run=args.dry_run)
+    print(json.dumps(stats, indent=2, ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Bot 0: GitCode merge → GitHub sync")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -136,6 +146,17 @@ def main(argv: list[str] | None = None) -> int:
     handle.add_argument("event_file", help="Path to merge webhook JSON")
     handle.add_argument("--delivery-id", default="", help="Simulated delivery id")
     handle.set_defaults(func=cmd_handle)
+
+    canonicalize = sub.add_parser(
+        "state-canonicalize",
+        help="Rewrite former-name state keys to current BOT_MIRROR_MAP names",
+    )
+    canonicalize.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report only, do not write state",
+    )
+    canonicalize.set_defaults(func=cmd_state_canonicalize)
 
     args = parser.parse_args(argv)
     return args.func(args)
