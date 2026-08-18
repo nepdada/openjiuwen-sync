@@ -357,13 +357,16 @@ class NativePrExporter:
             )
 
         try:
+            # Private forks are often visible only to GITHUB_FORK_TOKEN (PAT),
+            # not the GitHub App installation used for upstream PR APIs.
+            fork_client = self._github_fork_client()
             ensure_github_fork_repo(
-                self._github,
+                fork_client,
                 upstream_repo=github_repo,
                 fork_repo=github_fork_repo,
             )
             verify_fork_belongs_to_upstream(
-                self._github,
+                fork_client,
                 upstream_repo=github_repo,
                 fork_repo=github_fork_repo,
             )
@@ -705,7 +708,9 @@ class NativePrExporter:
         expected = normalize_sha(head_sha)
 
         def _ready() -> bool:
-            sha = self._github.get_branch_sha(github_fork_repo, export_branch)
+            sha = self._github_fork_client().get_branch_sha(
+                github_fork_repo, export_branch
+            )
             if sha is None:
                 return False
             return sha == expected
@@ -734,7 +739,9 @@ class NativePrExporter:
         mr: GitCodeMrDetails,
         event: MergeEvent,
     ) -> int | None:
-        pr_head = github_pr_head_from_fork(self._github, github_fork_repo, export_branch)
+        pr_head = github_pr_head_from_fork(
+            self._github_fork_client(), github_fork_repo, export_branch
+        )
         title = build_github_pr_title(mr, gitcode_repo=event.gitcode_repo_full)
         body = build_github_pr_body(
             mr,
