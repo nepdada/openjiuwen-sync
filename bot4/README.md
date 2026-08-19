@@ -1,37 +1,28 @@
-# Bot 4 — GitCode open PR → GitHub PR
+# Bot 4 — GitCode 原生 open PR → GitHub
 
-Bot 4 listens for GitCode PR webhooks (no historical backfill). When a PR is
-`open`, has `openJiuwen-cla/yes`, and is not `conflicted`, it:
+听 GitCode PR webhook（不做历史回填）。当 PR 为 `open`、带 `openJiuwen-cla/yes`、且无 `conflicted` 时：
 
-1. Pushes the GitCode PR head to a GitHub fork branch `sync/pr-{mr}`
-2. Creates or updates an upstream GitHub PR from that fork branch
-3. Writes `bot4-pr-sync-meta` on both PR bodies and labels the GitHub PR `sync-managed`
+1. 把 GitCode PR head 推到 GitHub fork 分支 `sync/pr-{n}`
+2. 在 upstream 创建或更新 GitHub PR
+3. 两侧正文写入 `bot4-pr-sync-meta`，GitHub PR 打 `sync-managed`
 
-On unmerged `close`/`closed`, Bot4 reverses that: closes the GitHub PR, deletes the
-fork branch, and clears the mapping from `bot4-pr-state.json`. On `merge`/`merged`,
-Bot4 only clears its own mapping (GitHub merge cleanup stays with Bot 0).
+`BOT_MIRROR_MAP` 必须是 **`upstream@fork:gitcode`**。
 
-Comments stay with Bot 2. Merge cleanup on GitHub stays with Bot 0 (which recognizes Bot4 meta).
+未合入关闭：关 GitHub PR、删 fork 分支、清映射。合入后**只清自己的映射**；GitHub 合入清理归 Bot 0。
 
-**Issue links:** When `BOT4_ENABLE_ISSUE_LINK_SYNC=true`, Bot4 keeps GitHub PR ↔ GitCode MR
-issue links in sync for PRs it manages. Reconciliation uses Bot3's issue mapping state
-(`BOT3_STATE_FILE`); without a ready Bot3 registry, issue-link sync stays disabled. Sync is
-driven entirely by a background poller (`BOT4_ISSUE_LINK_POLL_SECONDS`, default 600s)
-that reconciles known mappings in round-robin batches
-(`BOT4_ISSUE_LINK_RECONCILE_BATCH_SIZE`), so edits on either side are picked up without
-needing a PR webhook. Each reconcile runs under the same per-MR queue lane as webhook-triggered PR sync, so the two
-can never race for a given MR.
+标题含 **「回合」** 的 PR 一般先由 Bot 2 把 `openJiuwen-cla/no` 翻成 `yes`，本 bot 才会搬。评论归 Bot 2。
 
-**PR body link rewrite:** When syncing GitCode MR descriptions to GitHub, Bot4 rewrites
-mapped issue links via Bot3 state and PR/MR links via its own mappings plus read-only
-Bot1 / Bot0 state (`BOT1_STATE_FILE`, `BOT0_STATE_FILE`) so mirrored and native-export
-MRs resolve to GitHub `#N`.
+## Issue 关联
+
+`BOT4_ENABLE_ISSUE_LINK_SYNC` 默认 **开**。用 Bot 3 的映射做 GitHub PR ↔ GitCode PR 的 Issue 关联同步；Bot 3 注册表未就绪则不做。由后台 poller 驱动（默认 600s），不依赖 PR webhook。每次 reconcile 与 webhook 走同一条 per-PR 队列，避免抢同一 PR。
+
+同步描述时改写 Issue / PR 链接（Bot3 映射 + 只读 Bot1 / Bot0 状态）。
+
+能力对照见 [`docs/bot-capabilities.md`](../docs/bot-capabilities.md)。  
+**K8s 部署**（生产 + studio）见 **[DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md)**。
 
 ```bash
 python -m bot4_pr_sync serve
 ```
 
-Configure from [`bot4.env.example`](./bot4.env.example) (生产) or
-[`bot4-studio.env.example`](./bot4-studio.env.example) (test-sync).
-
-**K8s 部署**（生产 + studio）见 **[DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md)**。
+配置：[`bot4.env.example`](./bot4.env.example)（生产）、[`bot4-studio.env.example`](./bot4-studio.env.example)（测试仓）。

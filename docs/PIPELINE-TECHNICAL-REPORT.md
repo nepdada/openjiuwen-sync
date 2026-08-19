@@ -1,12 +1,14 @@
 # GitHub ↔ GitCode Sync Pipeline — Technical Report
 
+Capability overview: [中文](bot-capabilities.md) · [English](bot-capabilities_en.md)
+
 ## 1. Purpose
 
 This system keeps **GitHub** and **GitCode** repositories aligned so that:
 
 - External contributors can open PRs on GitHub and get **CodeArts CI** results (which run against GitCode mirrors).
 - Merged code on GitCode remains the **source of truth** for target branches on GitHub.
-- Issues, native GitCode open PRs, discussion comments, and releases stay usable across both sides.
+- Native GitCode issues, open PRs, discussion comments, and releases stay usable across both sides.
 
 Six single-purpose bots cooperate. They do **not** call each other over RPC. Coordination happens through:
 
@@ -16,14 +18,14 @@ Six single-purpose bots cooperate. They do **not** call each other over RPC. Coo
 
 | Bot | Direction | Responsibility |
 |-----|-----------|----------------|
-| **Bot 1** | GitHub → GitCode | Mirror eligible GitHub PRs into GitCode mirror MRs and start CI |
-| **Bot 2** | GitCode ↔ GitHub | Write CI results back to GitHub; bidirectional discussion/review comments (mirror + Bot4 PRs) |
-| **Bot 0** | GitCode → GitHub | After GitCode merge: sync branch, finalize linked GitHub PR (mirror / Bot4 / optional native export) |
-| **Bot 3** | GitCode ↔ GitHub | Issue + comment (+ field) mirror via GitHub App; durable webhook queue |
+| **Bot 1** | GitHub → GitCode | Mirror eligible GitHub PRs into GitCode mirror PRs and start CI |
+| **Bot 2** | GitCode ↔ GitHub | CI label/result writeback; default **blacklist** comment sync (anything not denylisted); bidirectional discussion/review when enabled (mirror + Bot4 PRs) |
+| **Bot 0** | GitCode → GitHub | After GitCode merge: sync branch; finalize Bot1/Bot4 linked GitHub PRs; optionally export **native PRs that Bot 4 never synced** |
+| **Bot 3** | GitCode ↔ GitHub | Mirror **native GitCode issues** (+ comments/fields) to GitHub; optional reverse; durable webhook queue |
 | **Bot 4** | GitCode → GitHub | Open native GitCode PRs → GitHub fork PRs (`sync/pr-{n}`); optional issue-link sync |
 | **Bot 5** | GitCode → GitHub | Release + asset sync (CronJob) |
 
-Production entry mode for Bot 0–4 is typically **`serve`** (webhooks + background timers). Bot 5 is a **CronJob**. Older docs that say Bot 1 / Bot 2 “default to `poll`” are outdated relative to current images/deploy.
+Production entry mode for Bot 0–4 is **`serve`**. Bot 0 is **webhook-only** in prod (no merged-PR poller). Bot 1 / 2 / 4 add background timers (pending retry / reconcile / issue-link). Bot 5 is a **CronJob**. Older docs that say Bot 1 / Bot 2 “default to `poll`” are outdated relative to current images/deploy.
 
 ---
 
@@ -38,7 +40,7 @@ Production entry mode for Bot 0–4 is typically **`serve`** (webhooks + backgro
 ┌──────────────┐    (1) mirror open PR          ┌──────────────┐
 │              │ ─────────────────────────────► │              │
 │   GitHub     │            Bot 1               │   GitCode    │
-│   PR #N      │                                │  mirror MR   │
+│   PR #N      │                                │  mirror PR   │
 │              │ ◄───────────────────────────── │              │
 └──────────────┘    (3) CI writeback + comments └──────────────┘
        ▲                    Bot 2                       │
@@ -48,17 +50,17 @@ Production entry mode for Bot 0–4 is typically **`serve`** (webhooks + backgro
        └───────────────────── Bot 0 ◄──────────── (2) CI comment + labels
 ```
 
-1. **Bot 1** mirrors an open GitHub PR to a GitCode **mirror MR** (metadata embedded). Creating the MR triggers CodeArts CI.
-2. **CodeArts / `check.py`** posts an HTML CI comment and `ci-successful` / `ci-failed` on the **GitCode** MR.
-3. **Bot 2** writes the result back to the **GitHub** PR (comment + `ci-*` labels when `head_sha` is fresh). It also syncs non-CI discussion comments both ways (when enabled).
-4. When the GitCode MR is **merged**, **Bot 0** syncs the target branch to GitHub and finalizes the linked GitHub PR.
+1. **Bot 1** mirrors an open GitHub PR to a GitCode **mirror PR** (metadata embedded). Creating the PR triggers CodeArts CI.
+2. **CodeArts / `check.py`** posts an HTML CI comment and `ci-successful` / `ci-failed` on the **GitCode** PR.
+3. **Bot 2** writes the CI result back to the **GitHub** PR (`ci-*` labels when `head_sha` is fresh). Separately, with default **`BOT2_COMMENT_SYNC_MODE=blacklist`**, it syncs **any** mirror/Bot4 PR comment that is **not** denylisted (not CI-only). Bidirectional create/edit/delete/review when `BOT2_ENABLE_GITHUB_COMMENT_SYNC` is on (typical in prod).
+4. When the GitCode PR is **merged**, **Bot 0** syncs the target branch to GitHub and finalizes the linked GitHub PR.
 
 ### 2.2 Adjacent surfaces (Bot 3 / 4 / 5)
 
 ```
-GitCode Issue/comments ──Bot3──► GitHub Issue   (reverse optional)
-GitCode open native PR ──Bot4──► GitHub sync PR (fork sync/pr-N)
-GitCode Release        ──Bot5──► GitHub Release (every ~2h CronJob)
+GitCode native Issue/comments ──Bot3──► GitHub Issue   (reverse optional)
+GitCode open native PR        ──Bot4──► GitHub sync PR (fork sync/pr-N)
+GitCode Release               ──Bot5──► GitHub Release (every ~2h CronJob)
 ```
 
 Bot 1 and Bot 4 use **Bot 3** state for PR↔issue link rewrite/reconcile. Bot 2 / Bot 0 / Bot 5 may **read** Bot1/Bot3/Bot4 state for targeting or body rewrite — they do not write into each other’s primary stores as owners.
@@ -69,7 +71,7 @@ Bot 1 and Bot 4 use **Bot 3** state for PR↔issue link rewrite/reconcile. Bot 2
 
 ### 3.1 Mirror metadata (Bot 1 → Bot 0 / Bot 2)
 
-Bot 1 embeds a block in the GitCode mirror MR description. Bot 0 and Bot 2 parse it for reverse lookup (no runtime mapping table required for that path):
+Bot 1 embeds a block in the GitCode mirror PR description. Bot 0 and Bot 2 parse it for reverse lookup (no runtime mapping table required for that path):
 
 ```html
 <!-- bot1-mirror-meta -->
@@ -129,9 +131,9 @@ Variants:
 ### Core flow
 
 1. Resolve repo from `BOT_MIRROR_MAP`; skip Bot0 export PRs and Bot4 `sync-managed` PRs.
-2. Idempotency: same `state_key` + `head_sha` + open MR → refresh meta only (`already_synced`).
+2. Idempotency: same `state_key` + `head_sha` + open PR → refresh meta only (`already_synced`).
 3. Readiness gate (`github_pr_gate.py`): mergeable, CLA, required checks; else enqueue **pending** retry.
-4. Optional external branch-repo fork; push `github-pr-{N}-{sha7}`; create/reuse mirror MR with metadata; optional `request_test`.
+4. Optional external branch-repo fork; push `github-pr-{N}-{sha7}`; create/reuse mirror PR with metadata; optional `request_test`.
 5. Label GitHub PR `ci-running` (clear terminal `ci-*` first); persist `MirrorSyncRecord` + snapshots.
 
 ### Extra capabilities
@@ -150,7 +152,7 @@ Variants:
 
 ## 5. CodeArts CI + `check.py`
 
-CodeArts (triggered by Bot 1’s mirror MR) runs tests, then `check.py` posts on the **GitCode** MR:
+CodeArts (triggered by Bot 1’s mirror PR) runs tests, then `check.py` posts on the **GitCode** PR:
 
 - HTML comment with success/failure markers and a details link
 - Label `ci-successful` or `ci-failed`
@@ -159,27 +161,38 @@ Bot 2’s recognizer (`scanner/ci_comment.py` / writeback path) aligns with that
 
 ---
 
-## 6. Bot 2 — CI Writeback + Comment Sync
+## 6. Bot 2 — Comment Sync + CI Writeback
 
 **Package:** `bot2/bot2_ci_writeback/` · **Mode:** `serve` (GitCode + GitHub webhooks + reconcile timer).
 
+### Comment sync (default blacklist)
+
+Production default is **`BOT2_COMMENT_SYNC_MODE=blacklist`** (denylist in code): for mirror PRs and Bot4-managed PRs, **sync every comment that is not denylisted** — human discussion, CI result bodies, etc. Denylist drops noise such as welcome bots, CLA guides, embedded meta, slash-only / bare `ci-pipeline` commands, and Bot2’s own sync markers (`shared/gitcode_comments`). Legacy **`whitelist` / allowlist** mode still exists for CI-author-only filtering.
+
+When `BOT2_ENABLE_GITHUB_COMMENT_SYNC=true` (typical in prod): create / edit / delete and review threads (including resolve state) both ways. Reverse denylist covers bot actors; optional bare `ci-pipeline` / `ci-pipeline-enterprise` posts use `CI_PIPELINE_TOKEN` when configured.
+
+### GitCode CLA labels (`cla_labels.py`)
+
+Not “stamp `cla/yes` on every Bot 1 mirror.” Bot 2 only **flips** `openJiuwen-cla/no` → `openJiuwen-cla/yes` when the GitCode CLA bot has already applied **no**, and the PR is eligible:
+
+- **Bot 1 mirror PRs** (`bot1-mirror-meta` in the body), or
+- **Backport / 「回合」 PRs** (title contains `回合`; often native PRs that Bot 4 should later pick up)
+
+Webhook-targeted runs flip any matching open PR; full reconcile also walks Bot 1 active mirrors plus Bot 4 mappings flagged `backport_pr`. Ordinary native PRs without `回合` are left alone (Bot 4 still requires `openJiuwen-cla/yes` as an eligibility gate).
+
 ### CI writeback
 
-1. Drain pending writeback queue; scan/process mirror MRs (metadata and/or Bot1/Bot4 registries).
+Separate path for terminal CI **labels** / latest CI comment selection:
+
+1. Drain pending writeback queue; scan/process mirror PRs (metadata and/or Bot1/Bot4 registries).
 2. Resolve latest CI comment + labels; skip while GitCode still `ci-running`.
 3. Validate mirror `head_sha` vs current GitHub head:
    - **Fresh** → post comment, sync `ci-*`, remove `ci-running` (optional Check Run).
    - **Stale** → comment only; **do not** clear `ci-running`.
-4. Dedup set prevents double posts; optional cleanup closes mirror MR / deletes branch.
+4. Dedup set prevents double posts; optional cleanup closes mirror PR / deletes branch.
 5. **Label stability:** after a terminal writeback in the same pass, do not let a stale `ci-running` snapshot undo `ci-failed` / `ci-successful` (refresh GitCode labels when needed).
 
 Manual GitHub `ci-*` edits are **not** mirrored back to GitCode (CI direction is GitCode → GitHub).
-
-### Bidirectional comments
-
-When `BOT2_ENABLE_GITHUB_COMMENT_SYNC=true`: create / edit / delete and review threads (including resolve state) between GitCode and GitHub for mirror MRs and Bot4-managed PRs. Filtering uses `shared/gitcode_comments` (`BOT2_COMMENT_SYNC_MODE=blacklist|whitelist`). Reverse denylist covers bot actors; optional bare `ci-pipeline` / `ci-pipeline-enterprise` posts use `CI_PIPELINE_TOKEN` when configured.
-
-Also flips GitCode-side **CLA** labels on mirror MRs during polling (`cla_labels.py`).
 
 ### State / deploy
 
@@ -189,15 +202,15 @@ Local JSON on **`bot2-data`** (studio: **`bot2-studio-data`**, separate). RO mou
 
 ## 7. Bot 0 — GitCode Merge → GitHub
 
-**Package:** `bot0/bot0_gitcode_sync/` · **Mode:** `serve` and/or `poll`.
+**Package:** `bot0/bot0_gitcode_sync/` · **Mode:** production **`serve`** (GitCode merge webhook). `poll` / `poll-once` exist for no-webhook fallback and are **not** used in prod.
 
 ### Paths after merge
 
 | Path | Detection | GitHub PR | Comments |
 |------|-----------|-----------|----------|
-| **Mirror MR** | `bot1-mirror-meta` | Merge or close + `merged` label | **Bot 2** (not Bot 0) |
+| **Mirror PR** | `bot1-mirror-meta` | Merge or close + `merged` label | **Bot 2** (not Bot 0) |
 | **Bot4 sync PR** | `bot4-pr-sync-meta` | Finalize + cleanup fork `sync/pr-*` / labels | Bot 2 for discussion |
-| **Native MR** | No meta + `BOT0_EXPORT_GITCODE_NATIVE_PR` | Export fork → PR → merge | Optional Bot 0 comment worker |
+| **Native PR (not Bot4)** | No `bot1-mirror-meta` / `bot4-pr-sync-meta` + `BOT0_EXPORT_GITCODE_NATIVE_PR` | Export fork → PR → merge (only if Bot 4 never synced this PR) | Optional Bot 0 comment worker |
 
 Both mirror and native paths **always** sync GitCode `target_branch` → GitHub (force-push by default).
 
@@ -205,8 +218,9 @@ Both mirror and native paths **always** sync GitCode `target_branch` → GitHub 
 
 - Per-repo serial queue (`repo_queue.py`); dedup `repo:mr_id:merge_sha`.
 - Merge API: try `merge`, fallback to configured method; merge/close failures **non-fatal** vs code sync.
-- Native export may push MR **head** SHA (avoids empty PR after squash-ish histories); export failure non-fatal by default.
-- Comment sync (native only): `shared/gitcode_comments` + optional Bot0 transport filters.
+- Native export is the **Bot4 miss path**: merged GitCode-native PRs that never got `bot4-pr-sync-meta`. If Bot 4 already opened a GitHub `sync/pr-*` PR, Bot 0 finalizes that PR instead of creating a second export.
+- Native export may push PR **head** SHA (avoids empty PR after squash-ish histories); export failure non-fatal by default.
+- Comment sync (native-export only): `shared/gitcode_comments` + optional Bot0 transport filters. Bot 2 still owns comments on Bot1/Bot4 PRs.
 - PVC: **`bot0-data`** vs **`bot0-studio-data`** (separate). GitHub App shared with Bot 5.
 
 Bot 0 does **not** parse whether GitCode used squash vs merge commit beyond the SHAs it already receives.
@@ -219,8 +233,9 @@ Bot 0 does **not** parse whether GitCode used squash vs merge commit beyond the 
 
 ### Direction
 
-- **Forward (default):** GitCode → GitHub issues, comments, labels / priority / type; skip security/confidential types.
-- **Reverse:** GitHub → GitCode when wired; **state** close/reopen/delete gated by `BOT3_ENABLE_REVERSE_STATE_SYNC` (default **false**). Comment reverse can be enabled independently of state sync depending on deploy wiring.
+- **Forward (default):** Mirror **native GitCode issues** onto GitHub (create / update / close / reopen) plus comments, labels / priority / type.
+- **Do not sync** 「安全漏洞」 issues or **private** / confidential issues.
+- **Reverse:** When GitCode token + GitHub Issue webhooks are wired, native GitHub issues/comments can be mirrored to GitCode. **State** close/reopen/delete is separately gated by `BOT3_ENABLE_REVERSE_STATE_SYNC` (default **false**).
 - Body link rewrite via RO Bot1 / Bot4 / Bot0 state.
 
 ### Reliability / shared PVC
@@ -236,11 +251,11 @@ Bot 0 does **not** parse whether GitCode used squash vs merge commit beyond the 
 
 **Package:** `bot4/bot4_pr_sync/` · **Mode:** `serve` + issue-link poller.
 
-- Eligibility: open, CLA yes, not conflicted; map form **`upstream@fork:gitcode`**.
+- Eligibility: open, **`openJiuwen-cla/yes`**, not conflicted; map form **`upstream@fork:gitcode`**. Title-「回合」 PRs typically get `cla/no` → `cla/yes` from **Bot 2** first.
 - Push fork branch `sync/pr-{n}`, open/update GitHub PR, label `sync-managed`, write `bot4-pr-sync-meta`.
 - Unmerged close → close GH PR, delete fork branch, clear mapping.
 - Merged → clear Bot4 mapping only; **Bot 0** owns post-merge code sync and fork cleanup.
-- Optional **bidirectional issue links** (`BOT4_ENABLE_ISSUE_LINK_SYNC`) via Bot3 registry; poller cadence (default 600s), same MR queue as webhooks; tombstones via `shared.issue_links`.
+- Optional **bidirectional issue links** (`BOT4_ENABLE_ISSUE_LINK_SYNC`) via Bot3 registry; poller cadence (default 600s), same PR queue as webhooks; tombstones via `shared.issue_links`.
 - Merge tombstones for body rewrite after merge (`BOT4_MERGE_TOMBSTONE_*`).
 - Comments remain **Bot 2**’s job. PVC **`bot4-data`** shared prod↔studio.
 
@@ -267,7 +282,7 @@ Contributor opens GitHub PR #123
         │ yes
         ▼
    push github-pr-123-<sha7> → GitCode
-   create mirror MR (bot1-mirror-meta)
+   create mirror PR (bot1-mirror-meta)
    label GitHub: ci-running
         │
         ▼  CodeArts + check.py
@@ -276,15 +291,15 @@ Contributor opens GitHub PR #123
         ▼  Bot 2
    fresh SHA → GitHub comment + ci-* ; clear ci-running
    stale SHA → comment only
-   (+ optional discussion comment sync)
+   (+ blacklist comment sync when enabled; prod typically on)
         │
-        ▼  GitCode MR merged
+        ▼  GitCode PR merged
         ▼  Bot 0
    sync target branch GitCode → GitHub
    merge/close GitHub PR #123 + merged label
 ```
 
-PR updates create a **new** mirror branch/MR for the new `head_sha`. Bot 2’s SHA check keeps late CI results from clobbering a newer `ci-running` state.
+PR updates create a **new** mirror branch/PR for the new `head_sha`. Bot 2’s SHA check keeps late CI results from clobbering a newer `ci-running` state.
 
 ---
 
@@ -294,7 +309,7 @@ Namespace `prow` (k3s). Prefer **single replica** wherever durable JSON queues l
 
 | Bot | Default mode | PVC | Prod↔studio |
 |-----|--------------|-----|-------------|
-| Bot 0 | `serve` / `poll` | `bot0-data` | **Separate** studio PVC |
+| Bot 0 | `serve` (webhook; no PR poller) | `bot0-data` | **Separate** studio PVC |
 | Bot 1 | `serve` | `bot1-data` | **Shared** (non-overlapping maps) |
 | Bot 2 | `serve` | `bot2-data` | **Separate** studio PVC |
 | Bot 3 | `serve` | `bot3-data` | **Shared** (+ merge/tombstone guards) |
@@ -310,7 +325,7 @@ Credentials are file-mounted Secrets (tokens / GitHub App PEMs). Image updates n
 | Mechanism | Bot 0 | Bot 1 | Bot 2 | Bot 3 | Bot 4 | Bot 5 |
 |-----------|-------|-------|-------|------|------|------|
 | Dedup | merge sha | delivery + head_sha | result dedup | delivery + pending id | delivery / mapping | tag/release identity |
-| Retry | push + API | GitHub token rotate | pending queue | durable pending + backoff | MR queue | upload retries |
+| Retry | push + API | GitHub token rotate | pending queue | durable pending + backoff | PR queue | upload retries |
 | Cross-cycle | comment worker | pending + reconcile | pending + reconcile | pending drain | issue-link poller | next Cron |
 | Shared-PVC safe write | separate studio | flock RMW | separate studio | merge + tombstones | flock RMW | RO only |
 

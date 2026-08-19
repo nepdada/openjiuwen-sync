@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Bot 2: GitCode CI → GitHub writeback")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    poll = sub.add_parser("poll", help="Run polling loop (default production mode)")
+    poll = sub.add_parser("poll", help="Polling loop (no webhook; not used in production)")
     poll.set_defaults(func=cmd_poll)
 
     once = sub.add_parser("once", help="Scan and process one iteration")
