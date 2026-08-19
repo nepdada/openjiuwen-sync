@@ -176,9 +176,9 @@ When `BOT2_ENABLE_GITHUB_COMMENT_SYNC=true` (typical in prod): create / edit / d
 Not “stamp `cla/yes` on every Bot 1 mirror.” Bot 2 only **flips** `openJiuwen-cla/no` → `openJiuwen-cla/yes` when the GitCode CLA bot has already applied **no**, and the PR is eligible:
 
 - **Bot 1 mirror PRs** (`bot1-mirror-meta` in the body), or
-- **Backport / 「回合」 PRs** (title contains `回合`; often native PRs that Bot 4 should later pick up)
+- **Backport PRs** (GitCode title contains `回合`; often native PRs that Bot 4 should later pick up)
 
-Webhook-targeted runs flip any matching open PR; full reconcile also walks Bot 1 active mirrors plus Bot 4 mappings flagged `backport_pr`. Ordinary native PRs without `回合` are left alone (Bot 4 still requires `openJiuwen-cla/yes` as an eligibility gate).
+Webhook-targeted runs flip any matching open PR; full reconcile also walks Bot 1 active mirrors plus Bot 4 mappings flagged `backport_pr`. Ordinary native PRs that are not backports are left alone (Bot 4 still requires `openJiuwen-cla/yes` as an eligibility gate).
 
 ### CI writeback
 
@@ -234,7 +234,7 @@ Bot 0 does **not** parse whether GitCode used squash vs merge commit beyond the 
 ### Direction
 
 - **Forward (default):** Mirror **native GitCode issues** onto GitHub (create / update / close / reopen) plus comments, labels / priority / type.
-- **Do not sync** 「安全漏洞」 issues or **private** / confidential issues.
+- **Do not sync** security-bug issues or **private** / confidential issues.
 - **Reverse:** When GitCode token + GitHub Issue webhooks are wired, native GitHub issues/comments can be mirrored to GitCode. **State** close/reopen/delete is separately gated by `BOT3_ENABLE_REVERSE_STATE_SYNC` (default **false**).
 - Body link rewrite via RO Bot1 / Bot4 / Bot0 state.
 
@@ -251,7 +251,7 @@ Bot 0 does **not** parse whether GitCode used squash vs merge commit beyond the 
 
 **Package:** `bot4/bot4_pr_sync/` · **Mode:** `serve` + issue-link poller.
 
-- Eligibility: open, **`openJiuwen-cla/yes`**, not conflicted; map form **`upstream@fork:gitcode`**. Title-「回合」 PRs typically get `cla/no` → `cla/yes` from **Bot 2** first.
+- Eligibility: open, **`openJiuwen-cla/yes`**, not conflicted; map form **`upstream@fork:gitcode`**. Backport PRs typically get `cla/no` → `cla/yes` from **Bot 2** first.
 - Push fork branch `sync/pr-{n}`, open/update GitHub PR, label `sync-managed`, write `bot4-pr-sync-meta`.
 - Unmerged close → close GH PR, delete fork branch, clear mapping.
 - Merged → clear Bot4 mapping only; **Bot 0** owns post-merge code sync and fork cleanup.
