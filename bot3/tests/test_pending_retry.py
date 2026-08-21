@@ -6,7 +6,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from bot3_issue_sync.pending_owner import is_local_pending
-from bot3_issue_sync.pending_retry import deferred_retry_delay_seconds
+from bot3_issue_sync.pending_retry import (
+    deferred_retry_delay_seconds,
+    rate_limit_wait_exhausted,
+    should_schedule_retry_wake,
+)
 from bot3_issue_sync.state import PendingWebhook, StateStore
 from shared.config.mirror_map import MirrorMap, MirrorTarget
 
@@ -16,6 +20,75 @@ def test_deferred_retry_delay_scales_and_caps() -> None:
     assert deferred_retry_delay_seconds(2, base_seconds=1, max_seconds=60) == 2
     assert deferred_retry_delay_seconds(3, base_seconds=1, max_seconds=60) == 4
     assert deferred_retry_delay_seconds(10, base_seconds=1, max_seconds=60) == 60
+
+
+def test_retry_wake_skipped_when_periodic_drain_covers_the_wait() -> None:
+    assert should_schedule_retry_wake(5, drain_interval_seconds=10) is True
+    assert should_schedule_retry_wake(10, drain_interval_seconds=10) is True
+    assert should_schedule_retry_wake(3600, drain_interval_seconds=10) is False
+    assert should_schedule_retry_wake(3600, drain_interval_seconds=0) is True
+
+
+def test_rate_limit_wait_has_a_ceiling() -> None:
+    now = datetime.now(timezone.utc)
+    three_days = 3 * 24 * 3600
+
+    fresh = (now - timedelta(hours=2)).isoformat()
+    assert rate_limit_wait_exhausted(fresh, max_wait_seconds=three_days, now=now) is False
+
+    stale = (now - timedelta(days=4)).isoformat()
+    assert rate_limit_wait_exhausted(stale, max_wait_seconds=three_days, now=now) is True
+
+    # 0 disables the ceiling (wait out the quota forever).
+    assert rate_limit_wait_exhausted(stale, max_wait_seconds=0, now=now) is False
+
+    # Unmeasurable age must not drop the webhook.
+    assert rate_limit_wait_exhausted("", max_wait_seconds=three_days, now=now) is False
+    assert (
+        rate_limit_wait_exhausted("not-a-date", max_wait_seconds=three_days, now=now)
+        is False
+    )
+
+    # Naive timestamps from older state files are read as UTC.
+    naive = (now - timedelta(days=4)).replace(tzinfo=None).isoformat()
+    assert rate_limit_wait_exhausted(naive, max_wait_seconds=three_days, now=now) is True
+
+
+def test_rate_limit_requeue_survives_reload_on_save_merge(tmp_path: Path) -> None:
+    """Prod merges on save and prefers the higher ``attempts`` row.
+
+    A rate-limit requeue must not lose its long ``next_retry_at`` (that would
+    hammer an exhausted quota) and must not count toward abandon.
+    """
+    path = tmp_path / "shared.json"
+    store = StateStore(path, reload_on_save=True)
+    store.add_pending_webhook(
+        PendingWebhook(
+            pending_id="p1",
+            source="gitcode",
+            lane_key="issue_pair:openJiuwen/test-sync#1",
+            delivery_id="d1",
+            payload={"project": {"path_with_namespace": "openJiuwen/test-sync"}},
+        )
+    )
+    store.save()
+    # A concurrent drain / peer save can persist the bumped attempt before the
+    # worker classifies the failure.
+    store.bump_pending_attempt("p1")
+    store.save()
+
+    store.mark_pending_rate_limited("p1")
+    store.requeue_pending("p1", delay_seconds=3600)
+    store.save()
+
+    item = StateStore(path).get_pending_webhook("p1")
+    assert item is not None
+    assert item.next_retry_at, "1-hour quota window must survive the merge"
+    retry_at = datetime.fromisoformat(item.next_retry_at)
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    assert retry_at > datetime.now(timezone.utc) + timedelta(seconds=1800)
+    assert item.attempts - item.rate_limited_attempts == 0
 
 
 def test_requeue_pending_sets_next_retry_at(tmp_path: Path) -> None:

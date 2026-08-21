@@ -22,7 +22,12 @@ from .pending_owner import (
     gitcode_repo_in_mirror,
     github_repo_in_mirror,
 )
-from .pending_retry import deferred_retry_delay_seconds
+from .gitcode_client import is_gitcode_rate_limited
+from .pending_retry import (
+    deferred_retry_delay_seconds,
+    rate_limit_wait_exhausted,
+    should_schedule_retry_wake,
+)
 from .state import PendingWebhook, StateStore
 from .webhook import verify_github_signature, verify_gitcode_webhook_secret
 
@@ -128,7 +133,13 @@ def start_server(
 
     def _requeue_with_backoff(pending_id: str, *, reason: str) -> None:
         pending = store.get_pending_webhook(pending_id)
-        attempts = int(pending.attempts) if pending is not None else 1
+        # Quota waits are provider throttling, not failing work: they must not
+        # burn the abandon budget or inflate the backoff for real failures.
+        attempts = (
+            max(1, int(pending.attempts) - int(pending.rate_limited_attempts))
+            if pending is not None
+            else 1
+        )
         max_attempts = max(
             1, int(getattr(config, "deferred_retry_max_attempts", 20) or 20)
         )
@@ -152,6 +163,36 @@ def start_server(
             "bot3",
             f"webhook requeue pending={pending_id} reason={reason} "
             f"attempts={attempts} delay_s={delay:.2f}",
+        )
+
+    def _requeue_rate_limited(pending_id: str) -> None:
+        pending = store.get_pending_webhook(pending_id)
+        max_wait = float(getattr(config, "rate_limit_max_wait_seconds", 0.0) or 0.0)
+        if pending is not None and rate_limit_wait_exhausted(
+            pending.created_at, max_wait_seconds=max_wait
+        ):
+            store.mark_pending_done(pending_id)
+            store.save_if_dirty()
+            log(
+                "bot3",
+                f"webhook abandoned pending={pending_id} reason=rate_limit_timeout "
+                f"created_at={pending.created_at or '-'} max_wait_s={max_wait:.0f}",
+            )
+            return
+        store.mark_pending_rate_limited(pending_id)
+        delay = max(
+            1.0,
+            float(getattr(config, "rate_limit_retry_seconds", 3600.0) or 3600.0),
+        )
+        store.requeue_pending(pending_id, delay_seconds=delay)
+        store.save_if_dirty()
+        pending = store.get_pending_webhook(pending_id)
+        attempts = int(pending.attempts) if pending is not None else 0
+        quota_attempts = int(pending.rate_limited_attempts) if pending is not None else 0
+        log(
+            "bot3",
+            f"webhook requeue pending={pending_id} reason=rate_limit "
+            f"attempts={attempts} rate_limited={quota_attempts} delay_s={delay:.2f}",
         )
 
     def _maybe_prune_comments(*, force: bool = False) -> None:
@@ -225,7 +266,13 @@ def start_server(
                     continue
             store.save_if_dirty()
         if waiting_delay is not None:
-            _wake_drain_after(waiting_delay)
+            interval = float(
+                getattr(config, "pending_drain_interval_seconds", 10.0) or 0.0
+            )
+            if should_schedule_retry_wake(
+                waiting_delay, drain_interval_seconds=interval
+            ):
+                _wake_drain_after(waiting_delay)
 
     def _execute_pending(pending_id: str) -> None:
         pending = store.get_pending_webhook(pending_id)
@@ -293,14 +340,24 @@ def start_server(
                 verbose=action == "skipped",
             )
             _maybe_prune_comments()
-        except Exception:
-            log(
-                "bot3",
-                f"webhook worker failed pending={pending_id} "
-                f"delivery={delivery_id or '-'}\n{traceback.format_exc()}",
-            )
+        except Exception as exc:
             # Keep durable pending for retry / restart drain (attempt already bumped).
-            _requeue_with_backoff(pending_id, reason="exception")
+            if is_gitcode_rate_limited(exc):
+                # Expected and self-healing: one line per event, because a
+                # quota window can cover thousands of them.
+                log(
+                    "bot3",
+                    f"webhook rate limited pending={pending_id} "
+                    f"delivery={delivery_id or '-'}: {exc}",
+                )
+                _requeue_rate_limited(pending_id)
+            else:
+                log(
+                    "bot3",
+                    f"webhook worker failed pending={pending_id} "
+                    f"delivery={delivery_id or '-'}\n{traceback.format_exc()}",
+                )
+                _requeue_with_backoff(pending_id, reason="exception")
         finally:
             _release_delivery(delivery_id)
             _drain_pendings()

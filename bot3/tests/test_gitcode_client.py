@@ -549,3 +549,100 @@ def test_ensure_label_returns_false_on_hard_error() -> None:
 
     client = _client(httpx.MockTransport(handler))
     assert client.ensure_label("openJiuwen/test-sync", "api") is False
+
+
+_WRAPPED_429_BODY = {
+    "error_code": 429,
+    "error_code_name": "FAIL",
+    "error_message": (
+        "429 The number of times the user invokes this API is too large. "
+        "Threshold: 4K times per user per hour."
+    ),
+}
+
+
+def _status_error(status: int, payload: dict) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://api.gitcode.com/api/v5/repos/openJiuwen/issues")
+    response = httpx.Response(status, json=payload, request=request)
+    return httpx.HTTPStatusError(
+        f"{status} body={json.dumps(payload)!r}",
+        request=request,
+        response=response,
+    )
+
+
+def test_wrapped_http_500_429_is_rate_limited() -> None:
+    from bot3_issue_sync.gitcode_client import (
+        _is_transient_gitcode_error,
+        is_gitcode_rate_limited,
+    )
+
+    wrapped = _status_error(500, _WRAPPED_429_BODY)
+    assert is_gitcode_rate_limited(wrapped) is True
+    assert _is_transient_gitcode_error(wrapped) is False
+
+    real_429 = _status_error(429, _WRAPPED_429_BODY)
+    assert is_gitcode_rate_limited(real_429) is True
+    assert _is_transient_gitcode_error(real_429) is False
+
+    server_error = _status_error(500, {"error_message": "internal"})
+    assert is_gitcode_rate_limited(server_error) is False
+    assert _is_transient_gitcode_error(server_error) is True
+
+
+def test_list_issue_types_does_not_cache_empty_catalog_on_quota() -> None:
+    """A quota window must not poison the process-lifetime type cache."""
+    quota = {"on": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if quota["on"]:
+            return httpx.Response(500, json=_WRAPPED_429_BODY)
+        if request.url.path.endswith("/issue_types"):
+            return httpx.Response(200, json=[{"id": 2, "title": "Feature"}])
+        return httpx.Response(200, json=[])
+
+    client = _client(httpx.MockTransport(handler))
+    assert client.list_issue_types("openJiuwen/test-sync") == []
+
+    quota["on"] = False
+    titles = [title for _, title in client.list_issue_types("openJiuwen/test-sync")]
+    assert titles == ["Feature"]
+
+
+def test_github_http_429_is_not_gitcode_rate_limited() -> None:
+    from bot3_issue_sync.gitcode_client import is_gitcode_rate_limited
+
+    request = httpx.Request("GET", "https://api.github.com/repos/gh/repo/issues/1")
+    response = httpx.Response(429, json={"message": "API rate limit exceeded"}, request=request)
+    github_429 = httpx.HTTPStatusError("429", request=request, response=response)
+    assert is_gitcode_rate_limited(github_429) is False
+
+    # GitHub wording must not trip the GitCode text fallbacks either.
+    wordy = httpx.Response(
+        429,
+        json={"message": "429 too many requests, please slow down"},
+        request=request,
+    )
+    assert (
+        is_gitcode_rate_limited(
+            httpx.HTTPStatusError("429", request=request, response=wordy)
+        )
+        is False
+    )
+
+
+def test_create_issue_does_not_inner_retry_wrapped_429() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(500, json=_WRAPPED_429_BODY)
+
+    client = GitCodeIssuesClient("tok", transport=httpx.MockTransport(handler), retry_attempts=3)
+    try:
+        client.create_issue("openJiuwen/test-sync", "t", "b")
+    except httpx.HTTPStatusError:
+        pass
+    else:
+        raise AssertionError("expected HTTPStatusError")
+    assert calls["n"] == 1

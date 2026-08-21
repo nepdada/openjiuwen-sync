@@ -22,12 +22,52 @@ GITCODE_API_BASE = "https://api.gitcode.com/api/v5"
 GITCODE_WEB_API_BASE = "https://web-api.gitcode.com"
 
 
+def is_gitcode_rate_limited(exc: BaseException) -> bool:
+    """True for GitCode quota errors, including HTTP 500 wrapping ``error_code:429``.
+
+    Inner ``retry_call`` must not treat these as ordinary 5xx retries — hammering
+    the same hour-window quota makes CrashLoop / log storms worse. Pending
+    webhook retry waits out the window instead.
+    """
+    text = str(exc).lower()
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None) if response is not None else None
+    request = getattr(exc, "request", None)
+    if request is None and response is not None:
+        request = getattr(response, "request", None)
+    url = str(getattr(request, "url", "") or "").lower()
+    on_gitcode = "gitcode.com" in url
+    if url and not on_gitcode:
+        # GitHub throttling has its own (much shorter) window and its own
+        # Retry-After handling; never route it into the GitCode quota wait.
+        return False
+    payload: Any = None
+    if response is not None:
+        try:
+            payload = response.json()
+        except Exception:  # noqa: BLE001 - body may be empty or not JSON
+            payload = None
+        body = getattr(response, "text", None) or ""
+        text = f"{text} {body}".lower()
+    if status == 429 and on_gitcode:
+        return True
+    if isinstance(payload, dict):
+        error_code = payload.get("error_code")
+        if error_code == 429 or str(error_code) == "429":
+            return True
+    if "429" in text and ("too large" in text or "too many" in text):
+        return True
+    return "the number of times the user invokes this api is too large" in text
+
+
 def _is_transient_gitcode_error(exc: BaseException) -> bool:
+    if is_gitcode_rate_limited(exc):
+        return False
     if isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
-        return status == 429 or 500 <= status < 600
+        return 500 <= status < 600
     return False
 
 
@@ -229,6 +269,7 @@ class GitCodeIssuesClient:
                 return list(cached)
 
         catalog: list[tuple[int, str]] = []
+        quota_exhausted = False
 
         for path in (
             f"/repos/{owner}/{repo_name}/issue_types",
@@ -238,19 +279,26 @@ class GitCodeIssuesClient:
         ):
             try:
                 raw = self._request("GET", path)
-            except httpx.HTTPStatusError:
+            except httpx.HTTPStatusError as exc:
+                if is_gitcode_rate_limited(exc):
+                    quota_exhausted = True
+                    break
                 continue
             catalog.extend(_parse_issue_type_entries(raw))
 
         # Types already used on issues (fills gaps when list endpoints are empty).
-        try:
-            raw = self._request(
-                "GET",
-                f"/repos/{owner}/{repo_name}/issues",
-                params={"state": "all", "per_page": "100"},
-            )
-        except httpx.HTTPStatusError:
-            raw = []
+        raw: Any = []
+        if not quota_exhausted:
+            try:
+                raw = self._request(
+                    "GET",
+                    f"/repos/{owner}/{repo_name}/issues",
+                    params={"state": "all", "per_page": "100"},
+                )
+            except httpx.HTTPStatusError as exc:
+                if is_gitcode_rate_limited(exc):
+                    quota_exhausted = True
+                raw = []
         if isinstance(raw, list):
             for issue in raw:
                 if not isinstance(issue, dict):
@@ -267,7 +315,10 @@ class GitCodeIssuesClient:
         for type_id, title in catalog:
             seen.setdefault(type_id, title)
         catalog = [(i, t) for i, t in seen.items()]
-        self._issue_type_cache[cache_key] = catalog
+        # A quota window would otherwise cache an empty catalog for the whole
+        # process lifetime, silently disabling issue-type resolution.
+        if not quota_exhausted:
+            self._issue_type_cache[cache_key] = catalog
         return list(catalog)
 
     def resolve_issue_category(

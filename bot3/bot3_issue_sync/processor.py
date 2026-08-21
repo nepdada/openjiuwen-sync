@@ -37,6 +37,7 @@ from shared.gitcode_comments.rules import denylist_block_reason
 
 from .field_sync import github_issue_fields, issue_field_fingerprint
 from .filters import is_github_pull_request_issue, is_security_issue
+from .gitcode_client import is_gitcode_rate_limited
 from .metadata import (
     format_github_comment_body,
     format_github_issue_body,
@@ -674,8 +675,16 @@ class IssueSyncProcessor:
         self._persist_mapping(mapping)
         return mapping, True, False
 
-    def _try_fetch_gitcode_issue(self, event: IssueEvent) -> dict[str, Any] | None:
-        """Best-effort GitCode issue detail; ``None`` on failure (caller may retry)."""
+    def _try_fetch_gitcode_issue(
+        self, event: IssueEvent, *, reraise_rate_limit: bool = False
+    ) -> dict[str, Any] | None:
+        """Best-effort GitCode issue detail; ``None`` on failure (caller may retry).
+
+        Security type lookup before create must not swallow GitCode quota errors:
+        those need the durable pending to wait out the hour window. Enrich after
+        a GitHub issue already exists stays best-effort (``reraise_rate_limit``
+        defaults to False).
+        """
         if self._gitcode_client is None:
             return None
         try:
@@ -683,6 +692,8 @@ class IssueSyncProcessor:
                 event.gitcode_repo, event.gitcode_issue_number
             )
         except Exception as exc:  # noqa: BLE001 - best-effort pre-create lookup
+            if reraise_rate_limit and is_gitcode_rate_limited(exc):
+                raise
             log(
                 "bot3",
                 f"gitcode issue detail fetch failed "
@@ -827,10 +838,17 @@ class IssueSyncProcessor:
 
         webhook_type = (event.issue_type or "").strip()
         webhook_hole_known = event.security_hole is not None
+        must_lookup = (
+            not webhook_type
+            and not webhook_hole_known
+            and bool(self._config.skip_issue_types)
+        )
         detail: dict[str, Any] | None = None
         detail_loaded = False
         if self._gitcode_client is not None:
-            detail = self._try_fetch_gitcode_issue(event)
+            detail = self._try_fetch_gitcode_issue(
+                event, reraise_rate_limit=must_lookup
+            )
             if detail is not None:
                 detail_loaded = True
                 api_type = _field_text_from_detail(

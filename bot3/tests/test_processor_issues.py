@@ -1117,6 +1117,73 @@ def test_defers_create_when_type_lookup_fails_and_webhook_has_no_type(
     assert store.seen_delivery("d-defer-1") is False
 
 
+def test_rate_limit_on_type_lookup_raises_instead_of_defer(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    import httpx
+
+    from bot3_issue_sync.gitcode_client import is_gitcode_rate_limited
+
+    request = httpx.Request("GET", "https://api.gitcode.com/api/v5/repos/gc/repo/issues/7")
+    payload = {
+        "error_code": 429,
+        "error_message": "429 The number of times the user invokes this API is too large.",
+    }
+    response = httpx.Response(500, json=payload, request=request)
+    quota = httpx.HTTPStatusError(
+        f"500 body={payload!r}", request=request, response=response
+    )
+    assert is_gitcode_rate_limited(quota) is True
+
+    class QuotaGitCode:
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            raise quota
+
+    processor = IssueSyncProcessor(
+        cfg,
+        StateStore(tmp_path / "state.json"),
+        fake_gh,
+        gitcode_client=QuotaGitCode(),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        processor.process(opened_event(issue_type=None, delivery_id="d-quota-1"))
+    assert fake_gh.created == []
+
+
+def test_rate_limit_on_enrich_does_not_fail_create_when_webhook_type_is_safe(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    import httpx
+
+    request = httpx.Request("GET", "https://api.gitcode.com/api/v5/repos/gc/repo/issues/7")
+    payload = {
+        "error_code": 429,
+        "error_message": "429 The number of times the user invokes this API is too large.",
+    }
+    response = httpx.Response(500, json=payload, request=request)
+    quota = httpx.HTTPStatusError(
+        f"500 body={payload!r}", request=request, response=response
+    )
+
+    class QuotaGitCode:
+        calls = 0
+
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            type(self).calls += 1
+            raise quota
+
+    QuotaGitCode.calls = 0
+    processor = IssueSyncProcessor(
+        cfg,
+        StateStore(tmp_path / "state.json"),
+        fake_gh,
+        gitcode_client=QuotaGitCode(),
+    )
+    assert processor.process(opened_event(issue_type="需求")) == "created"
+    assert len(fake_gh.created) == 1
+    assert QuotaGitCode.calls == 2
+
+
 def test_create_proceeds_when_lookup_fails_but_webhook_type_is_safe(
     tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
 ) -> None:

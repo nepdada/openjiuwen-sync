@@ -62,6 +62,12 @@ class Bot3Config:
     deferred_retry_base_seconds: float = 1.0
     deferred_retry_max_seconds: float = 60.0
     deferred_retry_max_attempts: int = 20
+    # GitCode quota (HTTP 429, or 500 wrapping error_code 429): wait this long
+    # before draining the durable pending again. Does not count toward abandon.
+    rate_limit_retry_seconds: float = 3600.0
+    # Ceiling on the total quota wait, so a permanently throttled token cannot
+    # pin the pending store forever. 0 disables the ceiling.
+    rate_limit_max_wait_seconds: float = 3 * 24 * 3600.0
     # Background re-drain so peer-visible / resurrected-safe pendings do not stall
     # when no new webhook arrives. 0 disables the loop (tests).
     pending_drain_interval_seconds: float = 10.0
@@ -257,6 +263,16 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
         ),
         deferred_retry_max_attempts=max(
             1, int(os.getenv("BOT3_DEFERRED_RETRY_MAX_ATTEMPTS", "20") or "20")
+        ),
+        rate_limit_retry_seconds=max(
+            1.0,
+            float(os.getenv("BOT3_RATE_LIMIT_RETRY_SECONDS", "3600") or "3600"),
+        ),
+        rate_limit_max_wait_seconds=max(
+            0.0,
+            float(
+                os.getenv("BOT3_RATE_LIMIT_MAX_WAIT_SECONDS", "259200") or "259200"
+            ),
         ),
         log_verbose=log_verbose,
         comment_prune_retention_days=max(

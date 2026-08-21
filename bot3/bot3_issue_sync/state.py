@@ -44,6 +44,10 @@ class PendingWebhook:
     headers: dict = field(default_factory=dict)
     created_at: str = ""
     attempts: int = 0
+    # Subset of ``attempts`` spent on GitCode quota errors. Kept monotonic (never
+    # decremented) so the shared-PVC merge, which prefers the higher ``attempts``
+    # row, cannot silently undo it and discard the long retry window.
+    rate_limited_attempts: int = 0
     # pending = accepted not done; scheduled = in memory queue; done = finished
     status: str = "pending"
     # ISO-8601 UTC; empty means eligible immediately.
@@ -509,6 +513,9 @@ class StateStore:
                     },
                     created_at=str(value.get("created_at") or ""),
                     attempts=int(value.get("attempts") or 0),
+                    rate_limited_attempts=int(
+                        value.get("rate_limited_attempts") or 0
+                    ),
                     status=str(value.get("status") or "pending"),
                     next_retry_at=str(value.get("next_retry_at") or ""),
                 )
@@ -1261,6 +1268,17 @@ class StateStore:
             if item is None:
                 return
             item.attempts += 1
+            self._dirty = True
+
+    def mark_pending_rate_limited(self, pending_id: str) -> None:
+        """Record that this attempt failed on a provider quota, not on our bug."""
+        with self._lock:
+            item = self._state.pending_webhooks.get(pending_id)
+            if item is None:
+                return
+            item.rate_limited_attempts = min(
+                item.attempts, item.rate_limited_attempts + 1
+            )
             self._dirty = True
 
     def pending_is_ready(

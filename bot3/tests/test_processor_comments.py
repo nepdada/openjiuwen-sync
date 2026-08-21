@@ -367,3 +367,31 @@ def test_comment_defers_when_parent_type_lookup_fails(
     assert fake_gh.created_issues == []
     assert fake_gh.created_comments == []
     assert store.seen_delivery("d-comment-defer") is False
+
+
+def test_comment_raises_when_parent_type_lookup_is_rate_limited(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    import httpx
+
+    request = httpx.Request("GET", "https://api.gitcode.com/api/v5/repos/gc/repo/issues/7")
+    payload = {
+        "error_code": 429,
+        "error_message": "429 The number of times the user invokes this API is too large.",
+    }
+    response = httpx.Response(500, json=payload, request=request)
+    quota = httpx.HTTPStatusError(
+        f"500 body={payload!r}", request=request, response=response
+    )
+
+    class QuotaGitCode:
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            raise quota
+
+    processor = IssueSyncProcessor(
+        cfg, StateStore(tmp_path / "state.json"), fake_gh, gitcode_client=QuotaGitCode()
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        processor.process(comment_event(issue_type=None, delivery_id="d-comment-quota"))
+    assert fake_gh.created_issues == []
+    assert fake_gh.created_comments == []

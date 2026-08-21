@@ -36,6 +36,8 @@ def test_load_config_defaults(monkeypatch, tmp_path: Path, github_app_env) -> No
     assert cfg.log_verbose is False
     assert cfg.comment_prune_retention_days == 90
     assert cfg.comment_prune_interval_seconds == 3600.0
+    assert cfg.rate_limit_retry_seconds == 3600.0
+    assert cfg.rate_limit_max_wait_seconds == 3 * 24 * 3600.0
 
 
 def test_load_config_skip_issue_types_env(
