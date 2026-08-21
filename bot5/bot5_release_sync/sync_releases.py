@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from gitcode_api import GitCode, GitCodeError
 from gitcode_api._exceptions import GitCodeHTTPStatusError
+from gitcode_api._retry import is_quota_exhausted, response_reports_quota
 from gitcode_api._models import Release as GCRelease
 
 from shared.github_app import GitHubAppAuth
@@ -360,6 +361,26 @@ def _http_error_detail(exc: httpx.HTTPError) -> str:
 _RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 
+def _is_gitcode_quota_error(exc: BaseException) -> bool:
+    """True when GitCode rejected the call for hourly quota, including 5xx wrapping 429.
+
+    Retrying inside the same quota window only burns more quota, so these must
+    fail immediately and wait for the next sync cycle.
+    """
+    if isinstance(exc, GitCodeHTTPStatusError):
+        return is_quota_exhausted(exc.status_code, getattr(exc, "payload", None))
+    if isinstance(exc, httpx.HTTPStatusError):
+        try:
+            url = str(exc.response.request.url).lower()
+        except RuntimeError:
+            url = ""
+        # GitHub throttling has its own window; never treat it as GitCode quota.
+        if url and "gitcode.com" not in url:
+            return False
+        return response_reports_quota(exc.response)
+    return False
+
+
 def _retry_transient(action, *, retries: int, label: str):
     """Retry ``action`` on transient network / rate-limit errors; return its result."""
     last_exc: Optional[BaseException] = None
@@ -372,10 +393,14 @@ def _retry_transient(action, *, retries: int, label: str):
                 return None
             if exc.response.status_code not in _RETRYABLE_HTTP_STATUS or attempt >= retries:
                 raise
+            if _is_gitcode_quota_error(exc):
+                raise
         except GitCodeHTTPStatusError as exc:
             # Streamed GitCode downloads raise this instead of httpx.HTTPStatusError.
             last_exc = exc
             if exc.status_code not in _RETRYABLE_HTTP_STATUS or attempt >= retries:
+                raise
+            if _is_gitcode_quota_error(exc):
                 raise
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError, OSError) as exc:
             last_exc = exc
@@ -455,6 +480,7 @@ def sync_repo_releases(
 
             gh_http_lock = threading.Lock()
             release_locks: Dict[int, threading.Lock] = {}
+            quota_exhausted = False
 
             for tag in sorted(gc_tags, key=sort_semantic_version):
                 if tag not in gc_releases:
@@ -645,6 +671,17 @@ def sync_repo_releases(
                                 label=f"download {file_name}",
                             )
                         except (GitCodeError, httpx.HTTPError, OSError) as exc:
+                            if _is_gitcode_quota_error(exc):
+                                # Every remaining asset would fail the same way until the
+                                # hour rolls over; one alert line beats one per asset.
+                                msg = (
+                                    f"{gc_user}/{gc_repo} tag {tag}: GitCode API quota exhausted"
+                                    f" (asset sync paused for repo, retried next cycle)"
+                                )
+                                result.sync_errors.append(msg)
+                                print(f"{Colors.RED}  x {msg}{Colors.END}", flush=True)
+                                quota_exhausted = True
+                                break
                             result.upload_failures += 1
                             msg = (
                                 f"{gh_user}/{gh_repo} tag {tag}: fail to download {file_name} from GitCode "
@@ -706,8 +743,17 @@ def sync_repo_releases(
                                 tmp_path.unlink(missing_ok=True)
                             except OSError:
                                 pass
-    except httpx.HTTPError as exc:
-        msg = f"{gc_user}/{gc_repo}: API error ({exc})"
+
+                if quota_exhausted:
+                    break
+    except (GitCodeError, httpx.HTTPError) as exc:
+        if _is_gitcode_quota_error(exc):
+            msg = (
+                f"{gc_user}/{gc_repo}: GitCode API quota exhausted"
+                f" (release sync paused for repo, retried next cycle)"
+            )
+        else:
+            msg = f"{gc_user}/{gc_repo}: API error ({exc})"
         result.sync_errors.append(msg)
         print(f"{Colors.RED}[bot5] {msg}{Colors.END}", flush=True)
 

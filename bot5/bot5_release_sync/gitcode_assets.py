@@ -7,7 +7,7 @@ release assets we stream into a file so peak RSS stays a small chunk buffer.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from gitcode_api import GitCode
@@ -60,15 +60,21 @@ def _stream_get_to_file(
         follow_redirects=True,
     ) as response:
         if response.status_code >= 400:
-            # Drain body so the connection can be reused / closed cleanly.
+            # Drain body so the connection can be reused / closed cleanly, and keep
+            # it as the payload so quota rejections stay recognizable upstream.
+            payload: Any = None
             try:
                 response.read()
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = response.text
             except httpx.HTTPError:
-                pass
+                payload = None
             raise GitCodeHTTPStatusError(
                 f"GitCode download failed: HTTP {response.status_code}",
                 status_code=response.status_code,
-                payload=None,
+                payload=payload,
             )
         return _stream_response_to_file(response, dest)
 

@@ -18,6 +18,7 @@ from ._retry import (
     DEFAULT_MAX_ATTEMPTS,
     is_retryable_http_status,
     parse_retry_after,
+    response_reports_quota,
     retry_delay_seconds,
 )
 from .constants import DEFAULT_BASE_URL, DEFAULT_CA_ENV, DEFAULT_TIMEOUT, DEFAULT_TOKEN_ENV
@@ -279,7 +280,9 @@ class SyncAPIClient(BaseGitCodeClient):
                 continue
 
             if not response.is_success and is_retryable_http_status(response.status_code):
-                if attempt < DEFAULT_MAX_ATTEMPTS:
+                # Quota rejections cannot clear within a retry window; fail fast so
+                # callers can wait out the hour.
+                if attempt < DEFAULT_MAX_ATTEMPTS and not response_reports_quota(response):
                     time.sleep(
                         retry_delay_seconds(
                             attempt=attempt,
@@ -384,7 +387,8 @@ class AsyncAPIClient(BaseGitCodeClient):
                 continue
 
             if not response.is_success and is_retryable_http_status(response.status_code):
-                if attempt < DEFAULT_MAX_ATTEMPTS:
+                # Quota rejections must not be retried.
+                if attempt < DEFAULT_MAX_ATTEMPTS and not response_reports_quota(response):
                     await asyncio.sleep(
                         retry_delay_seconds(
                             attempt=attempt,

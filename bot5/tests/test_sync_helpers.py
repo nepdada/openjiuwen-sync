@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from gitcode_api._exceptions import GitCodeHTTPStatusError
 
@@ -86,12 +87,91 @@ def test_retry_transient_retries_gitcode_http_status(
         calls["n"] += 1
         if calls["n"] < 3:
             raise GitCodeHTTPStatusError(
-                "rate limited", status_code=429, payload=None
+                "service unavailable", status_code=503, payload=None
             )
         return "ok"
 
     assert _retry_transient(flaky, retries=3, label="download asset") == "ok"
     assert calls["n"] == 3
+
+
+@pytest.mark.parametrize(
+    "status,payload",
+    [
+        (429, None),
+        (500, {"error_code": 429, "error_message": "invokes this api is too large"}),
+    ],
+)
+def test_retry_transient_does_not_retry_gitcode_quota(
+    monkeypatch: pytest.MonkeyPatch, status: int, payload: object
+) -> None:
+    monkeypatch.setattr("bot5_release_sync.sync_releases.time.sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def quota_limited() -> str:
+        calls["n"] += 1
+        raise GitCodeHTTPStatusError("quota", status_code=status, payload=payload)
+
+    with pytest.raises(GitCodeHTTPStatusError):
+        _retry_transient(quota_limited, retries=3, label="download asset")
+    assert calls["n"] == 1
+
+
+def test_retry_transient_does_not_retry_wrapped_quota_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("bot5_release_sync.sync_releases.time.sleep", lambda _s: None)
+    calls = {"n": 0}
+    request = httpx.Request("POST", "https://api.gitcode.com/api/v5/repos/o/r/releases")
+    response = httpx.Response(
+        500, json={"error_code": 429, "error_message": "too large"}, request=request
+    )
+
+    def quota_limited() -> str:
+        calls["n"] += 1
+        raise httpx.HTTPStatusError("quota", request=request, response=response)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        _retry_transient(quota_limited, retries=3, label="upload asset")
+    assert calls["n"] == 1
+
+
+def test_retry_transient_still_retries_github_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("bot5_release_sync.sync_releases.time.sleep", lambda _s: None)
+    calls = {"n": 0}
+    request = httpx.Request("POST", "https://api.github.com/repos/o/r/releases")
+    response = httpx.Response(
+        429, json={"message": "too many requests"}, request=request
+    )
+
+    def throttled() -> str:
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise httpx.HTTPStatusError("throttled", request=request, response=response)
+        return "ok"
+
+    assert _retry_transient(throttled, retries=3, label="upload asset") == "ok"
+    assert calls["n"] == 2
+
+
+def test_retry_transient_still_retries_github_500(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("bot5_release_sync.sync_releases.time.sleep", lambda _s: None)
+    calls = {"n": 0}
+    request = httpx.Request("POST", "https://api.github.com/repos/o/r/releases")
+    response = httpx.Response(500, json={"message": "server error"}, request=request)
+
+    def flaky() -> str:
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise httpx.HTTPStatusError("boom", request=request, response=response)
+        return "ok"
+
+    assert _retry_transient(flaky, retries=3, label="upload asset") == "ok"
+    assert calls["n"] == 2
 
 
 def test_retry_transient_does_not_retry_gitcode_4xx(
