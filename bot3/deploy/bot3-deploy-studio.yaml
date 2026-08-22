@@ -48,6 +48,10 @@ spec:
               value: "8086"
             - name: BOT3_STATE_RELOAD_ON_SAVE
               value: "true"
+            # Cap in-memory lanes so a webhook burst cannot spawn hundreds of
+            # waiting threads and push the 1Gi limit. Overflow stays on disk.
+            - name: BOT3_WEBHOOK_QUEUE_MAX_SIZE
+              value: "100"
             - name: BOT3_BOT1_STATE_FILE
               value: /data/bot1/bot1-state.json
             - name: BOT3_BOT4_STATE_FILE
@@ -134,9 +138,9 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 256Mi
-            limits:
               memory: 512Mi
+            limits:
+              memory: 1Gi
       volumes:
         - name: data
           persistentVolumeClaim:

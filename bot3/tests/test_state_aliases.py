@@ -54,6 +54,70 @@ def test_get_issue_migrates_former_gitcode_key(tmp_path: Path) -> None:
     assert store.get_issue_by_id("gc/new", "9") is mapping
 
 
+def test_put_issue_migrates_former_gitcode_key(tmp_path: Path) -> None:
+    """Rebind guard must not block alias migration onto the canonical key."""
+    path = tmp_path / "bot3-issue-state.json"
+    path.write_text(
+        """
+{
+  "issues": {
+    "gc/old#1": {
+      "gitcode_repo": "gc/old",
+      "gitcode_issue_number": 1,
+      "github_repo": "gh/old",
+      "github_issue_number": 10
+    }
+  }
+}
+""".strip(),
+        encoding="utf-8",
+    )
+    store = StateStore(path, mirror_map=_renamed_map())
+    store.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/old",
+            gitcode_issue_number=1,
+            github_repo="gh/old",
+            github_issue_number=10,
+        )
+    )
+
+    mapping = store.get_issue("gc/new", 1)
+    assert mapping is not None
+    assert mapping.gitcode_repo == "gc/new"
+    assert mapping.github_repo == "gh/new"
+    assert mapping.github_issue_number == 10
+    assert "gc/old#1" not in store._state.issues
+    assert "gc/new#1" in store._state.issues
+
+
+def test_put_issue_same_github_issue_after_repo_rename(tmp_path: Path) -> None:
+    """Canonical GitHub rename is the same issue, not a steal."""
+    path = tmp_path / "bot3-issue-state.json"
+    store = StateStore(path, mirror_map=_renamed_map())
+    store.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/new",
+            gitcode_issue_number=1,
+            github_repo="gh/old",
+            github_issue_number=10,
+        )
+    )
+    store.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/new",
+            gitcode_issue_number=1,
+            github_repo="gh/new",
+            github_issue_number=10,
+        )
+    )
+
+    mapping = store.get_issue("gc/new", 1)
+    assert mapping is not None
+    assert mapping.github_repo == "gh/new"
+    assert mapping.github_issue_number == 10
+
+
 def test_uninvolved_repo_is_not_rewritten(tmp_path: Path) -> None:
     path = tmp_path / "bot3-issue-state.json"
     store = StateStore(path, mirror_map=_renamed_map())

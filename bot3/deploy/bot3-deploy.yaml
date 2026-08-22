@@ -54,6 +54,10 @@ spec:
               value: "8085"
             - name: BOT3_STATE_RELOAD_ON_SAVE
               value: "true"
+            # Cap in-memory lanes so a webhook burst cannot spawn hundreds of
+            # waiting threads and push the 1Gi limit. Overflow stays on disk.
+            - name: BOT3_WEBHOOK_QUEUE_MAX_SIZE
+              value: "100"
             # GitHub App (required) — share Bot2 studio App secret / openjiuwen-ai-bot.pem
             - name: GITHUB_APP_ID
               valueFrom:
@@ -126,9 +130,9 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 256Mi
-            limits:
               memory: 512Mi
+            limits:
+              memory: 1Gi
       volumes:
         - name: data
           persistentVolumeClaim:

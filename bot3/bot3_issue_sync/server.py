@@ -364,7 +364,7 @@ def start_server(
 
     issue_queue = queue or IssueSyncQueue(
         max_concurrent=int(getattr(config, "webhook_max_concurrent", 10) or 10),
-        queue_max_size=int(getattr(config, "webhook_queue_max_size", 500) or 500),
+        queue_max_size=int(getattr(config, "webhook_queue_max_size", 100) or 100),
         on_capacity_freed=_drain_pendings,
     )
 

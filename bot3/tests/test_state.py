@@ -18,6 +18,64 @@ def test_load_missing_file_empty(tmp_path: Path) -> None:
     assert store.get_issue("gc/r", 1) is None
 
 
+def test_put_issue_refuses_to_rebind_gitcode_key_to_another_github_issue(
+    tmp_path: Path,
+) -> None:
+    """A GitCode mirror must not be stolen from the GitHub issue it belongs to.
+
+    Forward create and reverse create race on the same key; a silent rebind
+    leaves the original GitHub issue unmapped, which re-triggers reverse create
+    (agent-core#809).
+    """
+    store = StateStore(tmp_path / "bot3-issue-state.json")
+    store.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/r",
+            gitcode_issue_number=1597,
+            github_repo="gh/r",
+            github_issue_number=809,
+        )
+    )
+    store.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/r",
+            gitcode_issue_number=1597,
+            github_repo="gh/r",
+            github_issue_number=810,
+        )
+    )
+
+    assert store.get_issue("gc/r", 1597).github_issue_number == 809
+    assert store.get_issue_by_github("gh/r", 809) is not None
+    assert store.get_issue_by_github("gh/r", 810) is None
+
+
+def test_reverse_create_inflight_survives_reload_and_clears_on_put(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "bot3-issue-state.json"
+    store = StateStore(path)
+    store.mark_reverse_create_inflight("gh/r", 809)
+    store.save()
+
+    raw = json.loads(path.read_text())
+    assert "gh/r#809" in raw["reverse_create_inflight"]
+
+    reloaded = StateStore(path)
+    assert reloaded.has_reverse_create_inflight("gh/r", 809) is True
+
+    reloaded.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/r",
+            gitcode_issue_number=1643,
+            github_repo="gh/r",
+            github_issue_number=809,
+        )
+    )
+    reloaded.save()
+    assert StateStore(path).has_reverse_create_inflight("gh/r", 809) is False
+
+
 def test_put_issue_roundtrip_atomic(tmp_path: Path) -> None:
     path = tmp_path / "bot3-issue-state.json"
     store = StateStore(path)

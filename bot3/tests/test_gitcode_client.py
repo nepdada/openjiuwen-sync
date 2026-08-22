@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 from bot3_issue_sync.gitcode_client import GitCodeIssuesClient
 
@@ -646,3 +647,81 @@ def test_create_issue_does_not_inner_retry_wrapped_429() -> None:
     else:
         raise AssertionError("expected HTTPStatusError")
     assert calls["n"] == 1
+
+
+def test_create_issue_does_not_retry_plain_500() -> None:
+    """GitCode may have created the issue before answering 500.
+
+    Replaying a non-idempotent POST is how one GitHub issue turned into a
+    pile of GitCode mirrors (agent-core#809).
+    """
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(500, json={"message": "internal error"})
+
+    client = GitCodeIssuesClient("tok", transport=httpx.MockTransport(handler), retry_attempts=3)
+    with pytest.raises(httpx.HTTPStatusError):
+        client.create_issue("openJiuwen/test-sync", "t", "b")
+    assert calls["n"] == 1
+
+
+def test_create_issue_comment_does_not_retry_read_timeout() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    client = GitCodeIssuesClient("tok", transport=httpx.MockTransport(handler), retry_attempts=3)
+    with pytest.raises(httpx.ReadTimeout):
+        client.create_issue_comment("openJiuwen/test-sync", 7, "body")
+    assert calls["n"] == 1
+
+
+def test_create_issue_still_retries_connect_error() -> None:
+    """A connection that never opened cannot have created anything."""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(201, json={"number": 12})
+
+    client = GitCodeIssuesClient("tok", transport=httpx.MockTransport(handler), retry_attempts=3)
+    assert client.create_issue("openJiuwen/test-sync", "t", "b") == {"number": 12}
+    assert calls["n"] == 2
+
+
+def test_get_issue_still_retries_500() -> None:
+    """Idempotent reads keep the old transient retry behaviour."""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(500, json={"message": "internal error"})
+        return httpx.Response(200, json={"number": 7})
+
+    client = GitCodeIssuesClient("tok", transport=httpx.MockTransport(handler), retry_attempts=3)
+    assert client.get_issue("openJiuwen/test-sync", 7) == {"number": 7}
+    assert calls["n"] == 3
+
+
+def test_list_issues_paginates_with_state_all() -> None:
+    pages = {"1": [{"number": 3}, {"number": 2}], "2": [{"number": 1}]}
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.params.get("state", ""))
+        assert request.url.path == "/api/v5/repos/openJiuwen/test-sync/issues"
+        page = request.url.params.get("page", "1")
+        return httpx.Response(200, json=pages.get(page, []))
+
+    client = _client(httpx.MockTransport(handler))
+    issues = client.list_issues("openJiuwen/test-sync", per_page=2, max_pages=5)
+
+    assert [item["number"] for item in issues] == [3, 2, 1]
+    assert seen == ["all", "all"]

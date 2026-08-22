@@ -55,7 +55,7 @@ class Bot3Config:
     bot4_state_file: Optional[Path] = None
     bot0_state_file: Optional[Path] = None
     webhook_max_concurrent: int = 10
-    webhook_queue_max_size: int = 500
+    webhook_queue_max_size: int = 100
     pending_webhook_max: int = 5000
     state_reload_on_save: bool = True
     state_pretty_json: bool = False
@@ -244,7 +244,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
             1, int(os.getenv("BOT3_WEBHOOK_MAX_CONCURRENT", "10"))
         ),
         webhook_queue_max_size=max(
-            1, int(os.getenv("BOT3_WEBHOOK_QUEUE_MAX_SIZE", "500"))
+            1, int(os.getenv("BOT3_WEBHOOK_QUEUE_MAX_SIZE", "100"))
         ),
         pending_webhook_max=max(
             1, int(os.getenv("BOT3_PENDING_WEBHOOK_MAX", "5000"))

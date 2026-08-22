@@ -298,13 +298,9 @@ class IssueSyncProcessor:
             return self._process_comment(event, github_repo)
 
         if isinstance(event, IssueOpened):
-            meta = self._parse_issue_meta(event.body)
-            if is_create_echo(
-                meta_source=(meta or {}).get("source"), inbound_side="gitcode"
-            ):
-                if self._recover_issue_create_echo(event, github_repo, meta):
-                    return self._finish(event, "recovered", "recovered create-echo mapping")
-                return self._finish(event, "skipped", "invalid create-echo metadata")
+            echo = self._handle_gitcode_create_echo(event, github_repo)
+            if echo is not None:
+                return echo
             mapping, _, ambiguous_recovery = self._get_or_recover(event, github_repo)
             if ambiguous_recovery:
                 return self._finish(event, "skipped", "ambiguous recovery match")
@@ -324,6 +320,11 @@ class IssueSyncProcessor:
                 return self._finish(event, "skipped", "skipped issue type")
             if skip == "defer":
                 return self._finish(event, "deferred", "issue type lookup failed")
+            echo = self._handle_gitcode_create_echo(
+                event, github_repo, detail=detail
+            )
+            if echo is not None:
+                return echo
             mapping = self._create_issue(
                 event,
                 github_repo,
@@ -344,6 +345,11 @@ class IssueSyncProcessor:
                     return self._finish(event, "skipped", "skipped issue type")
                 if skip == "defer":
                     return self._finish(event, "deferred", "issue type lookup failed")
+                echo = self._handle_gitcode_create_echo(
+                    event, github_repo, detail=detail
+                )
+                if echo is not None:
+                    return echo
                 self._create_issue(
                     event,
                     github_repo,
@@ -1364,6 +1370,38 @@ class IssueSyncProcessor:
             return parse_comment_meta(body)
         except (TypeError, ValueError):
             return None
+
+    def _handle_gitcode_create_echo(
+        self,
+        event: IssueEvent,
+        github_repo: str,
+        *,
+        detail: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Skip GitHub create when this GitCode issue was opened by reverse sync.
+
+        GitCode ``opened`` webhooks often omit the HTML meta block. If ``detail``
+        is the GET /issues payload, parse its body as a fallback.
+        """
+        meta = self._parse_issue_meta(event.body)
+        if not is_create_echo(
+            meta_source=(meta or {}).get("source"), inbound_side="gitcode"
+        ):
+            meta = self._parse_issue_meta(self._detail_body(detail))
+        if not is_create_echo(
+            meta_source=(meta or {}).get("source"), inbound_side="gitcode"
+        ):
+            return None
+        if self._recover_issue_create_echo(event, github_repo, meta):
+            return self._finish(event, "recovered", "recovered create-echo mapping")
+        return self._finish(event, "skipped", "invalid create-echo metadata")
+
+    @staticmethod
+    def _detail_body(detail: dict[str, Any] | None) -> str:
+        if not detail:
+            return ""
+        body = detail.get("body") or detail.get("description") or ""
+        return body if isinstance(body, str) else str(body)
 
     def _recover_issue_create_echo(
         self, event: IssueEvent, github_repo: str, meta: dict[str, str] | None

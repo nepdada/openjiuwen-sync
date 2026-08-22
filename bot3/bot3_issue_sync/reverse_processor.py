@@ -22,6 +22,7 @@ from .echo import (
 )
 
 from .field_sync import gitcode_issue_fields_from_github, issue_field_fingerprint
+from .gitcode_client import create_may_have_written
 from .github_events import (
     GitHubCommentCreated,
     GitHubCommentDeleted,
@@ -62,6 +63,64 @@ def _reverse_create_lock(
             lock = threading.Lock()
             _reverse_create_locks[key] = lock
         return lock
+
+
+def _find_gitcode_mirror(
+    client: Any,
+    gitcode_repo: str,
+    github_repo: str,
+    github_issue_number: int,
+    mirror_map: MirrorMap | None = None,
+) -> tuple[int, str] | None:
+    """Find an existing GitCode mirror of a GitHub issue by its hidden metadata.
+
+    ``create_issue`` is not idempotent: a create whose response never came back
+    (5xx after the write, read timeout, OOM kill) still left a mirror on
+    GitCode, and a missing local mapping is not proof that it did not. Returns
+    the earliest match so an already duplicated set collapses onto one issue
+    instead of growing (agent-core#809).
+    """
+    lister = getattr(client, "list_issues", None)
+    if lister is None:
+        return None
+    matches: list[tuple[int, str]] = []
+    for candidate in lister(gitcode_repo, state="all"):
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            number = int(candidate.get("number"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        body = candidate.get("body") or candidate.get("description") or ""
+        if not isinstance(body, str):
+            continue
+        try:
+            meta = parse_issue_meta(body)
+        except (TypeError, ValueError):
+            meta = None
+        if not meta or (meta.get("source") or "").strip() != "github":
+            continue
+        meta_repo = (meta.get("github_repo") or "").strip()
+        if not meta_repo:
+            continue
+        if mirror_map is not None:
+            if not mirror_map.same_github(meta_repo, github_repo):
+                continue
+        elif meta_repo != github_repo:
+            continue
+        try:
+            meta_number = int(meta.get("github_issue_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if meta_number != int(github_issue_number):
+            continue
+        issue_id = candidate.get("id") or meta.get("gitcode_issue_id") or ""
+        matches.append((number, str(issue_id)))
+    if not matches:
+        return None
+    return min(matches, key=lambda item: item[0])
 
 
 class ReverseIssueSyncProcessor:
@@ -520,27 +579,125 @@ class ReverseIssueSyncProcessor:
                 github_issue_number=github_number,
             )
         )
+        # put_issue refuses to take a mirror away from another GitHub issue;
+        # claiming recovery then would hide the conflict.
+        if self._state.get_issue_by_github(event.github_repo, github_number) is None:
+            return False
         self._state.save()
         return True
+
+    def _adopt_existing_gitcode_mirror(
+        self, event: GitHubIssueEvent, gitcode_repo: str
+    ) -> IssueMapping | None:
+        """Persist and return a mapping for a mirror GitCode already holds."""
+        found = _find_gitcode_mirror(
+            self._gitcode_client,
+            gitcode_repo,
+            event.github_repo,
+            event.github_issue_number,
+            self._config.mirror_map,
+        )
+        if found is None:
+            return None
+        gitcode_number, gitcode_issue_id = found
+        mapping = IssueMapping(
+            gitcode_repo=gitcode_repo,
+            gitcode_issue_number=gitcode_number,
+            gitcode_issue_id=gitcode_issue_id,
+            github_repo=event.github_repo,
+            github_issue_number=event.github_issue_number,
+        )
+        self._state.put_issue(mapping)
+        # The mirror can already belong to another GitHub issue, in which case
+        # put_issue refuses the rebind. Reporting success then would leave this
+        # issue unmapped forever, so confirm the binding landed.
+        stored = self._state.get_issue_by_github(
+            event.github_repo, event.github_issue_number
+        )
+        if stored is None:
+            return None
+        self._state.save()
+        log(
+            "bot3",
+            f"reverse adopted existing GitCode mirror {gitcode_repo}#{gitcode_number} "
+            f"for {event.github_repo}#{event.github_issue_number}",
+        )
+        return stored
+
+    def _clear_create_inflight(self, event: GitHubIssueEvent) -> None:
+        self._state.clear_reverse_create_inflight(
+            event.github_repo, event.github_issue_number
+        )
+        self._state.save()
 
     def _create_issue(
         self, event: GitHubIssueEvent, gitcode_repo: str, *, finish: bool = True
     ) -> str:
+        scanned = self._state.has_reverse_create_inflight(
+            event.github_repo, event.github_issue_number
+        )
+        if scanned and self._adopt_existing_gitcode_mirror(event, gitcode_repo) is not None:
+            return (
+                self._finish(event, "recovered", "adopted GitCode mirror after in-flight create")
+                if finish
+                else "recovered"
+            )
+        # Disk checkpoint before POST so an OOM/CrashLoop retry can adopt
+        # instead of opening a second GitCode issue.
+        self._state.mark_reverse_create_inflight(
+            event.github_repo, event.github_issue_number
+        )
+        self._state.save()
         raw_labels = list(event.labels) if event.labels is not None else None
         labels, issue_type, priority = gitcode_issue_fields_from_github(
             labels=raw_labels, issue_type=event.issue_type
         )
         initial_body = self._render_body(event, gitcode_repo)
-        created = self._gitcode_client.create_issue(
-            gitcode_repo,
-            event.title,
-            initial_body,
-            issue_type=issue_type,
-            priority=priority,
-        )
+        try:
+            created = self._gitcode_client.create_issue(
+                gitcode_repo,
+                event.title,
+                initial_body,
+                issue_type=issue_type,
+                priority=priority,
+            )
+        except Exception as exc:
+            # Happy-path creates do not list the repo (quota). Scan only when
+            # this POST may already have written an unmapped mirror, and only
+            # once per attempt: the pre-POST scan above is recent enough.
+            if create_may_have_written(exc):
+                if (
+                    not scanned
+                    and self._adopt_existing_gitcode_mirror(event, gitcode_repo) is not None
+                ):
+                    return (
+                        self._finish(
+                            event, "recovered", "adopted GitCode mirror after lost create"
+                        )
+                        if finish
+                        else "recovered"
+                    )
+                # A miss is not proof: GitCode may answer the list from an index
+                # that does not show the issue this POST just wrote. Keep the
+                # mark so the retry scans again instead of creating a duplicate.
+                raise
+            # Nothing was written (connect failure, quota, 4xx): drop the mark
+            # so retries go straight to the POST without spending list quota.
+            self._clear_create_inflight(event)
+            raise
         try:
             gitcode_number = int(created["number"])
         except (KeyError, TypeError, ValueError) as exc:
+            # The issue exists on GitCode even though we cannot read its number;
+            # find it instead of retrying into another duplicate.
+            if self._adopt_existing_gitcode_mirror(event, gitcode_repo) is not None:
+                return (
+                    self._finish(
+                        event, "recovered", "adopted GitCode mirror after unparsable create"
+                    )
+                    if finish
+                    else "recovered"
+                )
             raise ValueError("GitCode create response missing issue number") from exc
         mapping = IssueMapping(
             gitcode_repo=gitcode_repo,
@@ -549,6 +706,11 @@ class ReverseIssueSyncProcessor:
             github_repo=event.github_repo,
             github_issue_number=event.github_issue_number,
         )
+        # Persist identity before the local body rewrite / fingerprint work,
+        # which can raise on its own. GitCode-side duplicates are guarded by
+        # _adopt_existing_gitcode_mirror, not by this ordering.
+        self._state.put_issue(mapping)
+        self._state.save()
         user_body = self._gitcode_user_body(event.body, event.github_repo)
         # Stamp field_hash + field_write_at *before* label/type enrichment.
         # GitCode fires IssueUpdated with default type (e.g. Experience-Feedback)
@@ -557,7 +719,6 @@ class ReverseIssueSyncProcessor:
         intended_field_hash = issue_field_fingerprint(
             labels=labels, priority=priority, issue_type=issue_type
         )
-        self._state.put_issue(mapping)
         self._state.set_issue_sync_meta(
             gitcode_repo,
             gitcode_number,

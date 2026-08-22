@@ -71,6 +71,37 @@ def _is_transient_gitcode_error(exc: BaseException) -> bool:
     return False
 
 
+def _never_reached_gitcode(exc: BaseException) -> bool:
+    """True only for failures that prove GitCode never saw the request.
+
+    Retry policy for non-idempotent writes. A 5xx or a read timeout can arrive
+    *after* GitCode created the issue/comment, so replaying the POST duplicates
+    it (agent-core#809). A connection that never opened cannot have.
+    """
+    if is_gitcode_rate_limited(exc):
+        return False
+    return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+
+
+def create_may_have_written(exc: BaseException) -> bool:
+    """True when a failed POST may still have created the GitCode issue.
+
+    Used to decide whether a list-and-adopt scan is worth the quota. Connect
+    failures and quota rejections are not: the former never arrived, the latter
+    would make the scan fail the same way.
+    """
+    if is_gitcode_rate_limited(exc) or _never_reached_gitcode(exc):
+        return False
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500
+    return False
+
+
+_NON_IDEMPOTENT_METHODS = frozenset({"POST"})
+
+
 DEFAULT_LABEL_COLOR = "#428BCA"
 
 
@@ -158,6 +189,40 @@ class GitCodeIssuesClient:
                 "GET",
                 path,
                 params={"per_page": str(per_page), "page": str(page)},
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            results.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < per_page:
+                break
+        return results
+
+    def list_issues(
+        self,
+        repo: str,
+        *,
+        state: str = "all",
+        per_page: int = 100,
+        max_pages: int = 2,
+    ) -> list[dict[str, Any]]:
+        """List repository issues, newest first, for mirror lookup."""
+        if not 1 <= per_page <= 100:
+            raise ValueError("per_page must be between 1 and 100")
+        if max_pages < 1:
+            raise ValueError("max_pages must be >= 1")
+        path = f"/repos/{self._repo_path(repo)}/issues"
+        results: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            batch = self._request(
+                "GET",
+                path,
+                params={
+                    "state": state,
+                    "sort": "created",
+                    "direction": "desc",
+                    "per_page": str(per_page),
+                    "page": str(page),
+                },
             )
             if not isinstance(batch, list) or not batch:
                 break
@@ -765,10 +830,15 @@ class GitCodeIssuesClient:
                 raise
             return _parse_response_json(response)
 
+        should_retry = (
+            _never_reached_gitcode
+            if method.upper() in _NON_IDEMPOTENT_METHODS
+            else _is_transient_gitcode_error
+        )
         return retry_call(
             send,
             max_attempts=self._retry_attempts,
-            should_retry=_is_transient_gitcode_error,
+            should_retry=should_retry,
         )
 
     @staticmethod

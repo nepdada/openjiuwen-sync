@@ -157,6 +157,10 @@ class _Bot3State:
     github_comment_index: dict[str, str] = field(default_factory=dict)
     processed_deliveries: list[str] = field(default_factory=list)
     pending_webhooks: dict[str, PendingWebhook] = field(default_factory=dict)
+    # GitHub issue keys whose reverse create POST may already have written.
+    # Survives OOM so a retry can list-and-adopt instead of opening another
+    # GitCode issue (agent-core#809).
+    reverse_create_inflight: dict[str, str] = field(default_factory=dict)
 
 
 def issue_key(gitcode_repo: str, number: int) -> str:
@@ -173,6 +177,18 @@ def _issue_id_index_key(gitcode_repo: str, issue_id: str) -> str:
 
 def github_issue_index_key(github_repo: str, github_issue_number: int) -> str:
     return f"{github_repo}#{github_issue_number}"
+
+
+def _parse_inflight_map(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        text = str(key or "").strip()
+        if not text:
+            continue
+        out[text] = str(value or "")
+    return out
 
 
 def github_comment_index_key(github_repo: str, github_comment_id: int) -> str:
@@ -267,6 +283,7 @@ def _merge_states(
     locally_added_pendings: set[str] | None = None,
     locally_added_comments: set[str] | None = None,
     deleted_issues: set[str] | None = None,
+    deleted_inflight: set[str] | None = None,
 ) -> _Bot3State:
     """Union disk + in-memory mutations for cross-process save safety."""
     issues = dict(disk.issues)
@@ -294,6 +311,11 @@ def _merge_states(
     if overflow > 0:
         del deliveries[:overflow]
 
+    inflight = dict(disk.reverse_create_inflight)
+    inflight.update(memory.reverse_create_inflight)
+    for key in deleted_inflight or ():
+        inflight.pop(key, None)
+
     merged = _Bot3State(
         issues=issues,
         comments=comments,
@@ -304,6 +326,7 @@ def _merge_states(
             deleted_pendings=deleted_pendings or set(),
             locally_added_pendings=locally_added_pendings or set(),
         ),
+        reverse_create_inflight=inflight,
     )
     _rebuild_indexes(merged)
     return merged
@@ -384,6 +407,7 @@ class StateStore:
         self._deleted_comments: set[str] = set()
         self._deleted_pendings: set[str] = set()
         self._deleted_issues: set[str] = set()
+        self._deleted_inflight: set[str] = set()
         # Pendings/comments created by this process and not yet known to be on
         # disk. Prevents merge-on-save from resurrecting peer-deleted rows that
         # still linger in memory from an older shared-PVC snapshot.
@@ -437,6 +461,7 @@ class StateStore:
             locally_added_pendings=self._locally_added_pendings,
             locally_added_comments=self._locally_added_comments,
             deleted_issues=self._deleted_issues,
+            deleted_inflight=self._deleted_inflight,
         )
         # Anything present on disk no longer needs the local-add carve-out.
         self._locally_added_pendings -= set(disk.pending_webhooks)
@@ -531,6 +556,9 @@ class StateStore:
             pending_webhooks={
                 k: v for k, v in pending_webhooks.items() if v.status != "done"
             },
+            reverse_create_inflight=_parse_inflight_map(
+                raw.get("reverse_create_inflight")
+            ),
         )
         _rebuild_indexes(state)
         return state
@@ -553,6 +581,7 @@ class StateStore:
                 for key, item in state.pending_webhooks.items()
                 if item.status != "done"
             },
+            "reverse_create_inflight": dict(state.reverse_create_inflight),
         }
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{self._path.name}.", suffix=".tmp", dir=self._path.parent
@@ -584,10 +613,12 @@ class StateStore:
                     locally_added_pendings=self._locally_added_pendings,
                     locally_added_comments=self._locally_added_comments,
                     deleted_issues=self._deleted_issues,
+                    deleted_inflight=self._deleted_inflight,
                 )
             self._deleted_comments.clear()
             self._deleted_pendings.clear()
             self._deleted_issues.clear()
+            self._deleted_inflight.clear()
             self._write_unlocked(self._state)
             # After a successful write, local adds are durable on disk.
             self._locally_added_pendings -= set(self._state.pending_webhooks)
@@ -790,11 +821,20 @@ class StateStore:
             self._sync_from_disk_if_stale_unlocked()
             return self._get_issue_unlocked(gitcode_repo, number)
 
-    def put_issue(self, mapping: IssueMapping) -> None:
+    def put_issue(self, mapping: IssueMapping, *, allow_rebind: bool = False) -> None:
+        """Store a mapping. Refuses to move a GitCode issue to another GitHub issue.
+
+        Forward create and reverse create race on the same GitCode key. A silent
+        rebind leaves the original GitHub issue unmapped, which makes reverse
+        sync open yet another GitCode mirror (agent-core#809). Meta-driven
+        recovery is authoritative and passes ``allow_rebind``.
+        """
         with self._lock:
             mapping.gitcode_repo = self._canonical_gitcode(mapping.gitcode_repo)
             mapping.github_repo = self._canonical_github(mapping.github_repo)
             key = issue_key(mapping.gitcode_repo, mapping.gitcode_issue_number)
+            if not allow_rebind and self._would_rebind_unlocked(key, mapping):
+                return
             now = _utc_now()
             if not mapping.created_at:
                 mapping.created_at = now
@@ -805,8 +845,72 @@ class StateStore:
                     self._state.issues.pop(old_key, None)
                     self._deleted_issues.add(old_key)
             self._state.issues[key] = mapping
+            if mapping.github_repo and mapping.github_issue_number:
+                self._clear_reverse_create_inflight_unlocked(
+                    mapping.github_repo, mapping.github_issue_number
+                )
             _rebuild_indexes(self._state)
             self._dirty = True
+
+    def _would_rebind_unlocked(self, key: str, mapping: IssueMapping) -> bool:
+        existing = self._state.issues.get(key)
+        if existing is None:
+            return False
+        if not existing.github_issue_number or not mapping.github_issue_number:
+            return False
+        same_issue = (
+            existing.github_issue_number == mapping.github_issue_number
+            and self._canonical_github(existing.github_repo)
+            == self._canonical_github(mapping.github_repo)
+        )
+        if same_issue:
+            return False
+        log(
+            "bot3",
+            f"refusing to rebind {key} from GitHub "
+            f"{existing.github_repo}#{existing.github_issue_number} to "
+            f"{mapping.github_repo}#{mapping.github_issue_number}",
+        )
+        return True
+
+    def _inflight_key(self, github_repo: str, github_issue_number: int) -> str:
+        return github_issue_index_key(
+            self._canonical_github(github_repo), int(github_issue_number)
+        )
+
+    def mark_reverse_create_inflight(
+        self, github_repo: str, github_issue_number: int
+    ) -> None:
+        with self._lock:
+            key = self._inflight_key(github_repo, github_issue_number)
+            self._state.reverse_create_inflight[key] = _utc_now()
+            self._deleted_inflight.discard(key)
+            self._dirty = True
+
+    def has_reverse_create_inflight(
+        self, github_repo: str, github_issue_number: int
+    ) -> bool:
+        with self._lock:
+            self._sync_from_disk_if_stale_unlocked()
+            key = self._inflight_key(github_repo, github_issue_number)
+            return key in self._state.reverse_create_inflight
+
+    def clear_reverse_create_inflight(
+        self, github_repo: str, github_issue_number: int
+    ) -> None:
+        with self._lock:
+            self._clear_reverse_create_inflight_unlocked(
+                github_repo, github_issue_number
+            )
+
+    def _clear_reverse_create_inflight_unlocked(
+        self, github_repo: str, github_issue_number: int
+    ) -> None:
+        key = self._inflight_key(github_repo, github_issue_number)
+        if key in self._state.reverse_create_inflight:
+            self._state.reverse_create_inflight.pop(key, None)
+            self._dirty = True
+        self._deleted_inflight.add(key)
 
     def get_issue_by_github(
         self, github_repo: str, github_issue_number: int

@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from bot3_issue_sync.config import Bot3Config
@@ -19,6 +20,7 @@ from bot3_issue_sync.github_events import (
 from bot3_issue_sync.metadata import (
     format_github_comment_body,
     format_github_issue_body,
+    format_gitcode_issue_body,
 )
 from bot3_issue_sync.reverse_processor import ReverseIssueSyncProcessor
 from bot3_issue_sync.state import CommentMapping, IssueMapping, StateStore
@@ -159,6 +161,419 @@ def test_native_github_open_creates_gitcode_issue_once(
     assert gitcode.created == [("gc/repo", "GitHub title", gitcode.created[0][2])]
     assert "source: github" in gitcode.created[0][2]
     assert state.get_issue_by_github("gh/repo", 7).gitcode_issue_number == 1  # type: ignore[union-attr]
+
+
+def test_reverse_create_persists_mapping_before_enrichment_failure(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """GitCode create can succeed, then label/body enrichment hits quota.
+
+    Regression guard on the local checkpoint: the mapping must be on disk
+    before enrichment so the pending retry sees the issue as already mirrored.
+    """
+
+    class CreateThenFailGitCode(FakeGitCode):
+        def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
+            self.updated.append((repo, number, kwargs))
+            raise RuntimeError("quota after create")
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = CreateThenFailGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    with pytest.raises(RuntimeError, match="quota after create"):
+        processor.process(opened_event())
+    assert len(gitcode.created) == 1
+    assert state.get_issue_by_github("gh/repo", 7) is not None
+
+    # Reload from disk the way a CrashLoop / pending retry would.
+    retried = ReverseIssueSyncProcessor(
+        cfg, StateStore(tmp_path / "state.json"), gitcode
+    )
+    assert retried.process(opened_event()) == "skipped"
+    assert len(gitcode.created) == 1
+
+
+class ListingGitCode(FakeGitCode):
+    """GitCode side that already holds mirrors from earlier failed attempts."""
+
+    def __init__(self, existing: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self.existing = existing
+        self.list_calls = 0
+
+    def list_issues(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+        self.list_calls += 1
+        return list(self.existing)
+
+
+def orphan_mirror(number: int, *, github_issue_number: int = 7) -> dict[str, Any]:
+    """A GitCode mirror left behind before the mapping could be persisted.
+
+    ``gitcode_issue_number`` is 0 because the follow-up ``update_issue`` that
+    stamps the real number never ran.
+    """
+    return {
+        "number": number,
+        "id": f"gc-{number}",
+        "body": format_gitcode_issue_body(
+            body="GitHub body",
+            github_repo="gh/repo",
+            github_issue_number=github_issue_number,
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=0,
+        ),
+    }
+
+
+def test_reverse_create_does_not_list_issues_on_first_success(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """A routine new GitHub issue must not spend list quota before POST."""
+    state = StateStore(tmp_path / "state.json")
+    gitcode = ListingGitCode([])
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(opened_event()) == "created"
+    assert gitcode.list_calls == 0
+    assert len(gitcode.created) == 1
+
+
+class TimeoutAfterWriteGitCode(ListingGitCode):
+    """GitCode accepted the POST, then the response was lost."""
+
+    def create_issue(
+        self, repo: str, title: str, body: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        self.created.append((repo, title, body))
+        if not self.existing:
+            self.existing = [orphan_mirror(1597)]
+        request = httpx.Request("POST", "https://api.gitcode.com/api/v5/repos/gc/issues")
+        raise httpx.ReadTimeout("timed out", request=request)
+
+
+def test_reverse_create_recovers_orphan_after_lost_create_response(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Scan only after a POST that may have written (agent-core#809)."""
+    state = StateStore(tmp_path / "state.json")
+    gitcode = TimeoutAfterWriteGitCode([])
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(opened_event()) == "recovered"
+    assert len(gitcode.created) == 1
+    assert gitcode.list_calls == 1
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.gitcode_issue_number == 1597
+
+
+def test_reverse_create_keeps_inflight_when_scan_cannot_see_new_mirror(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """A lost create response plus a lagging list must not create a second issue.
+
+    GitCode can answer the list from an index that does not yet include the
+    issue the timed-out POST just wrote. Dropping the in-flight mark there lets
+    the pending retry POST again, which is how agent-core#809 multiplied.
+    """
+
+    class LaggingListGitCode(ListingGitCode):
+        def create_issue(
+            self, repo: str, title: str, body: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            self.created.append((repo, title, body))
+            self.existing = [orphan_mirror(1597)]
+            request = httpx.Request(
+                "POST", "https://api.gitcode.com/api/v5/repos/gc/issues"
+            )
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        def list_issues(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+            self.list_calls += 1
+            # The write is only visible from the second scan onwards.
+            return [] if self.list_calls == 1 else list(self.existing)
+
+    path = tmp_path / "state.json"
+    gitcode = LaggingListGitCode([])
+
+    with pytest.raises(httpx.ReadTimeout):
+        ReverseIssueSyncProcessor(cfg, StateStore(path), gitcode).process(
+            opened_event()
+        )
+    assert StateStore(path).has_reverse_create_inflight("gh/repo", 7) is True
+
+    retried = ReverseIssueSyncProcessor(cfg, StateStore(path), gitcode)
+    assert retried.process(opened_event()) == "recovered"
+    assert len(gitcode.created) == 1
+    mapping = StateStore(path).get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.gitcode_issue_number == 1597
+
+
+def test_reverse_create_ignores_mirrors_of_other_github_issues(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = ListingGitCode([orphan_mirror(1597, github_issue_number=808)])
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(opened_event()) == "created"
+    assert gitcode.list_calls == 0
+    assert len(gitcode.created) == 1
+
+
+def test_reverse_create_adopts_earliest_mirror_when_duplicated(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """A lost response on top of an earlier storm still adopts one issue."""
+    state = StateStore(tmp_path / "state.json")
+    gitcode = TimeoutAfterWriteGitCode(
+        [orphan_mirror(1643), orphan_mirror(1621), orphan_mirror(1597)]
+    )
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(opened_event()) == "recovered"
+    assert gitcode.list_calls == 1
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.gitcode_issue_number == 1597
+
+
+def test_reverse_create_adopts_after_oom_between_create_and_mapping(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """OOM after GitCode accepted POST must not open a second issue on retry.
+
+    The in-flight mark is on disk before POST. A restarted process seeing that
+    mark lists and adopts instead of creating (agent-core#809).
+    """
+
+    class OomAfterCreateState(StateStore):
+        def put_issue(self, mapping: IssueMapping) -> None:
+            super().put_issue(mapping)
+            raise RuntimeError("oom after create")
+
+    class CreateWritesOrphanGitCode(ListingGitCode):
+        def create_issue(
+            self, repo: str, title: str, body: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            self.created.append((repo, title, body))
+            self.existing = [orphan_mirror(1597)]
+            return {"number": 1597, "id": "gc-1597"}
+
+    path = tmp_path / "state.json"
+    gitcode = CreateWritesOrphanGitCode([])
+    with pytest.raises(RuntimeError, match="oom after create"):
+        ReverseIssueSyncProcessor(cfg, OomAfterCreateState(path), gitcode).process(
+            opened_event()
+        )
+    assert len(gitcode.created) == 1
+    assert gitcode.list_calls == 0
+    assert StateStore(path).get_issue_by_github("gh/repo", 7) is None
+
+    retried = ReverseIssueSyncProcessor(cfg, StateStore(path), gitcode)
+    assert retried.process(opened_event()) == "recovered"
+    assert len(gitcode.created) == 1
+    assert gitcode.list_calls == 1
+    mapping = StateStore(path).get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.gitcode_issue_number == 1597
+
+
+def test_reverse_recover_reports_failure_when_mirror_owned_by_another_issue(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Create-echo recovery must not claim success when the rebind is refused."""
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=12,
+            github_repo="gh/repo",
+            github_issue_number=809,
+        )
+    )
+    gitcode = FakeGitCode()
+    body = format_github_issue_body(
+        body="GitCode body",
+        gitcode_repo="gc/repo",
+        gitcode_issue_id="gc-12",
+        gitcode_issue_number=12,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/12",
+        github_repo="gh/repo",
+        github_issue_number=7,
+    )
+
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event(body=body))
+        == "skipped"
+    )
+    assert gitcode.created == []
+    assert state.get_issue("gc/repo", 12).github_issue_number == 809
+
+
+def test_reverse_create_does_not_claim_mirror_owned_by_another_issue(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """An orphan already bound to another GitHub issue is not ours to adopt.
+
+    Reporting "recovered" without persisting would leave this issue unmapped
+    forever, re-triggering create on every later event.
+    """
+    path = tmp_path / "state.json"
+    state = StateStore(path)
+    state.put_issue(
+        IssueMapping(
+            gitcode_repo="gc/repo",
+            gitcode_issue_number=1597,
+            github_repo="gh/repo",
+            github_issue_number=810,
+        )
+    )
+    state.mark_reverse_create_inflight("gh/repo", 7)
+    state.save()
+
+    gitcode = ListingGitCode([orphan_mirror(1597)])
+    processor = ReverseIssueSyncProcessor(cfg, StateStore(path), gitcode)
+
+    assert processor.process(opened_event()) == "created"
+    assert len(gitcode.created) == 1
+    reloaded = StateStore(path)
+    assert reloaded.get_issue("gc/repo", 1597).github_issue_number == 810
+    assert reloaded.get_issue_by_github("gh/repo", 7) is not None
+
+
+def test_reverse_create_inflight_cleared_when_post_never_reached(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """A connect failure created nothing, so the retry must not list."""
+
+    class ConnectFailGitCode(ListingGitCode):
+        def create_issue(
+            self, repo: str, title: str, body: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            request = httpx.Request(
+                "POST", "https://api.gitcode.com/api/v5/repos/gc/issues"
+            )
+            raise httpx.ConnectError("connection refused", request=request)
+
+    path = tmp_path / "state.json"
+    gitcode = ConnectFailGitCode([])
+    for _ in range(2):
+        with pytest.raises(httpx.ConnectError):
+            ReverseIssueSyncProcessor(cfg, StateStore(path), gitcode).process(
+                opened_event()
+            )
+    assert gitcode.list_calls == 0
+    assert StateStore(path).has_reverse_create_inflight("gh/repo", 7) is False
+
+
+def test_reverse_create_inflight_cleared_when_quota_rejected(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Quota rejections create nothing; retries must not spend list quota."""
+
+    class QuotaGitCode(ListingGitCode):
+        def create_issue(
+            self, repo: str, title: str, body: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            request = httpx.Request(
+                "POST", "https://api.gitcode.com/api/v5/repos/gc/issues"
+            )
+            payload = {
+                "error_code": 429,
+                "error_message": (
+                    "429 The number of times the user invokes this API is too large."
+                ),
+            }
+            response = httpx.Response(500, json=payload, request=request)
+            raise httpx.HTTPStatusError("500", request=request, response=response)
+
+    path = tmp_path / "state.json"
+    gitcode = QuotaGitCode([])
+    for _ in range(3):
+        with pytest.raises(httpx.HTTPStatusError):
+            ReverseIssueSyncProcessor(cfg, StateStore(path), gitcode).process(
+                opened_event()
+            )
+    assert gitcode.list_calls == 0
+    assert StateStore(path).has_reverse_create_inflight("gh/repo", 7) is False
+
+
+def test_reverse_create_lists_once_per_ambiguous_create(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """One list per attempt, not two: the pre-POST scan replaces the post-POST one.
+
+    The mark deliberately survives an ambiguous create so the next attempt scans
+    before it POSTs; the list budget stays at one call per attempt either way.
+    """
+
+    class TimeoutNoOrphanGitCode(ListingGitCode):
+        def create_issue(
+            self, repo: str, title: str, body: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            request = httpx.Request(
+                "POST", "https://api.gitcode.com/api/v5/repos/gc/issues"
+            )
+            raise httpx.ReadTimeout("timed out", request=request)
+
+    path = tmp_path / "state.json"
+    gitcode = TimeoutNoOrphanGitCode([])
+    for _ in range(3):
+        with pytest.raises(httpx.ReadTimeout):
+            ReverseIssueSyncProcessor(cfg, StateStore(path), gitcode).process(
+                opened_event()
+            )
+    assert gitcode.list_calls == 3
+    assert StateStore(path).has_reverse_create_inflight("gh/repo", 7) is True
+
+
+def test_reverse_create_does_not_list_after_connect_error(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    class ConnectFailGitCode(ListingGitCode):
+        def create_issue(
+            self, repo: str, title: str, body: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            request = httpx.Request(
+                "POST", "https://api.gitcode.com/api/v5/repos/gc/issues"
+            )
+            raise httpx.ConnectError("connection refused", request=request)
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = ConnectFailGitCode([orphan_mirror(1597)])
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    with pytest.raises(httpx.ConnectError):
+        processor.process(opened_event())
+    assert gitcode.list_calls == 0
+    assert state.get_issue_by_github("gh/repo", 7) is None
+
+
+def test_reverse_create_recovers_when_create_response_has_no_number(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """A 2xx create whose body we cannot parse still created a GitCode issue."""
+
+    class NumberlessCreateGitCode(ListingGitCode):
+        def create_issue(
+            self, repo: str, title: str, body: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            self.created.append((repo, title, body))
+            self.existing = [orphan_mirror(1700)]
+            return {"id": "gc-1700"}
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = NumberlessCreateGitCode([])
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(opened_event()) == "recovered"
+    assert len(gitcode.created) == 1
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.gitcode_issue_number == 1700
 
 
 def test_gitcode_create_echo_recovers_missing_mapping(

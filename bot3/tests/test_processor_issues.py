@@ -262,6 +262,42 @@ def test_opened_with_title_only_creates_issue(
     assert fake_gh.created[0][1] == "GitCode title"
 
 
+def test_github_sourced_open_without_webhook_meta_fetches_body_and_skips_create(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """GitCode opened webhooks often omit the HTML meta block.
+
+    Without a follow-up GET, Bot3 treats the reverse-created GitCode issue as
+    native and opens a second GitHub issue (the #809 storm).
+    """
+    echo_body = format_gitcode_issue_body(
+        body="GitHub body",
+        github_repo="gh/repo",
+        github_issue_number=809,
+        gitcode_repo="gc/repo",
+        gitcode_issue_id="77",
+        gitcode_issue_number=7,
+        gitcode_issue_url="https://gitcode.example/gc/repo/issues/7",
+    )
+
+    class RecordingGitCode:
+        def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+            assert (repo, number) == ("gc/repo", 7)
+            return {"body": echo_body, "issue_type": "缺陷"}
+
+    processor = IssueSyncProcessor(
+        cfg,
+        StateStore(tmp_path / "state.json"),
+        fake_gh,
+        gitcode_client=RecordingGitCode(),
+    )
+    assert processor.process(opened_event(body="GitHub body")) == "recovered"
+    assert fake_gh.created == []
+    mapping = StateStore(tmp_path / "state.json").get_issue("gc/repo", 7)
+    assert mapping is not None
+    assert mapping.github_issue_number == 809
+
+
 def test_github_sourced_issue_open_recovers_mapping_without_github_write(
     tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
 ) -> None:
