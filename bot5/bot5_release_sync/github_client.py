@@ -10,26 +10,38 @@ import httpx
 
 
 class TokenProvider(Protocol):
-    def get_token(self) -> str:
+    def get_token(self, *, valid_for: float = 0.0) -> str:
         """Return a valid Bearer token (may refresh)."""
+
+    def invalidate(self) -> None:
+        """Drop any cached token so the next ``get_token`` remints."""
 
 
 @dataclass
 class StaticTokenProvider:
     token: str
 
-    def get_token(self) -> str:
+    def get_token(self, *, valid_for: float = 0.0) -> str:
         return self.token
+
+    def invalidate(self) -> None:
+        return None
 
 
 @dataclass
 class CallableTokenProvider:
     """Wrap ``Callable[[], str]`` (e.g. ``GitHubAppAuth.get_token``)."""
 
-    getter: Callable[[], str]
+    getter: Callable[..., str]
 
-    def get_token(self) -> str:
-        return self.getter()
+    def get_token(self, *, valid_for: float = 0.0) -> str:
+        try:
+            return self.getter(valid_for=valid_for)
+        except TypeError:
+            return self.getter()
+
+    def invalidate(self) -> None:
+        return None
 
 
 @dataclass
@@ -76,9 +88,14 @@ class GitHubReleaseClient:
         )
         self._ensure_auth()
 
-    def _ensure_auth(self) -> None:
-        token = self._tokens.get_token()
+    def _ensure_auth(self, *, valid_for: float = 0.0) -> None:
+        token = self._tokens.get_token(valid_for=valid_for)
         self._http.headers["Authorization"] = f"Bearer {token}"
+
+    def _invalidate_token(self) -> None:
+        invalidate = getattr(self._tokens, "invalidate", None)
+        if callable(invalidate):
+            invalidate()
 
     def close(self) -> None:
         if self._owns_http:
@@ -202,8 +219,11 @@ class GitHubReleaseClient:
 
         ``content`` may be ``bytes`` or a filesystem ``Path`` (streamed from disk
         with an explicit ``Content-Length`` so large assets need not fit in RAM).
+
+        Installation tokens last ~1h. The token is reminted when remaining life
+        cannot cover ``upload_timeout``. A 401 invalidates the cache and retries
+        once (expired token); a second 401 is raised as-is.
         """
-        self._ensure_auth()
         if release_id and owner and repo:
             url = self._release_asset_upload_url(owner, repo, release_id, file_name)
         else:
@@ -211,32 +231,47 @@ class GitHubReleaseClient:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}name={httpx.QueryParams({'name': file_name})['name']}"
 
+        self._ensure_auth(valid_for=upload_timeout)
+        response = self._post_release_asset(
+            url, content=content, upload_timeout=upload_timeout
+        )
+        if response.status_code == 401:
+            self._invalidate_token()
+            self._ensure_auth(valid_for=upload_timeout)
+            response = self._post_release_asset(
+                url, content=content, upload_timeout=upload_timeout
+            )
+        if response.status_code == 422 and "already_exists" in response.text:
+            return
+        response.raise_for_status()
+
+    def _post_release_asset(
+        self,
+        url: str,
+        *,
+        content: Union[bytes, Path],
+        upload_timeout: float,
+    ) -> httpx.Response:
         headers = {
             "Authorization": self._http.headers["Authorization"],
             "Accept": "application/vnd.github+json",
             "Content-Type": "application/octet-stream",
         }
-
         if isinstance(content, Path):
-            file_size = content.stat().st_size
-            headers["Content-Length"] = str(file_size)
+            headers["Content-Length"] = str(content.stat().st_size)
             with content.open("rb") as body:
-                response = self._http.post(
+                return self._http.post(
                     url,
                     content=body,
                     headers=headers,
                     timeout=upload_timeout,
                 )
-        else:
-            response = self._http.post(
-                url,
-                content=content,
-                headers=headers,
-                timeout=upload_timeout,
-            )
-        if response.status_code == 422 and "already_exists" in response.text:
-            return
-        response.raise_for_status()
+        return self._http.post(
+            url,
+            content=content,
+            headers=headers,
+            timeout=upload_timeout,
+        )
 
     @staticmethod
     def _release_asset_upload_url(owner: str, repo: str, release_id: int, file_name: str) -> str:

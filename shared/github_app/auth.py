@@ -58,10 +58,23 @@ class GitHubAppAuth:
         if self._owns_http:
             self._http.close()
 
-    def get_token(self) -> str:
+    def invalidate(self) -> None:
+        """Drop the cached installation token so the next ``get_token`` remints."""
+        with self._lock:
+            self._token = ""
+            self._expires_at = 0.0
+
+    def get_token(self, *, valid_for: float = 0.0) -> str:
+        """Return a cached installation token, reminting when remaining life is too short.
+
+        ``valid_for`` is the upcoming request duration in seconds (e.g. a large
+        release upload). The token is refreshed when remaining lifetime is at
+        most ``max(skew, valid_for)``.
+        """
         with self._lock:
             now = self._time()
-            if self._token and now < self._expires_at - _TOKEN_REFRESH_SKEW_SECONDS:
+            skew = max(_TOKEN_REFRESH_SKEW_SECONDS, float(valid_for or 0.0))
+            if self._token and now < self._expires_at - skew:
                 return self._token
             token, expires_at = self._mint_installation_token()
             self._token = token
