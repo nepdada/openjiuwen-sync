@@ -811,7 +811,7 @@ def run_sync(cfg: Bot5Config) -> int:
     )
 
     try:
-        with GitHubReleaseClient(auth.get_token) as gh_client:
+        with GitHubReleaseClient(auth) as gh_client:
             for github_full, target in sorted(cfg.mirror_map.entries.items()):
                 if "/" not in github_full:
                     msg = f"invalid github repo key in BOT_MIRROR_MAP: {github_full!r}"

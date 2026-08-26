@@ -65,6 +65,83 @@ def test_get_token_mints_and_caches() -> None:
     assert http.post.call_count == 2
 
 
+def test_get_token_valid_for_remints_when_remaining_lifetime_is_too_short() -> None:
+    pem = _rsa_pem()
+    http = MagicMock()
+    mint = MagicMock()
+    mint.status_code = 201
+    mint.raise_for_status = MagicMock()
+    mint.json.return_value = {
+        "token": "ghs_short",
+        "expires_at": "2023-11-14T22:20:00Z",  # 400s after clock below
+    }
+    http.post.return_value = mint
+    clock = {"t": 1_700_000_000.0}  # 2023-11-14 22:13:20 UTC
+
+    auth = GitHubAppAuth(
+        GitHubAppCredentials(app_id="12345", private_key_pem=pem, installation_id="99"),
+        http_client=http,
+        time_fn=lambda: clock["t"],
+    )
+    assert auth.get_token() == "ghs_short"
+    mint.json.return_value = {
+        "token": "ghs_long_upload",
+        "expires_at": "2099-06-01T00:00:00Z",
+    }
+    # Remaining ~400s is past the 120s skew, but not enough for a 30min upload.
+    assert auth.get_token(valid_for=1800) == "ghs_long_upload"
+    assert http.post.call_count == 2
+
+
+def test_get_token_valid_for_keeps_cache_when_lifetime_covers_request() -> None:
+    pem = _rsa_pem()
+    http = MagicMock()
+    mint = MagicMock()
+    mint.status_code = 201
+    mint.raise_for_status = MagicMock()
+    mint.json.return_value = {
+        "token": "ghs_fresh",
+        "expires_at": "2099-06-01T00:00:00Z",
+    }
+    http.post.return_value = mint
+    clock = {"t": 1_700_000_000.0}
+
+    auth = GitHubAppAuth(
+        GitHubAppCredentials(app_id="12345", private_key_pem=pem, installation_id="99"),
+        http_client=http,
+        time_fn=lambda: clock["t"],
+    )
+    assert auth.get_token() == "ghs_fresh"
+    assert auth.get_token(valid_for=1800) == "ghs_fresh"
+    assert http.post.call_count == 1
+
+
+def test_invalidate_forces_next_get_token_to_remint() -> None:
+    pem = _rsa_pem()
+    http = MagicMock()
+    mint = MagicMock()
+    mint.status_code = 201
+    mint.raise_for_status = MagicMock()
+    mint.json.return_value = {
+        "token": "ghs_one",
+        "expires_at": "2099-06-01T00:00:00Z",
+    }
+    http.post.return_value = mint
+    auth = GitHubAppAuth(
+        GitHubAppCredentials(app_id="12345", private_key_pem=pem, installation_id="99"),
+        http_client=http,
+        time_fn=lambda: 1_700_000_000.0,
+    )
+    assert auth.get_token() == "ghs_one"
+    auth.invalidate()
+    mint.json.return_value = {
+        "token": "ghs_two",
+        "expires_at": "2099-07-01T00:00:00Z",
+    }
+    assert auth.get_token() == "ghs_two"
+    assert http.post.call_count == 2
+
+
 def test_resolve_installation_from_account() -> None:
     pem = _rsa_pem()
     http = MagicMock()
