@@ -123,6 +123,23 @@ def _find_gitcode_mirror(
     return min(matches, key=lambda item: item[0])
 
 
+def _labels_to_write(
+    event: GitHubIssueEvent, labels: list[str] | None
+) -> list[str] | None:
+    """Labels to PUT on GitCode, or ``None`` to leave GitCode labels alone.
+
+    An empty list replaces *every* GitCode label. Only a GitHub ``labeled`` /
+    ``unlabeled`` event actually means that; on an ``opened`` / ``edited``
+    snapshot it merely says the GitHub issue carries no labels, and PUTting it
+    deletes GitCode-only labels their SIG bot adds seconds after the mirror
+    appears. On GitCode #1651 that removed sig/sig-agent-core one second after
+    it was added, so it never reached GH #853.
+    """
+    if labels is None or labels:
+        return labels
+    return [] if isinstance(event, GitHubIssueLabeled) else None
+
+
 class ReverseIssueSyncProcessor:
     """Process GitHub-native issue opens and their GitCode create echoes."""
 
@@ -408,6 +425,7 @@ class ReverseIssueSyncProcessor:
         labels, issue_type, priority = gitcode_issue_fields_from_github(
             labels=raw_labels, issue_type=event.issue_type
         )
+        labels = _labels_to_write(event, labels)
         # Documented GitCode Issue PATCH does not reliably accept comma-joined
         # ``labels`` (often 400 with "at least one parameter must be provided").
         # ``update_issue(..., labels=)`` routes labels through PUT .../labels.
@@ -652,6 +670,7 @@ class ReverseIssueSyncProcessor:
         labels, issue_type, priority = gitcode_issue_fields_from_github(
             labels=raw_labels, issue_type=event.issue_type
         )
+        labels = _labels_to_write(event, labels)
         initial_body = self._render_body(event, gitcode_repo)
         try:
             created = self._gitcode_client.create_issue(
@@ -739,6 +758,12 @@ class ReverseIssueSyncProcessor:
             body=self._render_body(event, gitcode_repo, mapping, user_body=user_body),
         )
 
+        # Labels first: this PUT replaces the whole GitCode set, so every extra
+        # round trip before it widens the window in which their SIG bot can add
+        # a label we would then delete. Type/priority costs 1-3 calls
+        # (type catalog + issue detail) and does not need to precede it — the
+        # forward storm-window hatch adds labels and strips priority/*, so a
+        # still-default severity in that echo can no longer reach GitHub.
         labels = self._ensure_labels(gitcode_repo, labels)
         try:
             if labels is not None:

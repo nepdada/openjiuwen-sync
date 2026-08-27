@@ -1087,6 +1087,70 @@ def test_priority_only_labeled_does_not_clear_ordinary_labels(
     )
 
 
+def _label_puts(gitcode: FakeGitCode, start: int = 0) -> list[Any]:
+    return [
+        kwargs["labels"]
+        for _, _, kwargs in gitcode.updated[start:]
+        if "labels" in kwargs
+    ]
+
+
+def test_reverse_create_does_not_clear_labels_for_unlabelled_github_issue(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """GitCode #1651: an empty GitHub snapshot must not wipe GitCode labels.
+
+    GH #853 never had a label, so every webhook carries ``labels: []``. The
+    reverse create PUT that empty set one second after their SIG bot added
+    sig/sig-agent-core, deleting it — so it never synced back to GH #853.
+    A fresh mirror has nothing of ours to clear.
+    """
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+
+    action = ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+        opened_event(labels=(), issue_type="RFC")
+    )
+
+    assert action == "created"
+    assert _label_puts(gitcode) == []
+    # Type still syncs; only the destructive empty label PUT is dropped.
+    assert any(kwargs.get("issue_type") == "RFC" for _, _, kwargs in gitcode.updated)
+
+
+def test_reverse_edit_does_not_clear_labels_for_unlabelled_github_issue(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Any later edit resends the snapshot; an empty one must stay harmless."""
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+
+    action = ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+        edited_event(title="Edited title", body="Edited body", labels=())
+    )
+
+    assert action == "updated"
+    assert _label_puts(gitcode) == []
+
+
+def test_reverse_unlabeled_event_still_clears_gitcode_labels(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Removing the last GitHub label is a real clear and must propagate."""
+    from bot3_issue_sync.github_events import GitHubIssueLabeled
+
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+    unlabeled = GitHubIssueLabeled(
+        **{**opened_event().__dict__, "labels": (), "issue_type": None}
+    )
+
+    action = ReverseIssueSyncProcessor(cfg, state, gitcode).process(unlabeled)
+
+    assert action == "updated"
+    assert _label_puts(gitcode) == [[]]
+
+
 def test_typed_event_syncs_issue_type_without_rewriting_body(
     tmp_path: Path, cfg: Bot3Config
 ) -> None:
