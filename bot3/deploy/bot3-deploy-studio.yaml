@@ -3,6 +3,8 @@
 # (PEM: openjiuwen-ai-bot.pem).
 # GitCode webhook secret: same as Bot0 — `bot0-webhook` (gitcode-webhook-secret).
 # GitHub webhook secret: same as Bot1 — `bot1-webhook` (github-webhook-secret).
+# Reverse GitCode writes: same Secret as Bot1/Bot4 — `bot1-gitcode-branch-token`
+# (openjiuwen-sync personal PAT; not the shared bot0–2 `gitcode-token`).
 # Scope repos via bot3-studio-env; do NOT overlap main bot3-env.
 #
 # State: shares production PVC `bot3-data` → `/data/bot3` (same as bot1 studio
@@ -166,7 +168,8 @@ spec:
                 path: private-key.pem
         - name: gitcode-token
           secret:
-            secretName: gitcode-token
+            # openjiuwen-sync personal PAT (same as Bot1 GITCODE_BRANCH_TOKEN).
+            secretName: bot1-gitcode-branch-token
             optional: true
         - name: gitcode-web-token
           secret:

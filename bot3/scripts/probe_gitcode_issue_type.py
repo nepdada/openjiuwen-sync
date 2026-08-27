@@ -14,7 +14,7 @@ Usage::
   # Preferred for type change (JWT from browser localStorage.access_token):
   export GITCODE_WEB_TOKEN='eyJ...'
   # Optional PAT for private repos / v5 checks:
-  export GITCODE_TOKEN_FILE=/opt/prowx-secrets/bot3-gitcode-token
+  export GITCODE_TOKEN_FILE=/secrets/gitcode-token/token  # or Bot1 branch PAT file
 
   python3 bot3/scripts/probe_gitcode_issue_type.py \\
       --repo openJiuwen/test-sync --number 17 --type Bug-Report

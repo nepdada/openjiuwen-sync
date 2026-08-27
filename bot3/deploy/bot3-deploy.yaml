@@ -3,6 +3,8 @@
 # (host PEM: /opt/prowx-secrets/openjiuwen-ai-bot.pem — do not create bot3-github-app.pem).
 # Webhook secret: reuses Bot0 Secret `bot0-webhook`
 # (host file: /opt/prowx-secrets/gitcode-webhook-secret — do not create bot3-*-webhook-secret).
+# Reverse GitCode writes: Secret `bot1-gitcode-branch-token`
+# (openjiuwen-sync personal PAT; same as Bot1/Bot4 — do not create bot3-gitcode-token).
 # Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 0 / Bot 1 / Bot 2).
 #
 #   export BOT3_IMAGE=your-registry/bot3-issue-sync:TAG
@@ -78,7 +80,7 @@ spec:
                   optional: true
             - name: GITHUB_APP_PRIVATE_KEY_FILE
               value: /secrets/github-app/private-key.pem
-            # Optional GitCode token (webhook path unused; reserved for future reconcile)
+            # Reverse GitCode writes (create/update/comment + forward GET).
             - name: GITCODE_TOKEN_FILE
               value: /secrets/gitcode-token/token
             - name: GITCODE_WEB_TOKEN_FILE
@@ -146,7 +148,8 @@ spec:
                 path: private-key.pem
         - name: gitcode-token
           secret:
-            secretName: gitcode-token
+            # openjiuwen-sync personal PAT (same as Bot1 GITCODE_BRANCH_TOKEN).
+            secretName: bot1-gitcode-branch-token
             optional: true
         - name: gitcode-web-token
           secret:
