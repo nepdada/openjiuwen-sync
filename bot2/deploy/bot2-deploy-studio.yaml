@@ -1,7 +1,8 @@
 # Bot 2 studio: serve mode + dual webhooks (GitCode + GitHub) + reconcile timer.
 # GitHub auth: GitHub App Secret `bot2-studio-github-app` (see DEPLOY § studio App).
 # Webhook secrets: shared Secret `bot2-webhook` (same as production bot2).
-# Branch fork tip/cleanup: Secret `bot1-gitcode-branch-token` (same PAT as Bot1).
+# Branch fork tip/cleanup: Secret `bot1-gitcode-branch-token`
+# (openjiuwen-sync personal PAT; same as Bot1).
 # Scope repos via ConfigMap bot2-studio-env (BOT_MIRROR_MAP) — do NOT overlap with main bot2-env.
 #
 #   export BOT2_IMAGE=bot2-ci-writeback-studio:TAG
@@ -163,6 +164,7 @@ spec:
             secretName: gitcode-token
         - name: gitcode-branch-token
           secret:
+            # openjiuwen-sync personal PAT (same as Bot1 branch token).
             secretName: bot1-gitcode-branch-token
             optional: true
 ---

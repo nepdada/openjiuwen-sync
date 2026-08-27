@@ -1,7 +1,8 @@
 # Bot 2: GitCode CI results → GitHub PR writeback (webhook serve + reconcile).
 # GitHub auth: GitHub App Secret `bot2-studio-github-app` (shared with studio).
 # Webhook secrets: shared Secret `bot2-webhook` (same as studio).
-# Branch fork tip/cleanup: Secret `bot1-gitcode-branch-token` (same PAT as Bot1).
+# Branch fork tip/cleanup: Secret `bot1-gitcode-branch-token`
+# (openjiuwen-sync personal PAT; same as Bot1).
 # Apply after Secrets / ConfigMaps exist in namespace `prow` (same as Bot 1 / Bot 3 Tide).
 #
 #   export BOT2_IMAGE=your-registry/bot2-ci-writeback:TAG
@@ -165,6 +166,7 @@ spec:
             secretName: gitcode-token
         - name: gitcode-branch-token
           secret:
+            # openjiuwen-sync personal PAT (same as Bot1 branch token).
             secretName: bot1-gitcode-branch-token
             optional: true
 ---

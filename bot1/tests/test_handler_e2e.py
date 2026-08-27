@@ -638,7 +638,7 @@ def test_create_mirror_pr_retries_after_missing_branch_error(
     target = MirrorTarget(
         gitcode_owner="openJiuwen",
         gitcode_repo="agent-core",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-agent-core",
     )
     config = replace(
@@ -673,4 +673,4 @@ def test_create_mirror_pr_retries_after_missing_branch_error(
     assert gitcode.pulls.create.call_count == 2
     assert git_sync.push_pr_head_to_mirror_branch.call_count == 2
     create_kwargs = gitcode.pulls.create.call_args.kwargs
-    assert create_kwargs["head"] == "lairuofei:github-pr-123"
+    assert create_kwargs["head"] == "openjiuwen-sync:github-pr-123"

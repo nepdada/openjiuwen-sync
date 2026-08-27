@@ -104,7 +104,7 @@ def test_denylist_blocks_bot1_metadata() -> None:
 
 def test_denylist_blocks_openjiuwen_welcome() -> None:
     body = (
-        "欢迎来到 openJiuwen 社区\n\nHey @lairuofei , 感谢你对社区的贡献.\n\n机器人使用手册"
+        "欢迎来到 openJiuwen 社区\n\nHey @openjiuwen-sync , 感谢你对社区的贡献.\n\n机器人使用手册"
     )
     assert is_denylisted_comment(body) is True
 
@@ -136,7 +136,7 @@ def test_denylist_blocks_review_feedback_and_notification() -> None:
 
 def test_denylist_blocks_cla_messages() -> None:
     success = "CLA 签署成功\n\nKevinLLLove, 感谢您的代码贡献。"
-    guide = "CLA 签署引导\n\n@lairuofei , 感谢您的代码贡献。"
+    guide = "CLA 签署引导\n\n@openjiuwen-sync , 感谢您的代码贡献。"
     handbook = (
         "CLA 签署指导手册\n"
         "\n"
