@@ -83,6 +83,38 @@ class GitHubIssuesClient:
             json=payload,
         )
 
+    def add_labels(self, repo: str, number: int, labels: list[str]) -> list[str]:
+        """Add labels without replacing the existing set."""
+        if not labels:
+            return []
+        applied = self._request(
+            "POST",
+            f"/repos/{self._repo_path(repo)}/issues/{int(number)}/labels",
+            json={"labels": list(labels)},
+        )
+        if not isinstance(applied, list):
+            return list(labels)
+        return [
+            str(item.get("name"))
+            for item in applied
+            if isinstance(item, dict) and item.get("name")
+        ]
+
+    def get_issue_labels(self, repo: str, number: int) -> list[str]:
+        """Current label names on the issue (GitHub is authoritative for its own)."""
+        issue = self._request(
+            "GET", f"/repos/{self._repo_path(repo)}/issues/{int(number)}"
+        )
+        raw = issue.get("labels") if isinstance(issue, dict) else None
+        if not isinstance(raw, list):
+            return []
+        names: list[str] = []
+        for item in raw:
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name.strip():
+                names.append(name)
+        return names
+
     def close_issue(self, repo: str, number: int) -> dict[str, Any]:
         return self.update_issue(repo, number, state="closed")
 

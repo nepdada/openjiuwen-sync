@@ -35,7 +35,11 @@ from .events import (
 )
 from shared.gitcode_comments.rules import denylist_block_reason
 
-from .field_sync import github_issue_fields, issue_field_fingerprint
+from .field_sync import (
+    PRIORITY_LABEL_PREFIX,
+    github_issue_fields,
+    issue_field_fingerprint,
+)
 from .filters import is_github_pull_request_issue, is_security_issue
 from .gitcode_client import is_gitcode_rate_limited
 from .metadata import (
@@ -191,6 +195,72 @@ def _labels_from_detail(detail: dict[str, Any]) -> tuple[str, ...] | None:
         if name:
             names.append(name)
     return tuple(names)
+
+
+def _reports_label_change(event: IssueEvent) -> bool:
+    """Whether this webhook's ``changes`` says the label set moved."""
+    return any("label" in key for key in event.changed_fields)
+
+
+def _ordinary_github_labels(labels: list[str] | None) -> list[str]:
+    """GitHub labels with ``priority/*`` stripped (those ride on severity)."""
+    return [
+        name
+        for name in (labels or [])
+        if not name.startswith(PRIORITY_LABEL_PREFIX)
+    ]
+
+
+def _restrict_to_changed_fields(
+    kwargs: dict[str, Any], event: IssueEvent
+) -> dict[str, Any]:
+    """Drop fields this webhook does not report as changed.
+
+    GitCode sends a full field snapshot on every update, but the snapshot is
+    taken when the edit is queued and can predate a concurrent change. Applying
+    it blindly reverts that change: on GitCode #1649 an ``add assign`` webhook
+    still carried ``labels: []`` from before the repo bot labelled the issue,
+    and unlabelled sig/sig-agent-core on GH #849. Only ``changes`` says what
+    actually moved (``enterprise_labels`` / ``custom_issue_severity`` /
+    ``category`` on openJiuwen). Keys are matched loosely so GitCode naming
+    variants still register — a stray match only restores the old snapshot
+    behaviour, while a miss would silently stop syncing that field.
+
+    Webhooks without ``changes`` keep the snapshot behaviour; nothing better to
+    go on.
+    """
+    if not event.changed_fields:
+        return kwargs
+    changed = event.changed_fields
+    labels_changed = _reports_label_change(event)
+    priority_changed = any(
+        "severity" in key or "priority" in key for key in changed
+    )
+    type_changed = any(
+        "type" in key or "categor" in key or "tracker" in key for key in changed
+    )
+    restricted = dict(kwargs)
+    if not type_changed:
+        restricted.pop("type", None)
+    if labels_changed:
+        return restricted
+    labels = restricted.pop("labels", None)
+    if priority_changed:
+        # Severity is rendered as a ``priority/*`` label, but GitHub's label set
+        # is a full replace: sending this snapshot would drop labels GitCode
+        # cannot see (Prow's ``lgtm``) and, when the snapshot is stale, labels it
+        # simply had not observed yet. Swap only the priority label.
+        priority_label = next(
+            (
+                name
+                for name in (labels or [])
+                if name.startswith(PRIORITY_LABEL_PREFIX)
+            ),
+            None,
+        )
+        if priority_label is not None:
+            restricted["priority_label"] = priority_label
+    return restricted
 
 
 def _field_text_from_detail(detail: dict[str, Any], *keys: str) -> str | None:
@@ -1200,10 +1270,10 @@ class IssueSyncProcessor:
             patch.update(field_kwargs)
             if not patch:
                 return "skipped"
-            self._update_issue_resilient(
+            self._apply_github_issue_patch(
                 mapping.github_repo,
                 mapping.github_issue_number,
-                **patch,
+                patch,
             )
             if "title" in patch:
                 self._state.set_issue_title_meta(
@@ -1215,16 +1285,18 @@ class IssueSyncProcessor:
                 )
                 self._state.save()
             return "updated"
-        self._update_issue_resilient(
+        self._apply_github_issue_patch(
             mapping.github_repo,
             mapping.github_issue_number,
-            title=event.title,
-            body=self._render_body(
-                event,
-                mapping.github_repo,
-                github_issue_number=mapping.github_issue_number,
-            ),
-            **field_kwargs,
+            {
+                "title": event.title,
+                "body": self._render_body(
+                    event,
+                    mapping.github_repo,
+                    github_issue_number=mapping.github_issue_number,
+                ),
+                **field_kwargs,
+            },
         )
         self._set_issue_sync_meta(event, github_repo=mapping.github_repo)
         if event.gitcode_issue_id and not mapping.gitcode_issue_id:
@@ -1238,7 +1310,7 @@ class IssueSyncProcessor:
         """Labels/type to apply, or ``{}`` when this webhook is a field echo/storm."""
         if not self._event_has_field_signal(event):
             return {}
-        kwargs = self._field_kwargs(event)
+        kwargs = _restrict_to_changed_fields(self._field_kwargs(event), event)
         if not kwargs:
             return {}
         inbound_fp = issue_field_fingerprint(
@@ -1249,6 +1321,20 @@ class IssueSyncProcessor:
         if mapping.field_hash and inbound_fp == mapping.field_hash:
             return {}
         if self._recent_field_write(mapping, within_seconds=60):
+            # The window stays shut for type/priority: GitCode reports its own
+            # defaults as a real change right after our create and would undo
+            # what we just wrote (#3052). A reported label change that carries
+            # ordinary labels is an addition by their SIG bot instead — on
+            # GitCode #1651 it arrived ~1s after the create, and suppressing
+            # it meant sig/sig-agent-core never reached GH #853.
+            #
+            # Add, do not replace: GitHub ``labels`` is a full set, and
+            # ``priority/*`` is folded into that set. Replacing would write
+            # GitCode's still-default 未指定 over an existing priority/major.
+            if "labels" in kwargs and event.labels and _reports_label_change(event):
+                ordinary = _ordinary_github_labels(kwargs["labels"])
+                if ordinary:
+                    return {"add_labels": ordinary}
             return {}
         return kwargs
 
@@ -1267,6 +1353,35 @@ class IssueSyncProcessor:
             written = written.replace(tzinfo=timezone.utc)
         age = (datetime.now(timezone.utc) - written).total_seconds()
         return 0 <= age <= within_seconds
+
+    def _apply_github_issue_patch(
+        self, repo: str, number: int, kwargs: dict[str, Any]
+    ) -> None:
+        """Apply a GitHub issue patch.
+
+        ``add_labels`` and ``priority_label`` are non-destructive pseudo-kwargs:
+        neither replaces the GitHub label set the way ``labels`` does.
+        """
+        pseudo = {"add_labels", "priority_label"}
+        add_labels = kwargs.get("add_labels")
+        priority_label = kwargs.get("priority_label")
+        patch = {key: value for key, value in kwargs.items() if key not in pseudo}
+        if patch:
+            self._update_issue_resilient(repo, number, **patch)
+        if add_labels:
+            self._client.add_labels(repo, number, add_labels)
+        if priority_label:
+            self._sync_priority_label(repo, number, priority_label)
+
+    def _sync_priority_label(self, repo: str, number: int, label: str) -> None:
+        """Replace the issue's ``priority/*`` label, keeping every other label."""
+        current = self._client.get_issue_labels(repo, number)
+        keep = [
+            name for name in current if not name.startswith(PRIORITY_LABEL_PREFIX)
+        ]
+        if len(keep) + 1 == len(current) and label in current:
+            return
+        self._update_issue_resilient(repo, number, labels=[*keep, label])
 
     def _update_issue_resilient(
         self, repo: str, number: int, **kwargs: Any
