@@ -26,6 +26,10 @@ class IssueEvent:
     security_hole: bool | None = None
     gitcode_author: str | None = None
     gitcode_closed: bool = False
+    # Keys of the webhook's ``changes`` object: what this edit actually touched.
+    # The top-level field snapshot is sent on every update and can be stale, so
+    # this is the only reliable signal. Empty when the hook carried no changes.
+    changed_fields: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,7 @@ def parse_gitcode_webhook(
             common["gitcode_closed"] = _extract_gitcode_closed(
                 action, attrs, extend, parent_issue, changes, payload
             )
+            common["changed_fields"] = _changed_keys(payload)
             return event_type(**common)
 
         # Comment events: pull parent type/hole so halt-sync can run without a
@@ -514,6 +519,16 @@ def _extract_gitcode_closed(
         if state in {"opened", "open", "reopened", "reopen"}:
             return False
     return False
+
+
+def _changed_keys(payload: Mapping[str, Any]) -> frozenset[str]:
+    """Names of the fields this webhook reports as changed, lowercased."""
+    changes = payload.get("changes")
+    if not isinstance(changes, Mapping):
+        return frozenset()
+    return frozenset(
+        key.strip().lower() for key in changes if isinstance(key, str) and key.strip()
+    )
 
 
 def _changes_current(payload: Mapping[str, Any]) -> dict[str, Any]:
