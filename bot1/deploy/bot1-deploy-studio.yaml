@@ -154,6 +154,7 @@ spec:
             secretName: gitcode-token
         - name: gitcode-branch-token
           secret:
+            # openjiuwen-sync personal PAT (external branch repo fork/push/delete).
             secretName: bot1-gitcode-branch-token
             optional: true
 ---

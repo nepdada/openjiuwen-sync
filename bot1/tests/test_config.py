@@ -90,7 +90,7 @@ def test_gitcode_branch_token_from_env(tmp_path: Path, monkeypatch) -> None:
     target = MirrorTarget(
         "openJiuwen",
         "test-sync",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-test-sync",
     )
     assert "gc-branch" in config.gitcode_remote_url(target)

@@ -40,11 +40,11 @@ def test_ensure_branch_repo_forked_noop_when_exists() -> None:
 def test_ensure_branch_repo_forked_creates_from_gitcode_error_code_404() -> None:
     client = MagicMock()
     client.repos.get.side_effect = GitCodeHTTPStatusError(
-        '{"error_code":404,"error_message":"Project not found:lairuofei/bot1-branches-test-sync"}',
+        '{"error_code":404,"error_message":"Project not found:openjiuwen-sync/bot1-branches-test-sync"}',
         status_code=400,
         payload={
             "error_code": 404,
-            "error_message": "Project not found:lairuofei/bot1-branches-test-sync",
+            "error_message": "Project not found:openjiuwen-sync/bot1-branches-test-sync",
         },
     )
     client.repos.fork.return_value = MagicMock(path="bot1-branches-test-sync")
@@ -53,7 +53,7 @@ def test_ensure_branch_repo_forked_creates_from_gitcode_error_code_404() -> None
         client,
         mr_owner="openJiuwen",
         mr_repo="test-sync",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-test-sync",
     )
 
@@ -91,7 +91,7 @@ def test_ensure_branch_repo_forked_tolerates_already_exists_when_get_still_missi
         status_code=400,
         payload={
             "error_code": 404,
-            "error_message": "Project not found:lairuofei/bot1-branches-test-sync",
+            "error_message": "Project not found:openjiuwen-sync/bot1-branches-test-sync",
         },
     )
     client.repos.fork.side_effect = GitCodeHTTPStatusError(
@@ -110,7 +110,7 @@ def test_ensure_branch_repo_forked_tolerates_already_exists_when_get_still_missi
         client,
         mr_owner="openJiuwen",
         mr_repo="test-sync",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-test-sync",
     )
 
@@ -121,7 +121,7 @@ def test_ensure_branch_repo_forked_tolerates_already_exists_when_get_still_missi
         client,
         mr_owner="openJiuwen",
         mr_repo="test-sync",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-test-sync",
     )
 
@@ -169,11 +169,11 @@ def test_ensure_branch_repo_forked_defers_on_gitcode_rate_limit() -> None:
             client,
             mr_owner="openJiuwen",
             mr_repo="test-sync",
-            branch_owner="lairuofei",
+            branch_owner="openjiuwen-sync",
             branch_repo="bot1-branches-test-sync",
         )
 
-    assert exc_info.value.branch_key == "lairuofei/bot1-branches-test-sync"
+    assert exc_info.value.branch_key == "openjiuwen-sync/bot1-branches-test-sync"
     client.repos.fork.assert_called_once()
 
 
@@ -190,7 +190,7 @@ def test_ensure_branch_repo_forked_skips_fork_while_on_cooldown() -> None:
             client,
             mr_owner="openJiuwen",
             mr_repo="test-sync",
-            branch_owner="lairuofei",
+            branch_owner="openjiuwen-sync",
             branch_repo="bot1-branches-test-sync",
         )
 
@@ -199,7 +199,7 @@ def test_ensure_branch_repo_forked_skips_fork_while_on_cooldown() -> None:
             client,
             mr_owner="openJiuwen",
             mr_repo="test-sync",
-            branch_owner="lairuofei",
+            branch_owner="openjiuwen-sync",
             branch_repo="bot1-branches-test-sync",
         )
 

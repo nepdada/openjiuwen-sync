@@ -206,7 +206,7 @@ def test_update_mirror_pr_uses_branch_client_for_external_branch_repo(monkeypatc
         branch_client=branch_client,
         mr_owner="openJiuwen",
         mr_repo="test-sync",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-test-sync",
         codearts_test_env="ci",
     )
@@ -326,7 +326,7 @@ def test_create_mirror_pr_uses_fork_for_external_branch_repo() -> None:
         branch_client=branch_client,
         mr_owner="openJiuwen",
         mr_repo="test-sync",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-test-sync",
         codearts_test_env="ci",
     )
@@ -349,8 +349,8 @@ def test_create_mirror_pr_uses_fork_for_external_branch_repo() -> None:
     kwargs = branch_client.pulls.create.call_args.kwargs
     assert kwargs["owner"] == "openJiuwen"
     assert kwargs["repo"] == "test-sync"
-    assert kwargs["head"] == "lairuofei:github-pr-22"
-    assert kwargs["fork_path"] == "lairuofei/bot1-branches-test-sync"
+    assert kwargs["head"] == "openjiuwen-sync:github-pr-22"
+    assert kwargs["fork_path"] == "openjiuwen-sync/bot1-branches-test-sync"
     assert kwargs["base"] == "main"
 
 
@@ -393,7 +393,7 @@ def test_find_open_mirror_pr_by_branch_when_metadata_missing() -> None:
     client.pulls.list.return_value = [
         MagicMock(
             number=34,
-            source_branch="lairuofei:github-pr-24",
+            source_branch="openjiuwen-sync:github-pr-24",
             body="manual edit without bot metadata",
             description="manual edit without bot metadata",
             state="opened",
@@ -406,7 +406,7 @@ def test_find_open_mirror_pr_by_branch_when_metadata_missing() -> None:
         branch_client=MagicMock(),
         mr_owner="openJiuwen",
         mr_repo="test-sync",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-test-sync",
         codearts_test_env="ci",
     )
@@ -473,7 +473,7 @@ def test_mirror_branch_exists() -> None:
         branch_client=branch_client,
         mr_owner="openJiuwen",
         mr_repo="agent-core",
-        branch_owner="lairuofei",
+        branch_owner="openjiuwen-sync",
         branch_repo="bot1-branches-agent-core",
         codearts_test_env="ci",
     )

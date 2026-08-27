@@ -1,6 +1,7 @@
 # Bot 4 production: GitCode open PR → GitHub PR sync (agent-core etc.).
 # Secrets: reuse studio — `bot4-studio-github-app`, `github-fork-token`,
-#   `bot0-webhook`, `bot1-gitcode-branch-token` (same PAT as Bot1 branch repo).
+#   `bot0-webhook`, `bot1-gitcode-branch-token`
+#   (openjiuwen-sync personal PAT; same as Bot1 branch repo).
 #   Do NOT reuse Bot2 collaboration App or the shared bot0–3 `gitcode-token`.
 # Scope repos via ConfigMap bot4-env; do NOT overlap bot4-studio-env.
 # State: shares PVC `bot4-data` with studio (flock-protected JSON).
@@ -171,6 +172,7 @@ spec:
             optional: true
         - name: gitcode-token
           secret:
+            # openjiuwen-sync personal PAT (same as Bot1 GITCODE_BRANCH_TOKEN).
             secretName: bot1-gitcode-branch-token
             optional: true
 ---
