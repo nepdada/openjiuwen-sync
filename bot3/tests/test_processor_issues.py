@@ -1700,6 +1700,122 @@ def test_forward_storm_label_add_does_not_clobber_github_priority(
     assert all("type" not in write for write in _field_writes(fake_gh))
 
 
+def test_forward_storm_sig_add_does_not_stamp_incomplete_field_hash(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """A SIG-only snapshot must not replace the reverse-create field_hash.
+
+    GitCode's enterprise_labels webhook often carries only the new SIG plus
+    default type/priority. Stamping that would make a later replay look like
+    the current truth and PUT-replace GitHub down to SIG-only.
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    created_hash = issue_field_fingerprint(
+        labels=["feature"], priority=None, issue_type="Feature"
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=created_hash,
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+            reverse_seed_labels=("feature",),
+        )
+    )
+    fake_gh.issue_labels[125] = ["feature", "priority/major"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    processor.process(
+        IssueUpdated(
+            **{
+                **opened_event().__dict__,
+                "gitcode_issue_number": 60,
+                "title": "GitHub title",
+                "body": body,
+                "labels": ("sig/agent-os",),
+                "priority": "未指定",
+                "issue_type": "Experience-Feedback",
+                "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+                "delivery_id": "sig-add",
+            }
+        )
+    )
+    mapping = state.get_issue("gc/repo", 60)
+    assert mapping is not None
+    assert mapping.field_hash == created_hash
+    assert fake_gh.issue_labels[125] == [
+        "feature",
+        "priority/major",
+        "sig/agent-os",
+    ]
+
+
+def test_forward_delayed_incomplete_sig_add_does_not_replace_seed(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """After the storm window, a SIG-only snapshot must still not PUT-replace."""
+    from datetime import datetime, timedelta, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    created_hash = issue_field_fingerprint(
+        labels=["feature"], priority=None, issue_type="Feature"
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=created_hash,
+            field_write_at=(
+                datetime.now(timezone.utc) - timedelta(seconds=61)
+            ).isoformat(),
+            reverse_seed_labels=("feature",),
+        )
+    )
+    fake_gh.issue_labels[125] = ["feature", "priority/major", "sig/agent-os"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    processor.process(
+        IssueUpdated(
+            **{
+                **opened_event().__dict__,
+                "gitcode_issue_number": 60,
+                "title": "GitHub title",
+                "body": body,
+                "labels": ("sig/agent-os",),
+                "priority": "未指定",
+                "issue_type": "Experience-Feedback",
+                "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+                "delivery_id": "sig-add-replay",
+            }
+        )
+    )
+    assert "feature" in fake_gh.issue_labels[125]
+    assert "priority/major" in fake_gh.issue_labels[125]
+    assert _field_writes(fake_gh) == []
+
+
 def test_forward_skips_stale_gitcode_default_fields_during_storm(
     tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
 ) -> None:
@@ -1760,10 +1876,9 @@ def test_forward_gitcode_unlabel_drops_sig_on_github_native_issue(
 ) -> None:
     """GitHub-native #125: removing a GitCode-added SIG must drop it on GitHub.
 
-    Reverse create fingerprints the GitHub ordinary names (no SIG). The storm
-    hatch later POSTs sig/sig-agent-core onto GitHub but does not refresh
-    ``field_hash``. When GitCode unlabels that SIG, the inbound snapshot looks
-    like the create hash again and must not be dropped as a field echo.
+    Reverse create fingerprints the GitHub ordinary names (no SIG). Additive
+    SIG add/remove does not refresh ``field_hash``, so a GitCode unlabeled of
+    the SIG looks like the create hash again and must not be dropped as an echo.
     """
     from datetime import datetime, timedelta, timezone
 

@@ -1276,7 +1276,7 @@ class IssueSyncProcessor:
                 patch,
             )
             if field_kwargs:
-                self._remember_forward_fields(event)
+                self._remember_forward_fields(event, field_kwargs)
             if "title" in patch:
                 self._state.set_issue_title_meta(
                     event.gitcode_repo,
@@ -1302,7 +1302,7 @@ class IssueSyncProcessor:
         )
         self._set_issue_sync_meta(event, github_repo=mapping.github_repo)
         if field_kwargs:
-            self._remember_forward_fields(event)
+            self._remember_forward_fields(event, field_kwargs)
         if event.gitcode_issue_id and not mapping.gitcode_issue_id:
             mapping.gitcode_issue_id = event.gitcode_issue_id
             self._persist_mapping(mapping)
@@ -1329,7 +1329,13 @@ class IssueSyncProcessor:
             # label change must still fall through (storm hatch or replace).
             if not _reports_label_change(event):
                 return {}
-        if self._recent_field_write(mapping, within_seconds=60):
+        use_hatch = self._recent_field_write(
+            mapping, within_seconds=60
+        ) or (
+            _reports_label_change(event)
+            and self._label_snapshot_misses_seed(mapping, event)
+        )
+        if use_hatch:
             # The window stays shut for type/priority: GitCode reports its own
             # defaults as a real change right after our create and would undo
             # what we just wrote (#3052). A reported label change that carries
@@ -1342,6 +1348,8 @@ class IssueSyncProcessor:
             # GitCode's still-default 未指定 over an existing priority/major.
             # Still DELETE GitCode-originated extras (SIG) that this unlabeled
             # dropped — never delete reverse-create seed names.
+            # A SIG-only snapshot after the window is the same incomplete
+            # shape: do not PUT-replace it over seed names.
             if "labels" in kwargs and _reports_label_change(event):
                 patch: dict[str, Any] = {}
                 if event.labels:
@@ -1383,8 +1391,31 @@ class IssueSyncProcessor:
             extras.append(name)
         return extras
 
-    def _remember_forward_fields(self, event: IssueEvent) -> None:
-        """Keep field_hash aligned with the GitCode snapshot we just applied."""
+    def _label_snapshot_misses_seed(
+        self, mapping: IssueMapping, event: IssueEvent
+    ) -> bool:
+        """True when inbound ordinary names do not cover reverse-create labels."""
+        seed = {
+            name.strip()
+            for name in (mapping.reverse_seed_labels or ())
+            if name.strip()
+        }
+        if not seed:
+            return False
+        inbound = set(_ordinary_github_labels(list(event.labels or ())))
+        return not seed.issubset(inbound)
+
+    def _remember_forward_fields(
+        self, event: IssueEvent, field_kwargs: dict[str, Any]
+    ) -> None:
+        """Keep field_hash aligned with a snapshot we actually applied as a set."""
+        applied = {
+            key
+            for key in field_kwargs
+            if key not in {"add_labels", "remove_labels", "priority_label"}
+        }
+        if not applied:
+            return
         self._state.set_issue_field_hash(
             event.gitcode_repo,
             event.gitcode_issue_number,
