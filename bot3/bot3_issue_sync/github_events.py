@@ -15,8 +15,9 @@ class GitHubIssueEvent:
     html_url: str
     actor_login: str
     delivery_id: str | None
-    # None = payload omitted labels (do not touch GitCode labels);
-    # () = explicit empty set (clear ordinary labels on GitCode).
+    # Snapshot of ``issue.labels`` (None if the payload omitted the field).
+    # An empty tuple means GitHub currently has no labels; it does not clear
+    # GitCode. Add/remove on GitCode uses ``GitHubIssueLabeled.changed_label``.
     labels: tuple[str, ...] | None
     issue_type: str | None
     state: str
@@ -46,6 +47,11 @@ class GitHubIssueReopened(GitHubIssueEvent):
 @dataclass(frozen=True)
 class GitHubIssueLabeled(GitHubIssueEvent):
     """A GitHub issue label was added or removed."""
+
+    # The single name from payload ``label``; None if the hook omitted it.
+    changed_label: str | None = None
+    # True for ``unlabeled``; False for ``labeled``.
+    removed: bool = False
 
 
 @dataclass(frozen=True)
@@ -143,6 +149,12 @@ def parse_github_webhook(
         event_type = _issue_event_type(action)
         if event_type is None:
             return None
+        if event_type is GitHubIssueLabeled:
+            return event_type(
+                **common,
+                changed_label=_changed_label_name(payload),
+                removed=action == "unlabeled",
+            )
         return event_type(**common)
     except (AttributeError, TypeError, ValueError):
         return None
@@ -232,6 +244,18 @@ def _labels(issue: Mapping[str, Any]) -> tuple[str, ...] | None:
         if name:
             names.append(name)
     return tuple(names)
+
+
+def _changed_label_name(payload: Mapping[str, Any]) -> str | None:
+    """The one label this ``labeled`` / ``unlabeled`` hook added or removed."""
+    raw = payload.get("label")
+    if isinstance(raw, Mapping):
+        name = _string(raw.get("name")).strip()
+        return name or None
+    if isinstance(raw, str):
+        name = raw.strip()
+        return name or None
+    return None
 
 
 def _issue_type(issue: Mapping[str, Any]) -> str | None:

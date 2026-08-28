@@ -103,7 +103,8 @@ def gitcode_issue_fields_from_github(
 
     ``labels`` is ``None`` when GitHub provided no label data, or when the
     snapshot is priority-only (do not touch ordinary GitCode labels); otherwise
-    it is the replacement set with ``priority/*`` labels removed.
+    it is the ordinary GitHub names with ``priority/*`` stripped. Reverse
+    create POSTs those names; it must not PUT-replace the GitCode set.
 
     Known ``priority/<english>`` labels map to GitCode Chinese titles
     (未指定/提示/一般/严重/致命); the label is stripped from the list passed to

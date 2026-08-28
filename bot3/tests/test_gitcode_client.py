@@ -474,6 +474,50 @@ def test_replace_issue_labels_puts_json_array() -> None:
     ]
 
 
+def test_add_issue_labels_posts_json_array_without_replacing() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == (
+            "/api/v5/repos/openJiuwen/test-sync/issues/7/labels"
+        )
+        assert json.loads(request.content) == ["feat", "bug"]
+        return httpx.Response(200, json=[{"name": "feat"}, {"name": "bug"}])
+
+    client = _client(httpx.MockTransport(handler))
+    assert client.add_issue_labels("openJiuwen/test-sync", 7, ["feat", "bug"]) == [
+        {"name": "feat"},
+        {"name": "bug"},
+    ]
+
+
+def test_add_issue_labels_skips_empty_list() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    client = _client(httpx.MockTransport(handler))
+    assert client.add_issue_labels("openJiuwen/test-sync", 7, []) == []
+
+
+def test_remove_issue_label_deletes_encoded_name() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "DELETE"
+        assert request.url.raw_path == (
+            b"/api/v5/repos/openJiuwen/test-sync/issues/7/labels/sig%2Fsig-agent-core"
+        )
+        return httpx.Response(204, content=b"")
+
+    client = _client(httpx.MockTransport(handler))
+    client.remove_issue_label("openJiuwen/test-sync", 7, "sig/sig-agent-core")
+
+
+def test_remove_issue_label_treats_404_as_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = _client(httpx.MockTransport(handler))
+    client.remove_issue_label("openJiuwen/test-sync", 7, "bug")
+
+
 def test_update_issue_labels_only_skips_empty_patch() -> None:
     calls: list[str] = []
 

@@ -54,6 +54,19 @@ def test_add_labels_posts_without_replacing() -> None:
         client.close()
 
 
+def test_remove_label_deletes_encoded_name() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "DELETE"
+        assert request.url.raw_path.endswith(b"/issues/7/labels/sig%2Fagent-os")
+        return httpx.Response(200, json=[])
+
+    client = _client(httpx.MockTransport(handler))
+    try:
+        client.remove_label("octo/example", 7, "sig/agent-os")
+    finally:
+        client.close()
+
+
 def test_get_issue_labels_reads_names_from_objects_and_strings() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"

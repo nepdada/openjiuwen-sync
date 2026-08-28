@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import quote
 import time
 from typing import Any, Callable
 
@@ -114,6 +115,29 @@ class GitHubIssuesClient:
             if isinstance(name, str) and name.strip():
                 names.append(name)
         return names
+
+    def remove_label(self, repo: str, number: int, name: str) -> None:
+        """Remove one label; treat missing (404) as success."""
+        label = name.strip()
+        if not label:
+            return
+
+        def send() -> None:
+            response = self._http.delete(
+                f"/repos/{self._repo_path(repo)}/issues/{int(number)}/labels/"
+                f"{quote(label, safe='')}"
+            )
+            if response.status_code == 404:
+                return
+            if response.status_code == 429:
+                self._honor_retry_after(response)
+            response.raise_for_status()
+
+        retry_call(
+            send,
+            max_attempts=self._retry_attempts,
+            should_retry=is_transient_github_error,
+        )
 
     def close_issue(self, repo: str, number: int) -> dict[str, Any]:
         return self.update_issue(repo, number, state="closed")

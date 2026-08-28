@@ -1275,6 +1275,8 @@ class IssueSyncProcessor:
                 mapping.github_issue_number,
                 patch,
             )
+            if field_kwargs:
+                self._remember_forward_fields(event)
             if "title" in patch:
                 self._state.set_issue_title_meta(
                     event.gitcode_repo,
@@ -1299,6 +1301,8 @@ class IssueSyncProcessor:
             },
         )
         self._set_issue_sync_meta(event, github_repo=mapping.github_repo)
+        if field_kwargs:
+            self._remember_forward_fields(event)
         if event.gitcode_issue_id and not mapping.gitcode_issue_id:
             mapping.gitcode_issue_id = event.gitcode_issue_id
             self._persist_mapping(mapping)
@@ -1319,7 +1323,12 @@ class IssueSyncProcessor:
             issue_type=event.issue_type,
         )
         if mapping.field_hash and inbound_fp == mapping.field_hash:
-            return {}
+            # Reverse create fingerprints GitHub ordinary names only. A later
+            # SIG add lands on GitHub without refreshing that hash, so a GitCode
+            # unlabeled of the SIG looks like the create echo. A reported
+            # label change must still fall through (storm hatch or replace).
+            if not _reports_label_change(event):
+                return {}
         if self._recent_field_write(mapping, within_seconds=60):
             # The window stays shut for type/priority: GitCode reports its own
             # defaults as a real change right after our create and would undo
@@ -1331,12 +1340,61 @@ class IssueSyncProcessor:
             # Add, do not replace: GitHub ``labels`` is a full set, and
             # ``priority/*`` is folded into that set. Replacing would write
             # GitCode's still-default 未指定 over an existing priority/major.
-            if "labels" in kwargs and event.labels and _reports_label_change(event):
-                ordinary = _ordinary_github_labels(kwargs["labels"])
-                if ordinary:
-                    return {"add_labels": ordinary}
+            # Still DELETE GitCode-originated extras (SIG) that this unlabeled
+            # dropped — never delete reverse-create seed names.
+            if "labels" in kwargs and _reports_label_change(event):
+                patch: dict[str, Any] = {}
+                if event.labels:
+                    ordinary = _ordinary_github_labels(kwargs["labels"])
+                    if ordinary:
+                        patch["add_labels"] = ordinary
+                to_remove = self._storm_labels_to_remove(mapping, event)
+                if to_remove:
+                    patch["remove_labels"] = to_remove
+                if patch:
+                    return patch
             return {}
         return kwargs
+
+    def _storm_labels_to_remove(
+        self, mapping: IssueMapping, event: IssueEvent
+    ) -> list[str]:
+        """GitCode-originated names on GitHub that this unlabeled dropped.
+
+        Empty snapshots do not wipe anything (#1649). Seed names from reverse
+        create stay: a queued webhook may simply not have seen them yet.
+        """
+        if not event.labels:
+            return []
+        seed = {name.strip() for name in (mapping.reverse_seed_labels or ()) if name.strip()}
+        if not seed:
+            # Without seed we cannot tell GitHub-originated names from SIG.
+            return []
+        inbound = set(_ordinary_github_labels(list(event.labels)))
+        current = self._client.get_issue_labels(
+            mapping.github_repo, mapping.github_issue_number
+        )
+        extras: list[str] = []
+        for name in current:
+            if not name or name.startswith(PRIORITY_LABEL_PREFIX):
+                continue
+            if name in inbound or name in seed:
+                continue
+            extras.append(name)
+        return extras
+
+    def _remember_forward_fields(self, event: IssueEvent) -> None:
+        """Keep field_hash aligned with the GitCode snapshot we just applied."""
+        self._state.set_issue_field_hash(
+            event.gitcode_repo,
+            event.gitcode_issue_number,
+            issue_field_fingerprint(
+                labels=list(event.labels) if event.labels is not None else None,
+                priority=event.priority,
+                issue_type=event.issue_type,
+            ),
+        )
+        self._state.save()
 
     @staticmethod
     def _recent_field_write(mapping: IssueMapping, *, within_seconds: float) -> bool:
@@ -1359,17 +1417,21 @@ class IssueSyncProcessor:
     ) -> None:
         """Apply a GitHub issue patch.
 
-        ``add_labels`` and ``priority_label`` are non-destructive pseudo-kwargs:
-        neither replaces the GitHub label set the way ``labels`` does.
+        ``add_labels``, ``remove_labels``, and ``priority_label`` are
+        non-destructive: none replaces the GitHub label set the way ``labels``
+        does.
         """
-        pseudo = {"add_labels", "priority_label"}
+        pseudo = {"add_labels", "remove_labels", "priority_label"}
         add_labels = kwargs.get("add_labels")
+        remove_labels = kwargs.get("remove_labels")
         priority_label = kwargs.get("priority_label")
         patch = {key: value for key, value in kwargs.items() if key not in pseudo}
         if patch:
             self._update_issue_resilient(repo, number, **patch)
         if add_labels:
             self._client.add_labels(repo, number, add_labels)
+        for name in remove_labels or []:
+            self._client.remove_label(repo, number, name)
         if priority_label:
             self._sync_priority_label(repo, number, priority_label)
 

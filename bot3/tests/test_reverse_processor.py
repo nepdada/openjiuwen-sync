@@ -31,6 +31,8 @@ class FakeGitCode:
     def __init__(self) -> None:
         self.created: list[tuple[str, str, str]] = []
         self.updated: list[tuple[str, int, dict[str, Any]]] = []
+        self.added_labels: list[tuple[str, int, list[str]]] = []
+        self.removed_labels: list[tuple[str, int, str]] = []
         self.labels: list[tuple[str, str]] = []
         self.comments: list[tuple[str, int, str]] = []
         self.updated_comments: list[tuple[str, int, str]] = []
@@ -46,6 +48,15 @@ class FakeGitCode:
     def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
         self.updated.append((repo, number, kwargs))
         return {}
+
+    def add_issue_labels(
+        self, repo: str, number: int, labels: list[str]
+    ) -> list[str]:
+        self.added_labels.append((repo, number, list(labels)))
+        return list(labels)
+
+    def remove_issue_label(self, repo: str, number: int, name: str) -> None:
+        self.removed_labels.append((repo, number, name))
 
     def ensure_label(self, repo: str, name: str) -> bool:
         self.labels.append((repo, name))
@@ -64,11 +75,11 @@ class FakeGitCode:
 
 
 class FieldUpdateFailingGitCode(FakeGitCode):
-    def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
-        self.updated.append((repo, number, kwargs))
-        if "labels" in kwargs:
-            raise RuntimeError("field enrichment failed")
-        return {}
+    def add_issue_labels(
+        self, repo: str, number: int, labels: list[str]
+    ) -> list[str]:
+        self.added_labels.append((repo, number, list(labels)))
+        raise RuntimeError("field enrichment failed")
 
 
 @pytest.fixture
@@ -106,6 +117,20 @@ def opened_event(**overrides: Any) -> GitHubIssueOpened:
 
 def edited_event(**overrides: Any) -> GitHubIssueEdited:
     return GitHubIssueEdited(**opened_event(**overrides).__dict__)
+
+
+def labeled_event(
+    changed_label: str,
+    *,
+    removed: bool = False,
+    **overrides: Any,
+) -> Any:
+    from bot3_issue_sync.github_events import GitHubIssueLabeled
+
+    values = dict(opened_event(**overrides).__dict__)
+    values["changed_label"] = changed_label
+    values["removed"] = removed
+    return GitHubIssueLabeled(**values)
 
 
 def closed_event(**overrides: Any) -> GitHubIssueClosed:
@@ -745,14 +770,14 @@ def test_identity_metadata_is_rewritten_before_optional_field_enrichment(
     gitcode = FieldUpdateFailingGitCode()
 
     assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event()) == "created"
-    # body rewrite, then labels (fails), then type/priority best-effort
-    assert len(gitcode.updated) == 3
+    # body rewrite, then additive labels (fails), then type/priority best-effort
+    assert len(gitcode.updated) == 2
     identity_update = gitcode.updated[0][2]
     assert set(identity_update) == {"body"}
     assert "gitcode_issue_number: 1" in identity_update["body"]
     assert "gitcode_issue_number: 0" not in identity_update["body"]
-    assert gitcode.updated[1][2] == {"labels": ["bug"]}
-    assert gitcode.updated[2][2] == {"issue_type": "Bug", "priority": "严重"}
+    assert gitcode.added_labels == [("gc/repo", 1, ["bug"])]
+    assert gitcode.updated[1][2] == {"issue_type": "Bug", "priority": "严重"}
 
 
 def test_unmapped_github_repo_is_skipped(tmp_path: Path, cfg: Bot3Config) -> None:
@@ -800,12 +825,13 @@ def test_human_issue_edit_updates_body_and_fields(
         )
         == "updated"
     )
-    assert gitcode.labels == [("gc/repo", "feature")]
+    assert gitcode.labels == []
+    assert gitcode.added_labels == []
     assert gitcode.updated[0][0:2] == ("gc/repo", 3)
     assert gitcode.updated[0][2]["title"] == "Edited title"
     assert "Edited body" in gitcode.updated[0][2]["body"]
     assert "source: github" in gitcode.updated[0][2]["body"]
-    assert gitcode.updated[0][2]["labels"] == ["feature"]
+    assert "labels" not in gitcode.updated[0][2]
     assert "issue_type" not in gitcode.updated[0][2]
     assert "priority" not in gitcode.updated[0][2]
     assert gitcode.updated[1][2] == {"issue_type": "Feature", "priority": "致命"}
@@ -833,7 +859,7 @@ def test_type_priority_failure_does_not_block_label_sync(
     gitcode = TypePriorityFailingGitCode()
 
     assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(opened_event()) == "created"
-    assert any(u[2] == {"labels": ["bug"]} for u in gitcode.updated)
+    assert gitcode.added_labels == [("gc/repo", 1, ["bug"])]
     assert state.get_issue_by_github("gh/repo", 7) is not None
 
 
@@ -943,29 +969,24 @@ def test_label_event_without_mapping_creates_then_updates(
     tmp_path: Path, cfg: Bot3Config
 ) -> None:
     """GitHub often delivers ``labeled`` before ``opened`` finishes mapping."""
-    from bot3_issue_sync.github_events import GitHubIssueLabeled
-
     state = StateStore(tmp_path / "state.json")
     gitcode = FakeGitCode()
-    labeled = GitHubIssueLabeled(**opened_event(labels=("bug",)).__dict__)
+    labeled = labeled_event("bug", labels=("bug",))
 
     assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(labeled) == "updated"
     assert len(gitcode.created) == 1
     assert state.get_issue_by_github("gh/repo", 7) is not None
-    assert any(u[2].get("labels") == ["bug"] for u in gitcode.updated)
+    assert gitcode.added_labels == [("gc/repo", 1, ["bug"])]
+    assert _label_puts(gitcode) == []
 
 
 def test_create_from_closed_github_issue_closes_gitcode_mirror(
     tmp_path: Path, cfg: Bot3Config
 ) -> None:
     """Auto-create must preserve GitHub closed state on the new GitCode issue."""
-    from bot3_issue_sync.github_events import GitHubIssueLabeled
-
     state = StateStore(tmp_path / "state.json")
     gitcode = FakeGitCode()
-    labeled = GitHubIssueLabeled(
-        **{**opened_event(labels=("bug",)).__dict__, "state": "closed"}
-    )
+    labeled = labeled_event("bug", labels=("bug",), state="closed")
 
     assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(labeled) == "updated"
     assert len(gitcode.created) == 1
@@ -1000,28 +1021,25 @@ def test_label_only_event_syncs_fields_even_when_body_hash_matches(
     Regression for I2: body-hash echo detection silently dropped human label
     changes because a ``labeled`` payload carries an unchanged body.
     """
-    from bot3_issue_sync.github_events import GitHubIssueLabeled
-
     state = mapped_state(
         tmp_path,
         body_hash=hash_user_body("Unchanged body"),
         last_write_source="github",
     )
     gitcode = FakeGitCode()
-    labeled = GitHubIssueLabeled(
-        **{
-            **opened_event(body="Unchanged body").__dict__,
-            "labels": ("bug", "priority/critical"),
-        }
+    labeled = labeled_event(
+        "bug",
+        body="Unchanged body",
+        labels=("bug", "priority/critical"),
     )
 
     assert ReverseIssueSyncProcessor(cfg, state, gitcode).process(labeled) == "updated"
-    assert len(gitcode.updated) == 2
-    assert gitcode.updated[0][2] == {"labels": ["bug"]}
-    assert gitcode.updated[1][2] == {"issue_type": "Bug", "priority": "致命"}
+    assert gitcode.added_labels == [("gc/repo", 3, ["bug"])]
+    assert _label_puts(gitcode) == []
+    assert gitcode.updated[0][2] == {"issue_type": "Bug", "priority": "致命"}
     # Field-only change must not rewrite the body/title.
-    assert "body" not in gitcode.updated[0][2]
-    assert "title" not in gitcode.updated[0][2]
+    assert all("body" not in u[2] for u in gitcode.updated)
+    assert all("title" not in u[2] for u in gitcode.updated)
     mapping = state.get_issue_by_github("gh/repo", 7)
     assert mapping is not None
     # Preserve prior body sync meta so forward edit-echo still matches after
@@ -1037,44 +1055,40 @@ def test_priority_only_labeled_does_not_clear_ordinary_labels(
 
     Collaboration bots often apply ``priority/unspecified`` in a separate
     labeled event whose snapshot has no ordinary labels yet (or arrives after
-    a fuller labeled event). Stripping priority left ``[]``, which wiped
-    ``sig/...`` already synced to GitCode.
+    a fuller labeled event). A replacing PUT of that snapshot wiped ``sig/...``.
     """
-    from bot3_issue_sync.github_events import GitHubIssueLabeled
-
     state = mapped_state(tmp_path)
     gitcode = FakeGitCode()
-    # First: ordinary + priority (as seen when both are present).
+    # First: ordinary label added (snapshot may also carry priority).
     assert (
         ReverseIssueSyncProcessor(cfg, state, gitcode).process(
-            GitHubIssueLabeled(
-                **{
-                    **opened_event().__dict__,
-                    "labels": ("sig/jiuwenswarm", "priority/unspecified"),
-                    "issue_type": None,
-                }
+            labeled_event(
+                "sig/jiuwenswarm",
+                labels=("sig/jiuwenswarm", "priority/unspecified"),
+                issue_type=None,
             )
         )
         == "updated"
     )
-    assert gitcode.updated[0][2] == {"labels": ["sig/jiuwenswarm"]}
-    assert gitcode.updated[1][2].get("priority") == "未指定"
+    assert gitcode.added_labels == [("gc/repo", 3, ["sig/jiuwenswarm"])]
+    assert _label_puts(gitcode) == []
+    assert gitcode.updated[0][2].get("priority") == "未指定"
     before = len(gitcode.updated)
+    adds_before = len(gitcode.added_labels)
 
-    # Later/out-of-order: priority-only snapshot must update priority only.
+    # Later/out-of-order: priority-only labeled must update priority only.
     assert (
         ReverseIssueSyncProcessor(cfg, state, gitcode).process(
-            GitHubIssueLabeled(
-                **{
-                    **opened_event().__dict__,
-                    "labels": ("priority/unspecified",),
-                    "issue_type": None,
-                    "delivery_id": "gh-delivery-priority-only",
-                }
+            labeled_event(
+                "priority/unspecified",
+                labels=("priority/unspecified",),
+                issue_type=None,
+                delivery_id="gh-delivery-priority-only",
             )
         )
         == "updated"
     )
+    assert gitcode.added_labels[adds_before:] == []
     label_puts = [
         kwargs.get("labels")
         for _, _, kwargs in gitcode.updated[before:]
@@ -1114,6 +1128,7 @@ def test_reverse_create_does_not_clear_labels_for_unlabelled_github_issue(
 
     assert action == "created"
     assert _label_puts(gitcode) == []
+    assert gitcode.added_labels == []
     # Type still syncs; only the destructive empty label PUT is dropped.
     assert any(kwargs.get("issue_type") == "RFC" for _, _, kwargs in gitcode.updated)
 
@@ -1131,24 +1146,342 @@ def test_reverse_edit_does_not_clear_labels_for_unlabelled_github_issue(
 
     assert action == "updated"
     assert _label_puts(gitcode) == []
+    assert gitcode.added_labels == []
 
 
-def test_reverse_unlabeled_event_still_clears_gitcode_labels(
+def test_reverse_create_adds_github_labels_without_replacing(
     tmp_path: Path, cfg: Bot3Config
 ) -> None:
-    """Removing the last GitHub label is a real clear and must propagate."""
-    from bot3_issue_sync.github_events import GitHubIssueLabeled
+    """GitHub opened with documentation/bug must add those names, not PUT-replace.
+
+    SIG bot may already have attached sig/sig-agent-core between create and
+    enrichment. A replacing PUT would delete it; POST /labels keeps it.
+    """
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+
+    action = ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+        opened_event(labels=("documentation", "bug"), issue_type="Bug")
+    )
+
+    assert action == "created"
+    assert gitcode.added_labels == [("gc/repo", 1, ["documentation", "bug"])]
+    assert _label_puts(gitcode) == []
+
+
+def test_reverse_skips_create_time_labeled_burst_but_adds_new_names(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """GitHub emits labeled for each create-time name; do not POST them again."""
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+
+    assert processor.process(
+        opened_event(labels=("documentation", "bug"), issue_type="Bug")
+    ) == "created"
+    assert gitcode.added_labels == [("gc/repo", 1, ["documentation", "bug"])]
+
+    assert (
+        processor.process(
+            labeled_event(
+                "documentation",
+                labels=("documentation", "bug"),
+                delivery_id="gh-lab-doc",
+            )
+        )
+        == "skipped"
+    )
+    assert (
+        processor.process(
+            labeled_event(
+                "bug",
+                labels=("documentation", "bug"),
+                delivery_id="gh-lab-bug",
+            )
+        )
+        == "skipped"
+    )
+    assert gitcode.added_labels == [("gc/repo", 1, ["documentation", "bug"])]
+
+    assert (
+        processor.process(
+            labeled_event(
+                "enhancement",
+                labels=("documentation", "bug", "enhancement"),
+                delivery_id="gh-lab-enh",
+            )
+        )
+        == "updated"
+    )
+    assert gitcode.added_labels[-1] == ("gc/repo", 1, ["enhancement"])
+    assert _label_puts(gitcode) == []
+
+
+def test_reverse_seed_labeled_does_not_rewrite_type_priority_or_field_write(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Create-time labeled echoes must not spend type/priority quota or slide the window."""
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+    processor.process(opened_event(labels=("documentation", "bug"), issue_type="Bug"))
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    created_hash = mapping.field_hash
+    created_write_at = mapping.field_write_at
+    assert created_hash == issue_field_fingerprint(
+        labels=["documentation", "bug"], priority=None, issue_type="Bug"
+    )
+    type_priority_after_create = [
+        update
+        for update in gitcode.updated
+        if "issue_type" in update[2] or "priority" in update[2]
+    ]
+
+    assert (
+        processor.process(
+            labeled_event(
+                "documentation",
+                labels=("documentation", "bug"),
+                issue_type="Bug",
+                delivery_id="gh-lab-doc",
+            )
+        )
+        == "skipped"
+    )
+    assert [
+        update
+        for update in gitcode.updated
+        if "issue_type" in update[2] or "priority" in update[2]
+    ] == type_priority_after_create
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.field_hash == created_hash
+    assert mapping.field_write_at == created_write_at
+
+
+def test_reverse_labeled_field_hash_includes_ordinary_github_names(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
 
     state = mapped_state(tmp_path)
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    mapping.field_hash = issue_field_fingerprint(
+        labels=["documentation"], priority=None, issue_type="Bug"
+    )
+    state.save()
     gitcode = FakeGitCode()
-    unlabeled = GitHubIssueLabeled(
-        **{**opened_event().__dict__, "labels": (), "issue_type": None}
+
+    ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+        labeled_event(
+            "enhancement",
+            labels=("documentation", "enhancement", "priority/major"),
+            issue_type="Bug",
+        )
+    )
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.field_hash == issue_field_fingerprint(
+        labels=["documentation", "enhancement"],
+        priority="严重",
+        issue_type="Bug",
+    )
+
+
+def test_reverse_title_only_does_not_clear_label_field_hash(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    kept = issue_field_fingerprint(
+        labels=["documentation", "bug"], priority="严重", issue_type="Bug"
+    )
+    body = "Unchanged body"
+    state = mapped_state(tmp_path)
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    mapping.body_hash = hash_user_body(body)
+    mapping.github_body_hash = hash_user_body(body)
+    mapping.gitcode_body_hash = hash_user_body(body)
+    mapping.title_hash = hash_title("Old title")
+    mapping.last_write_source = "github"
+    mapping.field_hash = kept
+    mapping.field_write_at = "2020-01-01T00:00:00+00:00"
+    state.save()
+
+    gitcode = FakeGitCode()
+    ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+        edited_event(body=body, title="New title", labels=None, issue_type=None)
+    )
+    assert gitcode.updated == [("gc/repo", 3, {"title": "New title"})]
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.field_hash == kept
+    assert mapping.field_write_at == "2020-01-01T00:00:00+00:00"
+
+
+def test_reverse_seed_label_is_posted_again_after_storm_window(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+    processor.process(opened_event(labels=("documentation",), issue_type="Bug"))
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    mapping.created_at = (
+        datetime.now(timezone.utc) - timedelta(seconds=61)
+    ).isoformat()
+    state.save()
+
+    processor.process(
+        labeled_event(
+            "documentation",
+            labels=("documentation",),
+            delivery_id="gh-lab-replay",
+        )
+    )
+    assert gitcode.added_labels == [
+        ("gc/repo", 1, ["documentation"]),
+        ("gc/repo", 1, ["documentation"]),
+    ]
+
+
+def test_reverse_relabel_after_unlabel_is_not_treated_as_create_echo(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Sliding field_write_at must not skip a human re-add of a create-time name."""
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FakeGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+    processor.process(opened_event(labels=("documentation", "bug"), issue_type="Bug"))
+    processor.process(
+        labeled_event(
+            "documentation",
+            removed=True,
+            labels=("bug",),
+            delivery_id="gh-unlab-doc",
+        )
+    )
+    processor.process(
+        labeled_event(
+            "documentation",
+            labels=("documentation", "bug"),
+            delivery_id="gh-relab-doc",
+        )
+    )
+    assert gitcode.removed_labels == [("gc/repo", 1, "documentation")]
+    assert gitcode.added_labels[-1] == ("gc/repo", 1, ["documentation"])
+
+
+def test_reverse_labeled_burst_repairs_failed_create_label_post(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FieldUpdateFailingGitCode()
+    processor = ReverseIssueSyncProcessor(cfg, state, gitcode)
+    assert processor.process(opened_event(labels=("documentation",), issue_type="Bug")) == "created"
+
+    class RecoveringGitCode(FakeGitCode):
+        pass
+
+    recovered = RecoveringGitCode()
+    recovered.created = gitcode.created
+    retried = ReverseIssueSyncProcessor(cfg, state, recovered)
+    retried.process(
+        labeled_event(
+            "documentation",
+            labels=("documentation",),
+            delivery_id="gh-lab-repair",
+        )
+    )
+    assert recovered.added_labels == [("gc/repo", 1, ["documentation"])]
+
+
+def test_labeled_first_repairs_failed_create_label_post_on_same_event(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """GitHub often delivers labeled before opened; a failed create POST must retry.
+
+    created_now must not ACK the delivery when reverse_seed_labels is still empty,
+    or opened is skipped and a single create-time name never reaches GitCode.
+    """
+
+    class FailOnceThenAddGitCode(FakeGitCode):
+        def add_issue_labels(
+            self, repo: str, number: int, labels: list[str]
+        ) -> list[str]:
+            self.added_labels.append((repo, number, list(labels)))
+            if len(self.added_labels) == 1:
+                raise RuntimeError("field enrichment failed")
+            return list(labels)
+
+    state = StateStore(tmp_path / "state.json")
+    gitcode = FailOnceThenAddGitCode()
+    assert (
+        ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+            labeled_event("bug", labels=("bug",), delivery_id="gh-lab-first")
+        )
+        == "updated"
+    )
+    assert gitcode.added_labels == [
+        ("gc/repo", 1, ["bug"]),
+        ("gc/repo", 1, ["bug"]),
+    ]
+    mapping = state.get_issue_by_github("gh/repo", 7)
+    assert mapping is not None
+    assert mapping.reverse_seed_labels == ()
+
+
+def test_reverse_edit_does_not_replace_gitcode_labels_from_snapshot(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """GitHub edited carries a label snapshot, but the action is title/body.
+
+    PUTting that set would drop GitCode SIG labels that have not round-tripped
+    to GitHub yet. Label changes arrive as labeled/unlabeled, not edited.
+    """
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+
+    action = ReverseIssueSyncProcessor(cfg, state, gitcode).process(
+        edited_event(
+            title="Edited title",
+            body="Edited body",
+            labels=("documentation", "bug"),
+        )
+    )
+
+    assert action == "updated"
+    assert _label_puts(gitcode) == []
+    assert gitcode.added_labels == []
+    assert gitcode.labels == []
+
+
+def test_reverse_unlabeled_event_deletes_one_gitcode_label(
+    tmp_path: Path, cfg: Bot3Config
+) -> None:
+    """Removing a GitHub label deletes that name only, leaving GitCode SIG labels."""
+    state = mapped_state(tmp_path)
+    gitcode = FakeGitCode()
+    unlabeled = labeled_event(
+        "bug", removed=True, labels=(), issue_type=None
     )
 
     action = ReverseIssueSyncProcessor(cfg, state, gitcode).process(unlabeled)
 
     assert action == "updated"
-    assert _label_puts(gitcode) == [[]]
+    assert gitcode.removed_labels == [("gc/repo", 3, "bug")]
+    assert _label_puts(gitcode) == []
+    assert gitcode.added_labels == []
 
 
 def test_typed_event_syncs_issue_type_without_rewriting_body(
