@@ -28,6 +28,10 @@ class FakeGH:
     def __init__(self) -> None:
         self.created: list[tuple[str, str, str]] = []
         self.updated: list[tuple[str, int, dict[str, Any]]] = []
+        self.added_labels: list[tuple[str, int, list[str]]] = []
+        self.removed_labels: list[tuple[str, int, str]] = []
+        self.issue_labels: dict[int, list[str]] = {}
+        self.label_reads: list[tuple[str, int]] = []
         self.issues: list[dict[str, Any]] = []
 
     def create_issue(self, repo: str, title: str, body: str) -> dict[str, Any]:
@@ -37,7 +41,28 @@ class FakeGH:
 
     def update_issue(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
         self.updated.append((repo, number, kwargs))
+        if "labels" in kwargs:
+            self.issue_labels[number] = list(kwargs["labels"])
         return {"number": number, **kwargs}
+
+    def add_labels(self, repo: str, number: int, labels: list[str]) -> list[str]:
+        names = list(labels)
+        self.added_labels.append((repo, number, names))
+        current = list(self.issue_labels.get(number, []))
+        for name in names:
+            if name not in current:
+                current.append(name)
+        self.issue_labels[number] = current
+        return list(current)
+
+    def remove_label(self, repo: str, number: int, name: str) -> None:
+        self.removed_labels.append((repo, number, name))
+        current = list(self.issue_labels.get(number, []))
+        self.issue_labels[number] = [item for item in current if item != name]
+
+    def get_issue_labels(self, repo: str, number: int) -> list[str]:
+        self.label_reads.append((repo, number))
+        return list(self.issue_labels.get(number, []))
 
     def close_issue(self, repo: str, number: int) -> dict[str, Any]:
         return self.update_issue(repo, number, state="closed")
@@ -1273,6 +1298,583 @@ def test_create_reuses_prefetched_detail_for_enrich(
     assert field_updates[-1]["type"] == "需求"
 
 
+def _mapped_gitcode_native(tmp_path: Path, body: str) -> StateStore:
+    """A GitCode-created issue already mirrored to GitHub (no field write yet)."""
+    from bot3_issue_sync.echo import hash_title
+
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            849,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitCode title"),
+            last_write_source="gitcode",
+        )
+    )
+    return state
+
+
+def _field_writes(fake_gh: FakeGH) -> list[dict[str, Any]]:
+    return [
+        {key: value for key, value in kw.items() if key in {"labels", "type"}}
+        for _, _, kw in fake_gh.updated
+        if "labels" in kw or "type" in kw
+    ]
+
+
+def test_forward_real_assign_webhook_does_not_drop_label(tmp_path: Path) -> None:
+    """End-to-end replay of the webhook that unlabelled GH #849.
+
+    Verbatim ``changes`` / ``labels`` / ``severity`` / ``category`` from the
+    delivery ``d8800599-fc66-4b52-bb0a-8ae4210e3c16`` on GitCode #1649. Goes
+    through the parser so the fix is pinned to the real payload shape, not to a
+    hand-built ``changed_fields``.
+    """
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.events import parse_gitcode_webhook
+
+    body = "### 🐞 问题详细描述\n\nhide internal tool names from team plans"
+    title = "[Bug]: hide internal tool names from team plans"
+    payload = {
+        "event_type": "issue",
+        "object_kind": "issue",
+        "object_attributes": {
+            "iid": 1649,
+            "id": 4273175,
+            "action": "update",
+            "state": "opened",
+            "title": title,
+            "description": body,
+            "created_at": "2026-08-22T17:28:52.111+08:00",
+            "updated_at": "2026-08-22T17:28:53.145+08:00",
+            "update_reason": "add assign",
+            "assignee_id": 9204660,
+            "severity": "未指定",
+            "category": "Bug-Report",
+            "url": "https://gitcode.com/openJiuwen/agent-core/issues/1649",
+        },
+        "changes": {
+            "updated_at": {
+                "current": "2026-08-22T17:28:53.145+08:00",
+                "previous": "2026-08-22T17:28:52.885+08:00",
+            },
+            "assignees": {
+                "current": [{"username": "iamcandiceguo", "id": 9204660}],
+                "previous": [],
+            },
+            "updated_by_id": {"current": 7490977},
+        },
+        "project": {"path_with_namespace": "openJiuwen/agent-core"},
+        "labels": [],
+    }
+
+    event = parse_gitcode_webhook(payload)
+    assert isinstance(event, IssueUpdated)
+    # The snapshot still looks like a complete field set — this is the trap.
+    assert event.labels == ()
+    assert event.priority == "未指定"
+    assert event.issue_type == "Bug-Report"
+    assert event.changed_fields == frozenset(
+        {"updated_at", "assignees", "updated_by_id"}
+    )
+
+    config = Bot3Config(
+        github_app=None,  # type: ignore[arg-type]
+        mirror_map=MirrorMap(
+            entries={
+                "openJiuwen-ai/agent-core": MirrorTarget("openJiuwen", "agent-core")
+            }
+        ),
+        data_dir=tmp_path,
+        state_file=tmp_path / "state.json",
+        host="127.0.0.1",
+        port=8080,
+        webhook_secret="",
+        enable_reopen_sync=True,
+        api_retry_attempts=1,
+        api_timeout_seconds=1,
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "openJiuwen/agent-core",
+            1649,
+            "openJiuwen-ai/agent-core",
+            849,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title(title),
+            last_write_source="gitcode",
+        )
+    )
+    gh = FakeGH()
+
+    assert IssueSyncProcessor(config, state, gh).process(event) == "skipped"
+    assert _field_writes(gh) == []
+
+
+def test_forward_stale_snapshot_does_not_drop_label_it_never_saw(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """GitHub #849: a follow-up webhook carries a snapshot from before the label.
+
+    GitCode #1649: created 17:28:52, repo bot labels sig/sig-agent-core at
+    17:28:53. Enrich mirrored that label to GH #849, then the queued follow-up
+    webhook arrived still carrying ``labels: []`` and unlabelled it. Its
+    ``changes`` names no label/priority key, so labels must not be touched.
+    """
+    body = "GitCode body"
+    processor = IssueSyncProcessor(
+        cfg, _mapped_gitcode_native(tmp_path, body), fake_gh
+    )
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "title": "GitCode title",
+            "body": body,
+            "labels": (),
+            "priority": "未指定",
+            "issue_type": "Bug-Report",
+            "changed_fields": frozenset({"description", "updated_at"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert _field_writes(fake_gh) == []
+
+
+def test_forward_label_change_webhook_syncs_the_new_label_set(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """A real GitCode label edit reports ``enterprise_labels`` and must sync."""
+    body = "GitCode body"
+    processor = IssueSyncProcessor(
+        cfg, _mapped_gitcode_native(tmp_path, body), fake_gh
+    )
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "title": "GitCode title",
+            "body": body,
+            "labels": ("sig/sig-agent-core",),
+            "priority": "未指定",
+            "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert _field_writes(fake_gh) == [
+        {"labels": ["sig/sig-agent-core", "priority/unspecified"]}
+    ]
+
+
+def test_forward_priority_only_change_swaps_priority_label_only(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """A severity edit must swap ``priority/*`` and touch nothing else.
+
+    GitHub's label set is a full replace, so sending the GitCode snapshot on a
+    priority-only change destroyed two kinds of label: GitHub-only ones GitCode
+    never sees (Prow's ``lgtm``), and correct ones missing from a stale
+    snapshot (the #1649 mechanism, just through a narrower window).
+    """
+    body = "GitCode body"
+    processor = IssueSyncProcessor(
+        cfg, _mapped_gitcode_native(tmp_path, body), fake_gh
+    )
+    fake_gh.issue_labels[849] = ["sig/sig-agent-core", "lgtm", "priority/unspecified"]
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "title": "GitCode title",
+            "body": body,
+            # Stale snapshot: GitCode reports no ordinary labels at all.
+            "labels": (),
+            "priority": "严重",
+            "changed_fields": frozenset({"custom_issue_severity"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert fake_gh.issue_labels[849] == [
+        "sig/sig-agent-core",
+        "lgtm",
+        "priority/major",
+    ]
+
+
+def test_forward_priority_only_change_skips_write_when_already_correct(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Re-delivered severity echo must not spend a GitHub write."""
+    body = "GitCode body"
+    processor = IssueSyncProcessor(
+        cfg, _mapped_gitcode_native(tmp_path, body), fake_gh
+    )
+    fake_gh.issue_labels[849] = ["documentation", "priority/major"]
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "title": "GitCode title",
+            "body": body,
+            "labels": ("documentation",),
+            "priority": "严重",
+            "changed_fields": frozenset({"custom_issue_severity"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert _field_writes(fake_gh) == []
+    assert fake_gh.issue_labels[849] == ["documentation", "priority/major"]
+
+
+def test_forward_type_change_webhook_syncs_type_without_labels(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    body = "GitCode body"
+    processor = IssueSyncProcessor(
+        cfg, _mapped_gitcode_native(tmp_path, body), fake_gh
+    )
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "title": "GitCode title",
+            "body": body,
+            "labels": ("documentation",),
+            "priority": "未指定",
+            "issue_type": "Bug-Report",
+            "changed_fields": frozenset({"category", "updated_at"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert _field_writes(fake_gh) == [{"type": "Bug-Report"}]
+
+
+def test_forward_webhook_without_changes_still_applies_snapshot(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Hooks that omit ``changes`` keep the old snapshot behaviour."""
+    body = "GitCode body"
+    processor = IssueSyncProcessor(
+        cfg, _mapped_gitcode_native(tmp_path, body), fake_gh
+    )
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "title": "GitCode title",
+            "body": body,
+            "labels": ("documentation",),
+            "priority": "严重",
+            "issue_type": "Bug-Report",
+        }
+    )
+
+    processor.process(event)
+
+    assert _field_writes(fake_gh) == [
+        {"labels": ["documentation", "priority/major"], "type": "Bug-Report"}
+    ]
+
+
+def test_forward_syncs_sig_label_added_right_after_reverse_create(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """GitCode #1651 / GH #853: the SIG label lands inside the storm window.
+
+    Reverse create stamps ``field_write_at``, and their SIG bot labels the fresh
+    mirror ~1s later — deep inside the 60s window meant for #3052. A reported
+    label change carrying ordinary labels is an addition, not a default-field
+    snapshot, so it must reach GitHub. Type stays suppressed: GitCode may still
+    be reporting its own default there.
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            1651,
+            "gh/repo",
+            853,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitCode title"),
+            last_write_source="gitcode",
+            field_hash=issue_field_fingerprint(
+                labels=None, priority=None, issue_type="RFC"
+            ),
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+        )
+    )
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "gitcode_issue_number": 1651,
+            "body": body,
+            "labels": ("sig/sig-agent-core",),
+            "priority": "未指定",
+            "issue_type": "RFC",
+            "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+        }
+    )
+
+    processor.process(event)
+
+    # Additive: do not PATCH-replace, and do not invent priority/unspecified.
+    assert _field_writes(fake_gh) == []
+    assert fake_gh.issue_labels.get(853) == ["sig/sig-agent-core"]
+
+
+def test_forward_storm_label_add_does_not_clobber_github_priority(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """Storm-window label hatch must add, not replace the GitHub label set.
+
+    Reverse create stamps ``field_write_at`` then PUTs labels *before* GitCode
+    severity is applied. The echo reports ``enterprise_labels`` while severity
+    is still 未指定. Replacing GitHub labels would turn ``priority/major`` into
+    ``priority/unspecified`` — #3052 for priority. Type stays suppressed.
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            7,
+            "gh/repo",
+            21,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=issue_field_fingerprint(
+                labels=["bug"], priority="严重", issue_type="Bug"
+            ),
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+        )
+    )
+    fake_gh.issue_labels[21] = ["bug", "priority/major"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "body": body,
+            "labels": ("sig/sig-agent-core",),
+            "priority": "未指定",
+            "issue_type": "Experience-Feedback",
+            "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert fake_gh.issue_labels[21] == [
+        "bug",
+        "priority/major",
+        "sig/sig-agent-core",
+    ]
+    assert all("type" not in write for write in _field_writes(fake_gh))
+
+
+def test_forward_storm_sig_add_does_not_stamp_incomplete_field_hash(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """A SIG-only snapshot must not replace the reverse-create field_hash.
+
+    GitCode's enterprise_labels webhook often carries only the new SIG plus
+    default type/priority. Stamping that would make a later replay look like
+    the current truth and PUT-replace GitHub down to SIG-only.
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    created_hash = issue_field_fingerprint(
+        labels=["feature"], priority=None, issue_type="Feature"
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=created_hash,
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+            reverse_seed_labels=("feature",),
+        )
+    )
+    fake_gh.issue_labels[125] = ["feature", "priority/major"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    processor.process(
+        IssueUpdated(
+            **{
+                **opened_event().__dict__,
+                "gitcode_issue_number": 60,
+                "title": "GitHub title",
+                "body": body,
+                "labels": ("sig/agent-os",),
+                "priority": "未指定",
+                "issue_type": "Experience-Feedback",
+                "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+                "delivery_id": "sig-add",
+            }
+        )
+    )
+    mapping = state.get_issue("gc/repo", 60)
+    assert mapping is not None
+    assert mapping.field_hash == created_hash
+    assert fake_gh.issue_labels[125] == [
+        "feature",
+        "priority/major",
+        "sig/agent-os",
+    ]
+
+
+def test_forward_incomplete_sig_add_does_not_delete_post_create_labels(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """A SIG-only snapshot must not DELETE names added after reverse create.
+
+    Seed only records create-time POST names. ``documentation`` added later is
+    on both sides, but a GitCode SIG-add webhook often carries only the SIG.
+    Extras DELETE would drop it from GitHub even though GitCode still has it.
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=issue_field_fingerprint(
+                labels=["bug"], priority=None, issue_type="Bug"
+            ),
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+            reverse_seed_labels=("bug",),
+        )
+    )
+    fake_gh.issue_labels[125] = ["bug", "documentation", "priority/major"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    processor.process(
+        IssueUpdated(
+            **{
+                **opened_event().__dict__,
+                "gitcode_issue_number": 60,
+                "title": "GitHub title",
+                "body": body,
+                "labels": ("sig/agent-os",),
+                "priority": "未指定",
+                "issue_type": "Experience-Feedback",
+                "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+            }
+        )
+    )
+    assert fake_gh.issue_labels[125] == [
+        "bug",
+        "documentation",
+        "priority/major",
+        "sig/agent-os",
+    ]
+    assert fake_gh.removed_labels == []
+
+
+def test_forward_delayed_incomplete_sig_add_does_not_replace_seed(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """After the storm window, a SIG-only snapshot must still not PUT-replace."""
+    from datetime import datetime, timedelta, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    created_hash = issue_field_fingerprint(
+        labels=["feature"], priority=None, issue_type="Feature"
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=created_hash,
+            field_write_at=(
+                datetime.now(timezone.utc) - timedelta(seconds=61)
+            ).isoformat(),
+            reverse_seed_labels=("feature",),
+        )
+    )
+    fake_gh.issue_labels[125] = ["feature", "priority/major", "sig/agent-os"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    processor.process(
+        IssueUpdated(
+            **{
+                **opened_event().__dict__,
+                "gitcode_issue_number": 60,
+                "title": "GitHub title",
+                "body": body,
+                "labels": ("sig/agent-os",),
+                "priority": "未指定",
+                "issue_type": "Experience-Feedback",
+                "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+                "delivery_id": "sig-add-replay",
+            }
+        )
+    )
+    assert "feature" in fake_gh.issue_labels[125]
+    assert "priority/major" in fake_gh.issue_labels[125]
+    assert _field_writes(fake_gh) == []
+
+
 def test_forward_skips_stale_gitcode_default_fields_during_storm(
     tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
 ) -> None:
@@ -1326,3 +1928,123 @@ def test_forward_skips_stale_gitcode_default_fields_during_storm(
         kw for _, _, kw in fake_gh.updated if "labels" in kw or "type" in kw
     ]
     assert field_updates == []
+
+
+def test_forward_gitcode_unlabel_drops_sig_on_github_native_issue(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """GitHub-native #125: removing a GitCode-added SIG must drop it on GitHub.
+
+    Reverse create fingerprints the GitHub ordinary names (no SIG). Additive
+    SIG add/remove does not refresh ``field_hash``, so a GitCode unlabeled of
+    the SIG looks like the create hash again and must not be dropped as an echo.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    created_hash = issue_field_fingerprint(
+        labels=["documentation", "bug"], priority=None, issue_type="Bug"
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=created_hash,
+            field_write_at=(
+                datetime.now(timezone.utc) - timedelta(seconds=61)
+            ).isoformat(),
+            reverse_seed_labels=("documentation", "bug"),
+        )
+    )
+    fake_gh.issue_labels[125] = [
+        "documentation",
+        "bug",
+        "sig/sig-agent-core",
+    ]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "gitcode_issue_number": 60,
+            "title": "GitHub title",
+            "body": body,
+            "labels": ("documentation", "bug"),
+            "priority": None,
+            "issue_type": "Bug",
+            "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert "sig/sig-agent-core" not in fake_gh.issue_labels[125]
+    assert set(fake_gh.issue_labels[125]) >= {"documentation", "bug"}
+
+
+def test_forward_storm_unlabel_drops_sig_without_touching_seed_names(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """GitCode #60 / GH #125: add then remove SIG inside the 60s storm window.
+
+    Reverse create stamps ``field_write_at`` and fingerprints ``feature``.
+    GitCode adds ``sig/agent-os`` (~1s) then removes it — still inside the
+    window. Hash matches the create fingerprint, so a naive echo skip would
+    leave the SIG on GitHub. Seed names must stay (stale snapshots).
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    created_hash = issue_field_fingerprint(
+        labels=["feature"], priority=None, issue_type="Feature"
+    )
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=created_hash,
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+            reverse_seed_labels=("feature",),
+        )
+    )
+    fake_gh.issue_labels[125] = ["feature", "sig/agent-os"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    event = IssueUpdated(
+        **{
+            **opened_event().__dict__,
+            "gitcode_issue_number": 60,
+            "title": "GitHub title",
+            "body": body,
+            "labels": ("feature",),
+            "priority": None,
+            "issue_type": "Feature",
+            "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+        }
+    )
+
+    processor.process(event)
+
+    assert fake_gh.issue_labels[125] == ["feature"]
+    assert fake_gh.removed_labels == [("gh/repo", 125, "sig/agent-os")]
+    assert _field_writes(fake_gh) == []

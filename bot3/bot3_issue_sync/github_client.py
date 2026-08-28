@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import quote
 import time
 from typing import Any, Callable
 
@@ -81,6 +82,61 @@ class GitHubIssuesClient:
             "PATCH",
             f"/repos/{self._repo_path(repo)}/issues/{int(number)}",
             json=payload,
+        )
+
+    def add_labels(self, repo: str, number: int, labels: list[str]) -> list[str]:
+        """Add labels without replacing the existing set."""
+        if not labels:
+            return []
+        applied = self._request(
+            "POST",
+            f"/repos/{self._repo_path(repo)}/issues/{int(number)}/labels",
+            json={"labels": list(labels)},
+        )
+        if not isinstance(applied, list):
+            return list(labels)
+        return [
+            str(item.get("name"))
+            for item in applied
+            if isinstance(item, dict) and item.get("name")
+        ]
+
+    def get_issue_labels(self, repo: str, number: int) -> list[str]:
+        """Current label names on the issue (GitHub is authoritative for its own)."""
+        issue = self._request(
+            "GET", f"/repos/{self._repo_path(repo)}/issues/{int(number)}"
+        )
+        raw = issue.get("labels") if isinstance(issue, dict) else None
+        if not isinstance(raw, list):
+            return []
+        names: list[str] = []
+        for item in raw:
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name.strip():
+                names.append(name)
+        return names
+
+    def remove_label(self, repo: str, number: int, name: str) -> None:
+        """Remove one label; treat missing (404) as success."""
+        label = name.strip()
+        if not label:
+            return
+
+        def send() -> None:
+            response = self._http.delete(
+                f"/repos/{self._repo_path(repo)}/issues/{int(number)}/labels/"
+                f"{quote(label, safe='')}"
+            )
+            if response.status_code == 404:
+                return
+            if response.status_code == 429:
+                self._honor_retry_after(response)
+            response.raise_for_status()
+
+        retry_call(
+            send,
+            max_attempts=self._retry_attempts,
+            should_retry=is_transient_github_error,
         )
 
     def close_issue(self, repo: str, number: int) -> dict[str, Any]:

@@ -79,6 +79,10 @@ class IssueMapping:
     # suppress GitCode→GitHub field echoes of our own reverse writes.
     field_hash: str = ""
     field_write_at: str = ""
+    # Ordinary GitHub names POSTed at reverse create. Same-name ``labeled``
+    # hooks within 60s of ``created_at`` are skipped so GitHub's create-time
+    # burst does not pay a second GitCode write.
+    reverse_seed_labels: tuple[str, ...] = ()
     # Sticky: set from webhook when issue becomes security/confidential; cleared
     # when webhook shows a non-security type or explicit non-hole. While True,
     # content/comment sync is halted (type + close/reopen still sync).
@@ -107,6 +111,7 @@ def _issue_has_compactable_fields(mapping: IssueMapping) -> bool:
         or mapping.title_hash
         or mapping.field_hash
         or mapping.field_write_at
+        or mapping.reverse_seed_labels
         or mapping.last_write_source
         or mapping.last_write_at
         or mapping.last_synced_gitcode_updated_at
@@ -123,6 +128,7 @@ def _compact_closed_issue_fields(mapping: IssueMapping) -> bool:
     mapping.title_hash = ""
     mapping.field_hash = ""
     mapping.field_write_at = ""
+    mapping.reverse_seed_labels = ()
     mapping.last_write_source = ""
     mapping.last_write_at = ""
     mapping.last_synced_gitcode_updated_at = ""
@@ -997,6 +1003,37 @@ class StateStore:
                 # Do not flip last_write_source (field-only reverse must keep
                 # body-echo semantics). Stamp field_write_at for storm window.
                 mapping.field_write_at = _utc_now()
+            mapping.updated_at = _utc_now()
+            self._dirty = True
+
+    def set_reverse_seed_labels(
+        self,
+        gitcode_repo: str,
+        gitcode_issue_number: int,
+        labels: tuple[str, ...] | list[str],
+    ) -> None:
+        with self._lock:
+            mapping = self._get_issue_unlocked(gitcode_repo, gitcode_issue_number)
+            if mapping is None:
+                return
+            mapping.reverse_seed_labels = tuple(labels)
+            mapping.updated_at = _utc_now()
+            self._dirty = True
+
+    def discard_reverse_seed_label(
+        self,
+        gitcode_repo: str,
+        gitcode_issue_number: int,
+        name: str,
+    ) -> None:
+        with self._lock:
+            mapping = self._get_issue_unlocked(gitcode_repo, gitcode_issue_number)
+            if mapping is None:
+                return
+            seed = tuple(mapping.reverse_seed_labels or ())
+            if name not in seed:
+                return
+            mapping.reverse_seed_labels = tuple(item for item in seed if item != name)
             mapping.updated_at = _utc_now()
             self._dirty = True
 

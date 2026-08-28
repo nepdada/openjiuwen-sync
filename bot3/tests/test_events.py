@@ -434,6 +434,60 @@ def test_parses_issue_type_from_changes_current() -> None:
     assert event.issue_type is None
 
 
+def test_parses_changed_fields_from_changes() -> None:
+    """``changes`` names what actually changed; the top-level snapshot may be stale."""
+    label_change = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 4273530,
+                "iid": 57,
+                "title": "[Doc]: test",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync2/issues/57",
+                "action": "update",
+                "severity": "严重",
+                "category": "Documentation",
+            },
+            "changes": {
+                "updated_at": {"previous": "t0", "current": "t1"},
+                "enterprise_labels": {
+                    "previous": [{"title": "documentation"}],
+                    "current": [{"title": "feature"}, {"title": "documentation"}],
+                },
+            },
+            "labels": [{"title": "feature"}, {"title": "documentation"}],
+            "project": {"path_with_namespace": "openJiuwen/test-sync2"},
+        }
+    )
+    assert isinstance(label_change, IssueUpdated)
+    assert label_change.changed_fields == frozenset({"updated_at", "enterprise_labels"})
+
+    priority_change = parse_gitcode_webhook(
+        {
+            "object_kind": "issue",
+            "object_attributes": {
+                "id": 4273530,
+                "iid": 57,
+                "title": "[Doc]: test",
+                "description": "body",
+                "url": "https://gitcode.com/openJiuwen/test-sync2/issues/57",
+                "action": "update",
+                "severity": "严重",
+            },
+            "changes": {"custom_issue_severity": {"previous": "未指定", "current": "严重"}},
+            "labels": [{"title": "documentation"}],
+            "project": {"path_with_namespace": "openJiuwen/test-sync2"},
+        }
+    )
+    assert isinstance(priority_change, IssueUpdated)
+    assert priority_change.changed_fields == frozenset({"custom_issue_severity"})
+
+    opened = parse_gitcode_webhook(_issue_payload("opened"))
+    assert isinstance(opened, IssueOpened)
+    assert opened.changed_fields == frozenset()
+
+
 def test_parses_gitlab_style_issue_note_create() -> None:
     event = parse_gitcode_webhook(
         {

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import quote
 
 import httpx
 
@@ -742,6 +743,53 @@ class GitCodeIssuesClient:
         if isinstance(result, list):
             return [item for item in result if isinstance(item, dict)]
         return []
+
+    def add_issue_labels(
+        self, repo: str, number: int, labels: list[str]
+    ) -> list[dict[str, Any]]:
+        """Add labels without replacing the existing set (POST JSON array body)."""
+        if not labels:
+            return []
+        result = self._request(
+            "POST",
+            f"/repos/{self._repo_path(repo)}/issues/{int(number)}/labels",
+            json=list(labels),
+        )
+        if isinstance(result, list):
+            return [item for item in result if isinstance(item, dict)]
+        return []
+
+    def remove_issue_label(self, repo: str, number: int, name: str) -> None:
+        """Remove one label; treat missing (404) as success."""
+        label = name.strip()
+        if not label:
+            return
+        path = (
+            f"/repos/{self._repo_path(repo)}/issues/{int(number)}/labels/"
+            f"{quote(label, safe='')}"
+        )
+
+        def send() -> None:
+            response = self._http.delete(path)
+            if response.status_code == 404:
+                return
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                detail = (exc.response.text or "").strip()
+                if detail:
+                    raise httpx.HTTPStatusError(
+                        f"{exc} body={detail[:500]!r}",
+                        request=exc.request,
+                        response=exc.response,
+                    ) from None
+                raise
+
+        retry_call(
+            send,
+            max_attempts=self._retry_attempts,
+            should_retry=_is_transient_gitcode_error,
+        )
 
     def create_issue_comment(
         self, repo: str, number: int, body: str

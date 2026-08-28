@@ -5,6 +5,7 @@ from bot3_issue_sync.github_events import (
     GitHubCommentDeleted,
     GitHubCommentEdited,
     GitHubIssueEdited,
+    GitHubIssueLabeled,
     GitHubIssueOpened,
     GitHubIssueTyped,
     parse_github_webhook,
@@ -57,6 +58,26 @@ def test_parses_issue_opened() -> None:
     assert event.issue_type == "Bug"
     assert event.state == "open"
     assert event.is_pull_request is False
+
+
+def test_parses_issue_labeled_changed_name() -> None:
+    payload = _issue_payload("labeled")
+    payload["label"] = {"name": "documentation"}
+    event = parse_github_webhook("issues", payload, headers=_headers())
+
+    assert isinstance(event, GitHubIssueLabeled)
+    assert event.changed_label == "documentation"
+    assert event.removed is False
+
+
+def test_parses_issue_unlabeled_changed_name() -> None:
+    payload = _issue_payload("unlabeled")
+    payload["label"] = {"name": "bug"}
+    event = parse_github_webhook("issues", payload, headers=_headers())
+
+    assert isinstance(event, GitHubIssueLabeled)
+    assert event.changed_label == "bug"
+    assert event.removed is True
 
 
 def test_parses_issue_edited() -> None:

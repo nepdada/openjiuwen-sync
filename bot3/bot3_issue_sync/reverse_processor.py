@@ -21,7 +21,11 @@ from .echo import (
     normalize_user_body,
 )
 
-from .field_sync import gitcode_issue_fields_from_github, issue_field_fingerprint
+from .field_sync import (
+    PRIORITY_LABEL_PREFIX,
+    gitcode_issue_fields_from_github,
+    issue_field_fingerprint,
+)
 from .gitcode_client import create_may_have_written
 from .github_events import (
     GitHubCommentCreated,
@@ -169,6 +173,7 @@ class ReverseIssueSyncProcessor:
         mapping = self._state.get_issue_by_github(
             event.github_repo, event.github_issue_number
         )
+        created_now = False
         if mapping is None and isinstance(
             event,
             (
@@ -181,9 +186,17 @@ class ReverseIssueSyncProcessor:
         ):
             # Field/state events can arrive for pre-existing GitHub issues that
             # never had a mapping; create under the same lock as opened.
-            mapping = self._ensure_issue_mapping(event, gitcode_repo)
+            mapping, created_now = self._ensure_issue_mapping(event, gitcode_repo)
         if mapping is None:
             return self._finish(event, "skipped", "missing issue mapping")
+        if created_now and isinstance(event, (GitHubIssueEdited, GitHubIssueTyped)):
+            # Create already wrote title/body and type/priority.
+            return self._finish(event, "updated", "created GitCode issue")
+        if created_now and isinstance(event, GitHubIssueLabeled):
+            if mapping.reverse_seed_labels:
+                # Create POST succeeded; this same name would be a seed echo.
+                return self._finish(event, "updated", "created GitCode issue")
+            # Seed stays empty when create POST fails so this labeled can repair.
 
         if isinstance(event, (GitHubIssueEdited, GitHubIssueLabeled, GitHubIssueTyped)):
             return self._update_issue(event, mapping)
@@ -191,7 +204,7 @@ class ReverseIssueSyncProcessor:
 
     def _ensure_issue_mapping(
         self, event: GitHubIssueEvent, gitcode_repo: str
-    ) -> IssueMapping | None:
+    ) -> tuple[IssueMapping | None, bool]:
         lock = _reverse_create_lock(
             event.github_repo, event.github_issue_number, self._config.mirror_map
         )
@@ -200,10 +213,13 @@ class ReverseIssueSyncProcessor:
                 event.github_repo, event.github_issue_number
             )
             if mapping is not None:
-                return mapping
-            self._create_issue(event, gitcode_repo, finish=False)
-            return self._state.get_issue_by_github(
-                event.github_repo, event.github_issue_number
+                return mapping, False
+            action = self._create_issue(event, gitcode_repo, finish=False)
+            return (
+                self._state.get_issue_by_github(
+                    event.github_repo, event.github_issue_number
+                ),
+                action == "created",
             )
 
     def _process_comment(self, event: GitHubCommentEvent, gitcode_repo: str) -> str:
@@ -405,19 +421,18 @@ class ReverseIssueSyncProcessor:
             return self._finish(event, "skipped", "edit echo")
 
         raw_labels = list(event.labels) if event.labels is not None else None
-        labels, issue_type, priority = gitcode_issue_fields_from_github(
+        ordinary_labels, issue_type, priority = gitcode_issue_fields_from_github(
             labels=raw_labels, issue_type=event.issue_type
         )
+        label_delta = self._apply_label_delta(event, mapping)
+        if label_delta == "seed_echo":
+            return self._finish(event, "skipped", "create seed label echo")
         # Documented GitCode Issue PATCH does not reliably accept comma-joined
         # ``labels`` (often 400 with "at least one parameter must be provided").
-        # ``update_issue(..., labels=)`` routes labels through PUT .../labels.
-        # ``labels is None`` means leave GitCode labels untouched (e.g. priority-
-        # only snapshots, or webhook omitted the labels field).
+        # Label add/remove is a single-name POST/DELETE, not a replacing PUT.
         primary: dict[str, Any] = {}
         user_body: str | None = None
         title_only = False
-        if labels is not None:
-            primary["labels"] = self._ensure_labels(mapping.gitcode_repo, labels)
         if not field_only:
             if body_known or full_echo:
                 inbound_title_hash = hash_title(event.title)
@@ -442,11 +457,26 @@ class ReverseIssueSyncProcessor:
             issue_type=issue_type,
             priority=priority,
         )
-        field_hash = issue_field_fingerprint(
-            labels=labels, priority=priority, issue_type=issue_type
+        wrote_fields = (
+            ordinary_labels is not None
+            or issue_type is not None
+            or priority is not None
+            or label_delta in ("added", "removed")
         )
-        # Field-only must not rewrite body_hash. Still record field_hash + a
-        # fresh last_write_at so forward sync can suppress echo storms.
+        # Never persist labels=None over a create hash. Priority-only snapshots
+        # and omitted ``issue.labels`` keep the existing fingerprint.
+        if ordinary_labels is not None:
+            field_hash: str | None = issue_field_fingerprint(
+                labels=ordinary_labels, priority=priority, issue_type=issue_type
+            )
+        elif wrote_fields:
+            field_hash = mapping.field_hash or issue_field_fingerprint(
+                labels=None, priority=priority, issue_type=issue_type
+            )
+        else:
+            field_hash = None
+        # Field-only must not rewrite body_hash. Stamp field_hash / field_write_at
+        # only when this webhook actually wrote fields or carried ordinary names.
         if not field_only and user_body is not None:
             self._state.set_issue_sync_meta(
                 mapping.gitcode_repo,
@@ -467,14 +497,15 @@ class ReverseIssueSyncProcessor:
                 last_write_source="gitcode",
                 last_write_at=datetime.now(timezone.utc).isoformat(),
             )
-            self._state.set_issue_field_hash(
-                mapping.gitcode_repo,
-                mapping.gitcode_issue_number,
-                field_hash,
-                touch_reverse_write=True,
-            )
+            if field_hash is not None:
+                self._state.set_issue_field_hash(
+                    mapping.gitcode_repo,
+                    mapping.gitcode_issue_number,
+                    field_hash,
+                    touch_reverse_write=True,
+                )
             self._state.save()
-        else:
+        elif field_hash is not None:
             self._state.set_issue_field_hash(
                 mapping.gitcode_repo,
                 mapping.gitcode_issue_number,
@@ -652,6 +683,10 @@ class ReverseIssueSyncProcessor:
         labels, issue_type, priority = gitcode_issue_fields_from_github(
             labels=raw_labels, issue_type=event.issue_type
         )
+        # Create adds GitHub's names; an empty snapshot is "nothing to add",
+        # not "clear the new issue" (SIG bot may already have labelled it).
+        if not labels:
+            labels = None
         initial_body = self._render_body(event, gitcode_repo)
         try:
             created = self._gitcode_client.create_issue(
@@ -739,11 +774,18 @@ class ReverseIssueSyncProcessor:
             body=self._render_body(event, gitcode_repo, mapping, user_body=user_body),
         )
 
+        # Add, do not replace: GitCode PUT .../labels is a full set. SIG bot
+        # often attaches sig/sig-agent-core between create and this call;
+        # replacing would delete it. Type/priority still follows — those
+        # extra GETs no longer sit in front of a destructive label write.
         labels = self._ensure_labels(gitcode_repo, labels)
         try:
-            if labels is not None:
-                self._gitcode_client.update_issue(
-                    gitcode_repo, gitcode_number, labels=labels
+            if labels:
+                self._gitcode_client.add_issue_labels(
+                    gitcode_repo, gitcode_number, labels
+                )
+                self._state.set_reverse_seed_labels(
+                    gitcode_repo, gitcode_number, tuple(labels)
                 )
         except Exception as exc:  # noqa: BLE001 - create itself already succeeded
             log(
@@ -810,10 +852,60 @@ class ReverseIssueSyncProcessor:
                 f"issue_type={issue_type!r} priority={priority!r}: {exc}",
             )
 
+    def _apply_label_delta(
+        self, event: GitHubIssueEvent, mapping: IssueMapping
+    ) -> str:
+        """Add or remove the one GitHub label this webhook changed."""
+        if not isinstance(event, GitHubIssueLabeled):
+            return "none"
+        name = (event.changed_label or "").strip()
+        if not name or name.startswith(PRIORITY_LABEL_PREFIX):
+            return "noop"
+        if event.removed:
+            self._gitcode_client.remove_issue_label(
+                mapping.gitcode_repo, mapping.gitcode_issue_number, name
+            )
+            self._state.discard_reverse_seed_label(
+                mapping.gitcode_repo, mapping.gitcode_issue_number, name
+            )
+            return "removed"
+        if self._is_create_seed_label_echo(mapping, name):
+            return "seed_echo"
+        labels = self._ensure_labels(mapping.gitcode_repo, [name])
+        if labels:
+            self._gitcode_client.add_issue_labels(
+                mapping.gitcode_repo, mapping.gitcode_issue_number, labels
+            )
+            return "added"
+        return "noop"
+
+    def _is_create_seed_label_echo(self, mapping: IssueMapping, name: str) -> bool:
+        """True when this labeled hook is GitHub echoing labels we just POSTed."""
+        seed = tuple(mapping.reverse_seed_labels or ())
+        if name not in seed:
+            return False
+        return self._recent_reverse_create(mapping, within_seconds=60)
+
+    @staticmethod
+    def _recent_reverse_create(
+        mapping: IssueMapping, *, within_seconds: float
+    ) -> bool:
+        raw = (mapping.created_at or "").strip()
+        if not raw:
+            return False
+        try:
+            written = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        if written.tzinfo is None:
+            written = written.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - written).total_seconds()
+        return 0 <= age <= within_seconds
+
     def _ensure_labels(self, repo: str, labels: list[str] | None) -> list[str] | None:
         if labels is None:
             return None
-        # Best-effort create; always return the intended names so replace can
+        # Best-effort create; always return the intended names so add can
         # still attach labels that already exist when create returns an error.
         for label in labels:
             try:

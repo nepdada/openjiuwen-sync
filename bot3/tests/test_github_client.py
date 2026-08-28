@@ -35,6 +35,58 @@ def test_create_issue_posts_expected_payload_and_returns_response() -> None:
         client.close()
 
 
+def test_add_labels_posts_without_replacing() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/repos/octo/example/issues/7/labels"
+        assert json.loads(request.content) == {"labels": ["sig/sig-agent-core"]}
+        return httpx.Response(
+            200, json=[{"name": "bug"}, {"name": "sig/sig-agent-core"}]
+        )
+
+    client = _client(httpx.MockTransport(handler))
+    try:
+        assert client.add_labels("octo/example", 7, ["sig/sig-agent-core"]) == [
+            "bug",
+            "sig/sig-agent-core",
+        ]
+    finally:
+        client.close()
+
+
+def test_remove_label_deletes_encoded_name() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "DELETE"
+        assert request.url.raw_path.endswith(b"/issues/7/labels/sig%2Fagent-os")
+        return httpx.Response(200, json=[])
+
+    client = _client(httpx.MockTransport(handler))
+    try:
+        client.remove_label("octo/example", 7, "sig/agent-os")
+    finally:
+        client.close()
+
+
+def test_get_issue_labels_reads_names_from_objects_and_strings() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/repos/octo/example/issues/7"
+        return httpx.Response(
+            200,
+            json={
+                "number": 7,
+                # GitHub sends objects; tolerate bare strings and junk entries.
+                "labels": [{"name": "bug"}, "lgtm", {"no_name": 1}, {"name": ""}],
+            },
+        )
+
+    client = _client(httpx.MockTransport(handler))
+    try:
+        assert client.get_issue_labels("octo/example", 7) == ["bug", "lgtm"]
+    finally:
+        client.close()
+
+
 def test_update_issue_sends_labels_and_type() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "PATCH"
