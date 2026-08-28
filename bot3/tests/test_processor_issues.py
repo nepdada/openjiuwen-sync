@@ -1762,6 +1762,65 @@ def test_forward_storm_sig_add_does_not_stamp_incomplete_field_hash(
     ]
 
 
+def test_forward_incomplete_sig_add_does_not_delete_post_create_labels(
+    tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
+) -> None:
+    """A SIG-only snapshot must not DELETE names added after reverse create.
+
+    Seed only records create-time POST names. ``documentation`` added later is
+    on both sides, but a GitCode SIG-add webhook often carries only the SIG.
+    Extras DELETE would drop it from GitHub even though GitCode still has it.
+    """
+    from datetime import datetime, timezone
+
+    from bot3_issue_sync.echo import hash_title
+    from bot3_issue_sync.field_sync import issue_field_fingerprint
+
+    body = "GitHub body"
+    state = StateStore(tmp_path / "state.json")
+    state.put_issue(
+        IssueMapping(
+            "gc/repo",
+            60,
+            "gh/repo",
+            125,
+            body_hash=hash_user_body(body),
+            gitcode_body_hash=hash_user_body(body),
+            github_body_hash=hash_user_body(body),
+            title_hash=hash_title("GitHub title"),
+            last_write_source="gitcode",
+            field_hash=issue_field_fingerprint(
+                labels=["bug"], priority=None, issue_type="Bug"
+            ),
+            field_write_at=datetime.now(timezone.utc).isoformat(),
+            reverse_seed_labels=("bug",),
+        )
+    )
+    fake_gh.issue_labels[125] = ["bug", "documentation", "priority/major"]
+    processor = IssueSyncProcessor(cfg, state, fake_gh)
+    processor.process(
+        IssueUpdated(
+            **{
+                **opened_event().__dict__,
+                "gitcode_issue_number": 60,
+                "title": "GitHub title",
+                "body": body,
+                "labels": ("sig/agent-os",),
+                "priority": "未指定",
+                "issue_type": "Experience-Feedback",
+                "changed_fields": frozenset({"updated_at", "enterprise_labels"}),
+            }
+        )
+    )
+    assert fake_gh.issue_labels[125] == [
+        "bug",
+        "documentation",
+        "priority/major",
+        "sig/agent-os",
+    ]
+    assert fake_gh.removed_labels == []
+
+
 def test_forward_delayed_incomplete_sig_add_does_not_replace_seed(
     tmp_path: Path, cfg: Bot3Config, fake_gh: FakeGH
 ) -> None:

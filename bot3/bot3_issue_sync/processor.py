@@ -1349,16 +1349,19 @@ class IssueSyncProcessor:
             # Still DELETE GitCode-originated extras (SIG) that this unlabeled
             # dropped — never delete reverse-create seed names.
             # A SIG-only snapshot after the window is the same incomplete
-            # shape: do not PUT-replace it over seed names.
+            # shape: do not PUT-replace it over seed names, and do not extras
+            # DELETE: seed only records create-time names, so a post-create
+            # GitHub name GitCode still has would look like an extra.
             if "labels" in kwargs and _reports_label_change(event):
                 patch: dict[str, Any] = {}
                 if event.labels:
                     ordinary = _ordinary_github_labels(kwargs["labels"])
                     if ordinary:
                         patch["add_labels"] = ordinary
-                to_remove = self._storm_labels_to_remove(mapping, event)
-                if to_remove:
-                    patch["remove_labels"] = to_remove
+                if not self._label_snapshot_misses_seed(mapping, event):
+                    to_remove = self._storm_labels_to_remove(mapping, event)
+                    if to_remove:
+                        patch["remove_labels"] = to_remove
                 if patch:
                     return patch
             return {}
