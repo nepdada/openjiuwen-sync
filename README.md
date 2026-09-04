@@ -4,7 +4,7 @@
 
 GitHub ↔ GitCode 镜像同步流水线：六个 bot 协同完成 PR 镜像、评论/CI 同步、合入后分支对齐、Issue 搬运、GitCode 原生 open PR 搬运，以及 Release 同步。
 
-生产以 **webhook `serve`** 为主（Bot 0 只听合入 webhook，不轮询；Bot 1 / 2 / 4 另有后台 pending / reconcile / issue-link 兜底）。Bot 5 为 CronJob。prod / studio 可共用或拆分 PVC，通过不重叠的 `BOT_MIRROR_MAP` 隔离仓库。
+生产以 webhook 触发为主。若部署环境可访问 GitHub / GitCode 外网，Bot 0 / 1 / 2 / 3 / 4 可跑 `serve`；若只有 Jenkins 能访问外网，则不要部署常驻 Bot 服务，改为 webhook 触发 Jenkins job，再由 Jenkins 执行 `bot*/scripts/jenkins-*.sh`。Bot 5 为 CronJob。prod / studio 可共用或拆分 PVC，通过不重叠的 `BOT_MIRROR_MAP` 隔离仓库。
 
 | Bot | 目录 | 职责 |
 |-----|------|------|
@@ -35,7 +35,7 @@ GitCode Release ──Bot5──► GitHub Release
 - 跨 bot 只读挂载对方 state（链接改写 / 注册表），不是共用业务数据库
 - PVC：Bot1 / Bot3 / Bot4 的 prod↔studio **可共用**同一 claim（map 不可重叠）；Bot0 / Bot2 studio 用**独立** PVC；Bot5 无自有 PVC
 
-端到端说明见 [`docs/PIPELINE-TECHNICAL-REPORT.md`](docs/PIPELINE-TECHNICAL-REPORT.md)。
+端到端说明见 [`docs/PIPELINE-TECHNICAL-REPORT.md`](docs/PIPELINE-TECHNICAL-REPORT.md)。仅 Jenkins 可出网的部署见 [`docs/JENKINS-WEBHOOK-MODE.md`](docs/JENKINS-WEBHOOK-MODE.md)。
 
 ## 部署
 

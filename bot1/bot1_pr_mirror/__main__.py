@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 from pathlib import Path
 
 from bot1_pr_mirror.branch_token_diag import log_gitcode_branch_token_status
 from bot1_pr_mirror.config import Bot1Config, load_config
+from bot1_pr_mirror.github_client import GitHubPRClient
+from bot1_pr_mirror.github_retry import call_github_with_retry
 from bot1_pr_mirror.handler import PREventHandler
 from bot1_pr_mirror.health import HealthServer
-from bot1_pr_mirror.models.events import parse_pull_request_event
+from bot1_pr_mirror.models.events import parse_pull_request_event, pull_request_event_from_api
 from bot1_pr_mirror.poller import PendingMirrorPoller
 from bot1_pr_mirror.query import list_active, query_by_github_pr, query_by_head_sha
 from bot1_pr_mirror.server import WebhookServer
@@ -129,6 +132,48 @@ def cmd_handle(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_handle_pr(args: argparse.Namespace) -> int:
+    """Process one GitHub PR by fetching its current payload from Jenkins."""
+    config = load_config()
+    github_repo = (args.github_repo or os.getenv("GITHUB_REPO", "")).strip()
+    github_pr_raw = args.github_pr or os.getenv("GITHUB_PR", "") or os.getenv("CHANGE_ID", "")
+    if not github_repo or not github_pr_raw:
+        print("GITHUB_REPO and GITHUB_PR/CHANGE_ID are required", file=sys.stderr)
+        return 2
+    try:
+        github_pr = int(github_pr_raw)
+    except ValueError:
+        print(f"invalid GitHub PR number: {github_pr_raw!r}", file=sys.stderr)
+        return 2
+    owner, repo = GitHubPRClient.split_repo(github_repo)
+
+    def _fetch(token: str) -> dict:
+        with GitHubPRClient(token, timeout=config.github_api_timeout_seconds) as client:
+            return client.get_pull_request(owner, repo, github_pr)
+
+    payload = call_github_with_retry(
+        config,
+        _fetch,
+        log_label=f"jenkins handle-pr fetch {github_repo}#{github_pr}",
+        github_repo=github_repo,
+    )
+    event = pull_request_event_from_api(
+        payload,
+        action=args.action,
+        delivery_id=args.delivery_id or f"jenkins-{github_repo}#{github_pr}",
+        repository={"full_name": github_repo},
+    )
+    with _handler_factory(config) as handler:
+        if event.is_cleanup:
+            result = handler.handle(event)
+        else:
+            result = handler.enqueue_sync(event)
+            poller = PendingMirrorPoller(config, github_scan=False)
+            poller.process_state_key(event.state_key)
+    print(json.dumps(result.__dict__, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_state_prune(args: argparse.Namespace) -> int:
     config = load_config()
     store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
@@ -182,6 +227,21 @@ def main(argv: list[str] | None = None) -> int:
     handle.add_argument("event_file", help="Path to pull_request event JSON")
     handle.add_argument("--delivery-id", default="", help="Simulated X-GitHub-Delivery id")
     handle.set_defaults(func=cmd_handle)
+
+    handle_pr = sub.add_parser(
+        "handle-pr",
+        help="Fetch and process one GitHub PR (Jenkins job friendly)",
+    )
+    handle_pr.add_argument("--github-repo", default="", help="e.g. org/repo")
+    handle_pr.add_argument("--github-pr", type=int, default=0, help="GitHub PR number")
+    handle_pr.add_argument(
+        "--action",
+        default="synchronize",
+        choices=["opened", "synchronize", "reopened", "closed", "edited"],
+        help="Action to simulate after fetching the PR",
+    )
+    handle_pr.add_argument("--delivery-id", default="", help="Jenkins delivery/build id")
+    handle_pr.set_defaults(func=cmd_handle_pr)
 
     state_prune = sub.add_parser("state-prune", help="Prune old cleaned syncs, deliveries, orphan pending")
     state_prune.add_argument(

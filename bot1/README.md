@@ -2,7 +2,9 @@
 
 监听 GitHub `pull_request`（`opened` / `synchronize` / `reopened` / `closed`），把符合条件的 PR 当前 `head_sha` 推到 GitCode，创建**镜像 PR** 供 CodeArts CI，并在 GitHub PR 关闭时清理镜像 PR / 临时分支。
 
-生产默认 **`serve`**（webhook + 后台 pending poller）。条件未就绪（不可合并、CLA、检查状态等）会入队 pending 重试。
+如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，生产不要部署 Bot1 常驻服务，直接让 Jenkins webhook job 执行 `scripts/jenkins-run-pr-mirror.sh`。
+
+原有 **`serve`**（进程内 handler + 后台 pending poller）仍保留，仅适用于 Bot1 所在机器本身能访问外网的部署。
 
 跳过 Bot 0 原生导出 PR，以及 Bot 4 的 `sync-managed` PR，避免把已搬运的 GitHub PR 再镜像回去。
 
@@ -19,19 +21,21 @@
 
 | 场景 | 命令 |
 |------|------|
-| **生产 K8s** | 镜像 `CMD python -m bot1_pr_mirror serve` |
-| **本地** | `python -m bot1_pr_mirror serve` 或 `poll` |
+| **Jenkins 生产** | `bot1/scripts/jenkins-run-pr-mirror.sh` |
+| **可出网 K8s** | 镜像 `CMD python -m bot1_pr_mirror serve` |
+| **本地** | `python -m bot1_pr_mirror serve`、`poll` 或 `handle-pr` |
 | **单次调试** | `python -m bot1_pr_mirror handle tests/fixtures/pull_request_opened.json` |
 
 ```bash
 cd /path/to/github-gitcode-pr
 pip install -e GitCode-API -e "bot1[dev]"
 export PYTHONPATH=/path/to/github-gitcode-pr
-python -m bot1_pr_mirror serve
-# POST http://localhost:8080/webhook
+bot1/scripts/jenkins-run-pr-mirror.sh
 ```
 
-GitHub webhook：Events **Pull requests**；Secret 与 `GITHUB_WEBHOOK_SECRET` 一致。无域名见 [DEPLOY §8a](./DEPLOY-UBUNTU-K8S.md#8a-nipio--https无自有域名推荐)。
+Jenkins webhook job 推荐传入原始 GitHub payload（`WEBHOOK_PAYLOAD_FILE`、`WEBHOOK_PAYLOAD`、`GITHUB_EVENT_PATH` 或 `payload`）。如果只能传 PR 号，则设置 `GITHUB_REPO` + `GITHUB_PR` / `CHANGE_ID`，脚本会在 Jenkins 节点上通过 GitHub API 拉取 PR 详情后执行。
+
+完整 Jenkins 模式说明见 [`docs/JENKINS-WEBHOOK-MODE.md`](../docs/JENKINS-WEBHOOK-MODE.md)。
 
 ## 数据流
 

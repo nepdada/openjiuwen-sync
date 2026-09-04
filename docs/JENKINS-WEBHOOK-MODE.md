@@ -1,0 +1,62 @@
+# Jenkins Webhook Mode
+
+当只有 Jenkins 节点能访问 GitHub / GitCode 外网时，不要把 Bot 服务部署到无法出网的服务器上。Webhook 入口和实际同步动作都应在 Jenkins 执行：
+
+```text
+GitHub / GitCode webhook -> Jenkins job -> repo scripts -> python -m botX ...
+```
+
+## Bot1：GitHub PR -> GitCode 镜像 PR
+
+Jenkins job 中 checkout 本仓库后执行：
+
+```bash
+python -m pip install -e GitCode-API -e bot1
+export ENV_FILE="$WORKSPACE/bot1/bot1.env"
+export BOT1_DATA_DIR="/var/lib/openjiuwen-sync/bot1"
+bot1/scripts/jenkins-run-pr-mirror.sh
+```
+
+推荐让 Jenkins webhook 插件把原始请求体传给 `WEBHOOK_PAYLOAD` 或保存成文件并设置 `WEBHOOK_PAYLOAD_FILE`。脚本也兼容常见变量：
+
+- `GITHUB_EVENT_PATH`
+- `payload`
+- `GITHUB_REPO` + `GITHUB_PR`
+- `CHANGE_ID`
+
+如果 Jenkins 只能拿到 PR 号，没有完整 webhook payload，脚本会调用：
+
+```bash
+python -m bot1_pr_mirror handle-pr --github-repo "$GITHUB_REPO" --github-pr "$GITHUB_PR"
+```
+
+也就是说，GitHub / GitCode API 和 git push 都发生在 Jenkins 节点上。
+
+## Bot2：GitCode CI / 评论 -> GitHub 回写
+
+Bot2 已有单次扫描命令，可先用 Jenkins job 包装：
+
+```bash
+python -m pip install -e GitCode-API -e bot1 -e bot2
+export ENV_FILE="$WORKSPACE/bot2/bot2.env"
+export BOT2_STATE_FILE="/var/lib/openjiuwen-sync/bot2/bot2-state.json"
+export BOT1_STATE_FILE="/var/lib/openjiuwen-sync/bot1/bot1-state.json"
+bot2/scripts/jenkins-run-ci-writeback.sh
+```
+
+如果 webhook payload 中能解析到 GitCode MR 编号，脚本会执行 `python -m bot2_ci_writeback once --gitcode-pr <n>`；否则回退到 `python -m bot2_ci_writeback once`。
+
+## 状态文件
+
+Jenkins 化之后，状态文件必须放在 Jenkins 节点可持久化的位置，例如：
+
+```bash
+/var/lib/openjiuwen-sync/bot1/bot1-state.json
+/var/lib/openjiuwen-sync/bot2/bot2-state.json
+```
+
+如果不同 bot 互相读取 state，例如 Bot2 读取 Bot1 的镜像映射，路径要在 Jenkins job 环境变量中显式对齐。
+
+## 仍需改造的 Bot
+
+Bot3 当前 `once/poll` 仍是占位；Bot4 当前只有 `serve`。后续要完全迁到 Jenkins，需要给它们补“读取 webhook payload 并单次处理”的 CLI，再按 Bot1/Bot2 的方式由 Jenkins job 调用。
