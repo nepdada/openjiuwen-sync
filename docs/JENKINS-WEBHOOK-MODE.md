@@ -12,8 +12,13 @@ Jenkins job 中 checkout 本仓库后执行：
 
 ```bash
 python -m pip install -e GitCode-API -e bot1
-export ENV_FILE="$WORKSPACE/bot1/bot1.env"
-export BOT1_DATA_DIR="/var/lib/openjiuwen-sync/bot1"
+bot1/scripts/jenkins-run-pr-mirror.sh
+```
+
+脚本会自动使用 `$WORKSPACE/bot1/bot1.env`（如果存在），并自动创建默认数据目录 `$WORKSPACE/.openjiuwen-sync-data/bot1`。如果 Jenkins workspace 会被清理，建议显式指定一个 Jenkins 节点上的持久目录：
+
+```bash
+export OPENJIUWEN_SYNC_DATA_ROOT="$JENKINS_HOME/openjiuwen-sync-data"
 bot1/scripts/jenkins-run-pr-mirror.sh
 ```
 
@@ -38,10 +43,14 @@ Bot2 已有单次扫描命令，可先用 Jenkins job 包装：
 
 ```bash
 python -m pip install -e GitCode-API -e bot1 -e bot2
-export ENV_FILE="$WORKSPACE/bot2/bot2.env"
-export BOT2_STATE_FILE="/var/lib/openjiuwen-sync/bot2/bot2-state.json"
-export BOT1_STATE_FILE="/var/lib/openjiuwen-sync/bot1/bot1-state.json"
 bot2/scripts/jenkins-run-ci-writeback.sh
+```
+
+Bot2 脚本同样会自动使用 `$WORKSPACE/bot2/bot2.env`，并创建：
+
+```bash
+$OPENJIUWEN_SYNC_DATA_ROOT/bot1
+$OPENJIUWEN_SYNC_DATA_ROOT/bot2
 ```
 
 如果 webhook payload 中能解析到 GitCode MR 编号，脚本会执行 `python -m bot2_ci_writeback once --gitcode-pr <n>`；否则回退到 `python -m bot2_ci_writeback once`。
@@ -51,8 +60,8 @@ bot2/scripts/jenkins-run-ci-writeback.sh
 Jenkins 化之后，状态文件必须放在 Jenkins 节点可持久化的位置，例如：
 
 ```bash
-/var/lib/openjiuwen-sync/bot1/bot1-state.json
-/var/lib/openjiuwen-sync/bot2/bot2-state.json
+$OPENJIUWEN_SYNC_DATA_ROOT/bot1/bot1-state.json
+$OPENJIUWEN_SYNC_DATA_ROOT/bot2/bot2-state.json
 ```
 
 如果不同 bot 互相读取 state，例如 Bot2 读取 Bot1 的镜像映射，路径要在 Jenkins job 环境变量中显式对齐。

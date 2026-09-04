@@ -69,6 +69,16 @@ PY
 main() {
   TMP_DIR="$(mktemp -d)"
   export PYTHONPATH="${ROOT}/bot2:${ROOT}/bot1:${ROOT}/bot4:${ROOT}:${ROOT}/GitCode-API${PYTHONPATH:+:${PYTHONPATH}}"
+  if [[ -z "${ENV_FILE:-}" && -f "${ROOT}/bot2/bot2.env" ]]; then
+    export ENV_FILE="${ROOT}/bot2/bot2.env"
+  fi
+  : "${OPENJIUWEN_SYNC_DATA_ROOT:=${WORKSPACE:-$ROOT}/.openjiuwen-sync-data}"
+  : "${BOT1_DATA_DIR:=${OPENJIUWEN_SYNC_DATA_ROOT}/bot1}"
+  : "${BOT2_DATA_DIR:=${OPENJIUWEN_SYNC_DATA_ROOT}/bot2}"
+  : "${BOT1_STATE_FILE:=${BOT1_DATA_DIR}/bot1-state.json}"
+  : "${BOT2_STATE_FILE:=${BOT2_DATA_DIR}/bot2-state.json}"
+  export OPENJIUWEN_SYNC_DATA_ROOT BOT1_DATA_DIR BOT2_DATA_DIR BOT1_STATE_FILE BOT2_STATE_FILE
+  mkdir -p "$BOT1_DATA_DIR" "$BOT2_DATA_DIR"
 
   local payload_file=""
   payload_file="$(payload_file_from_env "$TMP_DIR/webhook.json" || true)"

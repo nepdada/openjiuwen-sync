@@ -35,6 +35,8 @@ bot1/scripts/jenkins-run-pr-mirror.sh
 
 Jenkins webhook job 推荐传入原始 GitHub payload（`WEBHOOK_PAYLOAD_FILE`、`WEBHOOK_PAYLOAD`、`GITHUB_EVENT_PATH` 或 `payload`）。如果只能传 PR 号，则设置 `GITHUB_REPO` + `GITHUB_PR` / `CHANGE_ID`，脚本会在 Jenkins 节点上通过 GitHub API 拉取 PR 详情后执行。
 
+脚本默认会自动使用 `bot1/bot1.env`，并创建 `$WORKSPACE/.openjiuwen-sync-data/bot1` 作为状态目录；如果 workspace 会被清理，请设置 `OPENJIUWEN_SYNC_DATA_ROOT` 到 Jenkins 节点上的持久目录。
+
 完整 Jenkins 模式说明见 [`docs/JENKINS-WEBHOOK-MODE.md`](../docs/JENKINS-WEBHOOK-MODE.md)。
 
 ## 数据流
