@@ -86,6 +86,15 @@ main() {
 
   local payload_file=""
   payload_file="$(payload_file_from_env "$TMP_DIR/webhook.json" || true)"
+  if [[ -n "$payload_file" ]]; then
+    local source="${BOT2_WEBHOOK_SOURCE:-auto}"
+    local github_event="${GITHUB_EVENT_NAME:-${GITHUB_EVENT:-${X_GITHUB_EVENT:-${HTTP_X_GITHUB_EVENT:-}}}}"
+    log "handle webhook source=$source event=${github_event:-auto}"
+    exec "$PYTHON_BIN" -m bot2_ci_writeback handle "$payload_file" \
+      --source "$source" \
+      --github-event "$github_event"
+  fi
+
   local gitcode_pr="${GITCODE_PR:-${GITCODE_MR:-}}"
   if [[ -z "$gitcode_pr" ]]; then
     gitcode_pr="$(extract_gitcode_pr "$payload_file" || true)"

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from bot2_ci_writeback.comment_sync_probe import main as probe_comments_main
 from bot2_ci_writeback.config import load_config, resolve_probe_state_file
@@ -14,7 +16,15 @@ from bot2_ci_writeback.poller import Poller
 from bot2_ci_writeback.processor import CIResultProcessor
 from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner
 from bot2_ci_writeback.state.store import StateStore
-from bot2_ci_writeback.webhook import start_webhook_server
+from bot2_ci_writeback.webhook import (
+    is_github_comment_mutation_event,
+    is_github_review_thread_event,
+    parse_github_comment_mutation,
+    parse_github_review_thread_mutation,
+    parse_gitcode_mr_target,
+    parse_gitcode_note_mutation,
+    start_webhook_server,
+)
 
 
 def cmd_poll(args: argparse.Namespace) -> int:
@@ -67,6 +77,155 @@ def cmd_once(args: argparse.Namespace) -> int:
     return 0
 
 
+def _unwrap_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    nested = payload.get("payload")
+    if isinstance(nested, dict):
+        return nested
+    if isinstance(nested, str):
+        try:
+            data = json.loads(nested)
+        except json.JSONDecodeError:
+            return payload
+        if isinstance(data, dict):
+            return data
+    return payload
+
+
+def _load_payload(path: str) -> dict[str, Any]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("webhook payload must be a JSON object")
+    return _unwrap_payload(payload)
+
+
+def _github_event_name(args: argparse.Namespace) -> str:
+    return (
+        args.github_event
+        or os.getenv("GITHUB_EVENT_NAME", "")
+        or os.getenv("GITHUB_EVENT", "")
+        or os.getenv("X_GITHUB_EVENT", "")
+        or os.getenv("HTTP_X_GITHUB_EVENT", "")
+    ).strip().lower()
+
+
+def _infer_github_event_name(payload: dict[str, Any]) -> str:
+    if isinstance(payload.get("thread"), dict):
+        return "pull_request_review_thread"
+    if isinstance(payload.get("review"), dict) and isinstance(payload.get("pull_request"), dict):
+        return "pull_request_review"
+    if isinstance(payload.get("comment"), dict):
+        issue = payload.get("issue")
+        if isinstance(issue, dict) and isinstance(issue.get("pull_request"), dict):
+            return "issue_comment"
+        if isinstance(payload.get("pull_request"), dict):
+            return "pull_request_review_comment"
+    return ""
+
+
+def _print_outcomes(outcomes: list) -> None:
+    print(
+        json.dumps(
+            [item.to_audit_dict() for item in outcomes],
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+
+def _print_skipped(reason: str, **extra: object) -> None:
+    payload = {"ok": True, "action": "skipped", "reason": reason, **extra}
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def cmd_handle(args: argparse.Namespace) -> int:
+    config = load_config()
+    store = StateStore(config.state_file, mirror_map=config.mirror_map)
+    payload = _load_payload(args.event_file)
+    source = args.source
+    event_name = _github_event_name(args) or _infer_github_event_name(payload)
+
+    with CIResultProcessor(config, store) as processor:
+        if source in {"auto", "github"} and event_name:
+            if is_github_review_thread_event(event_name, payload):
+                if not config.enable_github_comment_sync:
+                    _print_skipped("github_comment_sync_disabled", source="github")
+                    return 0
+                mutation = parse_github_review_thread_mutation(event_name, payload)
+                if mutation is None:
+                    _print_skipped("no_review_thread_target", source="github", event=event_name)
+                    return 0
+                outcomes = processor.run_github_review_thread_resolve(
+                    github_repo=mutation["github_repo"],
+                    github_pr=mutation["github_pr"],
+                    github_comment_id=mutation["github_comment_id"],
+                    resolved=mutation["action"] == "resolved",
+                    thread_id=mutation.get("thread_id") or "",
+                )
+                store.save()
+                _print_outcomes(outcomes)
+                return 0
+
+            if is_github_comment_mutation_event(event_name, payload):
+                if not config.enable_github_comment_sync:
+                    _print_skipped("github_comment_sync_disabled", source="github")
+                    return 0
+                mutation = parse_github_comment_mutation(event_name, payload)
+                if mutation is None:
+                    _print_skipped("no_pr_target", source="github", event=event_name)
+                    return 0
+                if mutation["action"] == "created" or mutation.get("is_review_submission"):
+                    outcomes = processor.run_for_github_pr(
+                        mutation["github_repo"],
+                        mutation["github_pr"],
+                    )
+                else:
+                    outcomes = processor.run_github_comment_mutation(
+                        github_repo=mutation["github_repo"],
+                        github_pr=mutation["github_pr"],
+                        action=mutation["action"],
+                        github_comment_id=mutation["github_comment_id"],
+                        body=mutation["body"],
+                        author=mutation["author"],
+                        is_review_comment=mutation["is_review_comment"],
+                    )
+                store.save()
+                _print_outcomes(outcomes)
+                return 0
+
+            if source == "github":
+                _print_skipped("unsupported_github_event", source="github", event=event_name)
+                return 0
+
+        if source in {"auto", "gitcode"}:
+            target = parse_gitcode_mr_target(payload)
+            if target is None:
+                _print_skipped("no_mr_target", source="gitcode")
+                return 0
+            owner, repo, mr = target
+            note_mut = parse_gitcode_note_mutation(payload)
+            if (
+                config.enable_github_comment_sync
+                and note_mut is not None
+                and note_mut["action"] in {"edited", "deleted"}
+            ):
+                outcomes = processor.run_gitcode_note_mutation(
+                    gitcode_owner=owner,
+                    gitcode_repo=repo,
+                    gitcode_pr=mr,
+                    action=note_mut["action"],
+                    gitcode_note_id=note_mut["gitcode_note_id"],
+                    body=note_mut["body"],
+                )
+            else:
+                outcomes = processor.run_for_gitcode_pr(owner, repo, mr)
+            store.save()
+            _print_outcomes(outcomes)
+            return 0
+
+    _print_skipped("unable_to_detect_source")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     config = load_config()
     store = StateStore(config.state_file, mirror_map=config.mirror_map)
@@ -103,6 +262,16 @@ def main(argv: list[str] | None = None) -> int:
     once = sub.add_parser("once", help="Scan and process one iteration")
     once.add_argument("--gitcode-pr", type=int, help="Process a single mirror PR number")
     once.set_defaults(func=cmd_once)
+
+    handle = sub.add_parser("handle", help="Process one GitCode/GitHub webhook JSON file")
+    handle.add_argument("event_file", help="Path to webhook JSON")
+    handle.add_argument(
+        "--source",
+        choices=["auto", "gitcode", "github"],
+        default="auto",
+    )
+    handle.add_argument("--github-event", default="", help="GitHub event name")
+    handle.set_defaults(func=cmd_handle)
 
     serve = sub.add_parser(
         "serve",

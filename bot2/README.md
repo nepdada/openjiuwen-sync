@@ -2,9 +2,10 @@
 
 生产默认 **`serve`**：GitCode / GitHub **webhook 为主**，后台 **reconcile 定时扫描兜底**（`BOT2_RECONCILE_INTERVAL_SECONDS`，默认 900s；启动后先等一个 interval 再扫）。独立的 `poll` 命令是无 webhook 时的后备，生产不用。
 
-如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot2 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-ci-writeback.sh`，脚本会调用 `python -m bot2_ci_writeback once` 或 `once --gitcode-pr <n>`。
+如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot2 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-ci-writeback.sh`，脚本会调用 `python -m bot2_ci_writeback handle <payload>`，没有 payload 时回退到 `once`。
 
 对 **Bot 1 镜像 PR** 和 **Bot 4 搬运的 PR** 做评论双向同步，并把 GitCode 上的 CI 结果回写到 GitHub。
+GitHub PR 评论 / review 评论走 Bot2；GitHub Issue 评论走 Bot3。
 
 能力对照见 [`docs/bot-capabilities.md`](../docs/bot-capabilities.md)。  
 **生产部署**见 **[DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md)**。

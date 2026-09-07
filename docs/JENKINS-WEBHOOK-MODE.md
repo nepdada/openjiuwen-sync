@@ -69,6 +69,8 @@ python -m pip install -e GitCode-API -e bot1 -e bot2
 bot2/scripts/jenkins-run-ci-writeback.sh
 ```
 
+GitHub PR 评论、review 评论、review submitted / resolve 事件也走 Bot2，不走 Bot3。GitHub webhook 需要把 `issue_comment`、`pull_request_review_comment`、`pull_request_review`、`pull_request_review_thread` 事件触发到 Bot2 Jenkins job。
+
 Bot2 脚本同样会自动使用 `$WORKSPACE/bot2/bot2.env`，并创建：
 
 ```bash
@@ -76,7 +78,7 @@ $OPENJIUWEN_SYNC_DATA_ROOT/bot1
 $OPENJIUWEN_SYNC_DATA_ROOT/bot2
 ```
 
-如果 webhook payload 中能解析到 GitCode MR 编号，脚本会执行 `python -m bot2_ci_writeback once --gitcode-pr <n>`；否则回退到 `python -m bot2_ci_writeback once`。
+如果传入 webhook payload，脚本会执行 `python -m bot2_ci_writeback handle <payload>` 并按 GitHub / GitCode 事件定向处理；没有 payload 时才回退到 `python -m bot2_ci_writeback once`。
 
 ## Bot3：GitCode / GitHub Issue 同步
 
