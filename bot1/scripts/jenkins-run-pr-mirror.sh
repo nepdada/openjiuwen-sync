@@ -17,6 +17,31 @@ die() {
   exit 1
 }
 
+ensure_config_file() {
+  if [[ -n "${ENV_FILE:-}" && ! -f "${ENV_FILE:-}" ]]; then
+    die "ENV_FILE does not exist: $ENV_FILE"
+  fi
+}
+
+ensure_mirror_config() {
+  local github_repo="$1"
+  if [[ -n "${ENV_FILE:-}" ]]; then
+    return
+  fi
+  if [[ -n "${BOT_MIRROR_MAP:-}" ]]; then
+    return
+  fi
+  if [[ -n "${GITCODE_OWNER:-}" && -n "${GITCODE_REPO:-}" ]]; then
+    return
+  fi
+  if [[ -n "${github_repo:-}" && "${GITCODE_REPO:-}" == */* ]]; then
+    export BOT_MIRROR_MAP="${github_repo}:${GITCODE_REPO}"
+    log "derived BOT_MIRROR_MAP=$BOT_MIRROR_MAP"
+    return
+  fi
+  die "missing mirror target. Create bot1/bot1.env with BOT_MIRROR_MAP, or set BOT_MIRROR_MAP='${github_repo:-github_owner/repo}:gitcode_owner/repo' in Jenkins"
+}
+
 cleanup() {
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
@@ -93,6 +118,7 @@ main() {
   if [[ -z "${ENV_FILE:-}" && -f "${ROOT}/bot1/bot1.env" ]]; then
     export ENV_FILE="${ROOT}/bot1/bot1.env"
   fi
+  ensure_config_file
   : "${OPENJIUWEN_SYNC_DATA_ROOT:=${WORKSPACE:-$ROOT}/.openjiuwen-sync-data}"
   : "${BOT1_DATA_DIR:=${OPENJIUWEN_SYNC_DATA_ROOT}/bot1}"
   export OPENJIUWEN_SYNC_DATA_ROOT BOT1_DATA_DIR
@@ -107,6 +133,7 @@ main() {
   local github_repo="${GITHUB_REPO:-${PAYLOAD_GITHUB_REPO:-${github_repo:-}}}"
   local github_pr="${GITHUB_PR:-${PAYLOAD_GITHUB_PR:-${CHANGE_ID:-${ghprbPullId:-}}}}"
   local delivery_id="${JENKINS_DELIVERY_ID:-${BUILD_TAG:-${BUILD_ID:-jenkins}}}"
+  ensure_mirror_config "$github_repo"
 
   if [[ "$event_name" == "pull_request" && -n "$payload_file" ]]; then
     case "$action" in

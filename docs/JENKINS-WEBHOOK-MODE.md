@@ -29,6 +29,20 @@ bot1/scripts/jenkins-run-pr-mirror.sh
 - `GITHUB_REPO` + `GITHUB_PR`
 - `CHANGE_ID`
 
+还需要配置 GitCode 目标仓库，任选一种：
+
+```bash
+export BOT_MIRROR_MAP="rainyhorse/openJiuwen:gitcode_owner/gitcode_repo"
+```
+
+或者在已有 `GITHUB_REPO=rainyhorse/openJiuwen` 时只配置：
+
+```bash
+export GITCODE_REPO="gitcode_owner/gitcode_repo"
+```
+
+第二种写法会由脚本自动生成 `BOT_MIRROR_MAP=$GITHUB_REPO:$GITCODE_REPO`。
+
 如果 Jenkins 只能拿到 PR 号，没有完整 webhook payload，脚本会调用：
 
 ```bash
