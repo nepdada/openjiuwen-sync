@@ -30,7 +30,7 @@ DEFAULT_BOT3_DATA_DIR = "/data/bot3"
 
 @dataclass(frozen=True)
 class Bot3Config:
-    github_app: GitHubAppCredentials
+    github_app: Optional[GitHubAppCredentials]
     mirror_map: MirrorMap
     data_dir: Path
     state_file: Path
@@ -174,7 +174,11 @@ def _resolve_github_webhook_secret() -> str:
     )
 
 
-def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
+def load_config(
+    *,
+    env_dir: Optional[Path] = None,
+    require_github_app: bool = True,
+) -> Bot3Config:
     script_dir = env_dir or Path(__file__).resolve().parents[1]
     env_file = _resolve_bot3_env_file(script_dir)
     if env_file:
@@ -183,7 +187,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot3Config:
     mirror_map = load_mirror_map()
 
     github_app = load_github_app_credentials_from_env()
-    if github_app is None:
+    if github_app is None and require_github_app:
         raise ValueError(
             "GitHub App auth required: set GITHUB_APP_ID + private key "
             "(GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE)"

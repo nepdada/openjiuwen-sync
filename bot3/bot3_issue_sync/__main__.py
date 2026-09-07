@@ -80,7 +80,6 @@ def _default_github_event_name(payload: dict, event_name: str) -> str:
 
 
 def cmd_handle(args: argparse.Namespace) -> int:
-    config = load_config()
     payload = json.loads(Path(args.event_file).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         print(json.dumps({"ok": False, "reason": "payload_not_object"}))
@@ -99,6 +98,7 @@ def cmd_handle(args: argparse.Namespace) -> int:
     if source == "github":
         event_name = _default_github_event_name(payload, event_name)
 
+    config = load_config(require_github_app=(source != "github"))
     store = get_state_store(
         config.state_file,
         reload_on_save=config.state_reload_on_save,
@@ -106,12 +106,18 @@ def cmd_handle(args: argparse.Namespace) -> int:
         pending_webhook_max=config.pending_webhook_max,
         mirror_map=config.mirror_map,
     )
-    auth = GitHubAppAuth(config.github_app)
-    github = GitHubIssuesClient(
-        auth.get_token,
-        timeout=config.api_timeout_seconds,
-        retry_attempts=config.api_retry_attempts,
-    )
+    auth = None
+    github = None
+    if source == "gitcode":
+        if config.github_app is None:
+            print(json.dumps({"ok": False, "reason": "github_app_missing"}))
+            return 2
+        auth = GitHubAppAuth(config.github_app)
+        github = GitHubIssuesClient(
+            auth.get_token,
+            timeout=config.api_timeout_seconds,
+            retry_attempts=config.api_retry_attempts,
+        )
     gitcode = None
     if config.gitcode_token:
         gitcode = GitCodeIssuesClient(
@@ -133,6 +139,9 @@ def cmd_handle(args: argparse.Namespace) -> int:
                 return 0
             action = ReverseIssueSyncProcessor(config, store, gitcode).process(event)
         else:
+            if github is None:
+                print(json.dumps({"ok": False, "reason": "github_app_missing"}))
+                return 2
             event = parse_gitcode_webhook(payload, headers=headers)
             if event is None:
                 print(json.dumps({"ok": True, "action": "skipped", "source": "gitcode"}))
@@ -142,10 +151,12 @@ def cmd_handle(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "source": source, "action": action}, ensure_ascii=False))
         return 0
     finally:
-        github.close()
+        if github is not None:
+            github.close()
         if gitcode is not None:
             gitcode.close()
-        auth.close()
+        if auth is not None:
+            auth.close()
 
 
 def cmd_serve(_: argparse.Namespace) -> int:

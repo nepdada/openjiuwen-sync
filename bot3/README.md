@@ -8,7 +8,7 @@
 
 生产默认 **`serve`**。`once` / `poll` 的全量 reconcile **尚未实现**（直接退出 0）。
 
-如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot3 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-issue-sync.sh`。该脚本调用 `python -m bot3_issue_sync handle <payload>` 单次处理 GitCode / GitHub issue webhook。
+如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot3 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-issue-sync.sh`。该脚本调用 `python -m bot3_issue_sync handle <payload>` 单次处理 GitCode / GitHub issue webhook。GitCode -> GitHub 方向需要 GitHub App；GitHub -> GitCode 反向 job 只需要 GitCode token 与镜像映射。
 
 只跑 **单副本**：本地 JSON 状态不支持并发写。prod↔studio 可共用 `bot3-data` PVC（`BOT_MIRROR_MAP` 不可重叠）。
 

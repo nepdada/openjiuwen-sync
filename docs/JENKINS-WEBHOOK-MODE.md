@@ -93,6 +93,8 @@ python -m bot3_issue_sync handle <payload> --source auto
 
 GitHub 反向 webhook 建议同时传 `GITHUB_EVENT_NAME=issues` 或 `issue_comment`；也可设置 `BOT3_WEBHOOK_SOURCE=github` / `gitcode` 强制来源。
 
+Bot3 的 GitCode -> GitHub 方向需要配置 GitHub App：`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` 或 `GITHUB_APP_PRIVATE_KEY_FILE`。GitHub -> GitCode 反向 Jenkins job 只需要 GitCode token 与 `BOT_MIRROR_MAP`，不会强制要求 GitHub App。
+
 ## Bot4：GitCode open PR -> GitHub PR
 
 ```bash
