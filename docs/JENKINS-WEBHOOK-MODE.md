@@ -51,6 +51,15 @@ python -m bot1_pr_mirror handle-pr --github-repo "$GITHUB_REPO" --github-pr "$GI
 
 也就是说，GitHub / GitCode API 和 git push 都发生在 Jenkins 节点上。
 
+## Bot0：GitCode 合入 -> GitHub 分支同步
+
+```bash
+python -m pip install -e GitCode-API -e bot0
+bot0/scripts/jenkins-run-gitcode-merge-sync.sh
+```
+
+Jenkins webhook job 推荐把 GitCode merge / push payload 传给 `WEBHOOK_PAYLOAD_FILE` 或 `WEBHOOK_PAYLOAD`。没有 payload 时，脚本会执行一次 `python -m bot0_gitcode_sync poll-once` 作为后备扫描。
+
 ## Bot2：GitCode CI / 评论 -> GitHub 回写
 
 Bot2 已有单次扫描命令，可先用 Jenkins job 包装：
@@ -69,17 +78,53 @@ $OPENJIUWEN_SYNC_DATA_ROOT/bot2
 
 如果 webhook payload 中能解析到 GitCode MR 编号，脚本会执行 `python -m bot2_ci_writeback once --gitcode-pr <n>`；否则回退到 `python -m bot2_ci_writeback once`。
 
+## Bot3：GitCode / GitHub Issue 同步
+
+```bash
+python -m pip install -e GitCode-API -e bot1 -e bot3 -e bot4
+bot3/scripts/jenkins-run-issue-sync.sh
+```
+
+脚本需要一个 issue webhook payload，并调用：
+
+```bash
+python -m bot3_issue_sync handle <payload> --source auto
+```
+
+GitHub 反向 webhook 建议同时传 `GITHUB_EVENT_NAME=issues` 或 `issue_comment`；也可设置 `BOT3_WEBHOOK_SOURCE=github` / `gitcode` 强制来源。
+
+## Bot4：GitCode open PR -> GitHub PR
+
+```bash
+python -m pip install -e GitCode-API -e bot1 -e bot3 -e bot4
+bot4/scripts/jenkins-run-pr-sync.sh
+```
+
+脚本需要 GitCode PR webhook payload，并调用：
+
+```bash
+python -m bot4_pr_sync handle <payload>
+```
+
+## Bot5：GitCode Release -> GitHub Release
+
+Bot5 本来就是一次性进程，在 Jenkins 中可用定时 job 替代 K8s CronJob：
+
+```bash
+python -m pip install -e GitCode-API -e bot1 -e bot3 -e bot4 -e bot5
+bot5/scripts/jenkins-run-release-sync.sh
+```
+
 ## 状态文件
 
 Jenkins 化之后，状态文件必须放在 Jenkins 节点可持久化的位置，例如：
 
 ```bash
 $OPENJIUWEN_SYNC_DATA_ROOT/bot1/bot1-state.json
+$OPENJIUWEN_SYNC_DATA_ROOT/bot0/bot0-state.json
 $OPENJIUWEN_SYNC_DATA_ROOT/bot2/bot2-state.json
+$OPENJIUWEN_SYNC_DATA_ROOT/bot3/bot3-issue-state.json
+$OPENJIUWEN_SYNC_DATA_ROOT/bot4/bot4-pr-state.json
 ```
 
 如果不同 bot 互相读取 state，例如 Bot2 读取 Bot1 的镜像映射，路径要在 Jenkins job 环境变量中显式对齐。
-
-## 仍需改造的 Bot
-
-Bot3 当前 `once/poll` 仍是占位；Bot4 当前只有 `serve`。后续要完全迁到 Jenkins，需要给它们补“读取 webhook payload 并单次处理”的 CLI，再按 Bot1/Bot2 的方式由 Jenkins job 调用。

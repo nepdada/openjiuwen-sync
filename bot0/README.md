@@ -2,6 +2,8 @@
 
 生产默认 **`serve`**：只听 GitCode **PR 合入 webhook**，不轮询已合入 PR。把 GitCode **target branch** 同步到 GitHub 同名分支，并按 PR 类型做 GitHub 侧收尾。
 
+如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot0 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-gitcode-merge-sync.sh`。
+
 同一 webhook URL 也可接收 **Push Hook**：仅同步**非默认分支**的 **create/delete**（`before`/`after` 一方为全 0）；普通 commit push 立即 `ignored`，不入队。
 
 能力对照见 [`docs/bot-capabilities.md`](../docs/bot-capabilities.md)。
@@ -48,6 +50,7 @@ Bot 0 **不**处理 GitHub→GitCode、CodeArts CI 触发。
 cd bot0
 pip install -e ../GitCode-API -e .
 python -m bot0_gitcode_sync serve          # webhook（生产默认）
+scripts/jenkins-run-gitcode-merge-sync.sh  # Jenkins 直跑
 python -m bot0_gitcode_sync poll            # 无 webhook 时的后备，生产不用
 python -m bot0_gitcode_sync handle tests/fixtures/merge_request_merged.json
 ```

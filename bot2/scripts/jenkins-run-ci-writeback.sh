@@ -72,6 +72,10 @@ main() {
   if [[ -z "${ENV_FILE:-}" && -f "${ROOT}/bot2/bot2.env" ]]; then
     export ENV_FILE="${ROOT}/bot2/bot2.env"
   fi
+  if [[ -n "${ENV_FILE:-}" && ! -f "${ENV_FILE:-}" ]]; then
+    echo "[jenkins-bot2] ERROR: ENV_FILE does not exist: $ENV_FILE" >&2
+    exit 1
+  fi
   : "${OPENJIUWEN_SYNC_DATA_ROOT:=${WORKSPACE:-$ROOT}/.openjiuwen-sync-data}"
   : "${BOT1_DATA_DIR:=${OPENJIUWEN_SYNC_DATA_ROOT}/bot1}"
   : "${BOT2_DATA_DIR:=${OPENJIUWEN_SYNC_DATA_ROOT}/bot2}"

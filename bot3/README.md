@@ -8,6 +8,8 @@
 
 生产默认 **`serve`**。`once` / `poll` 的全量 reconcile **尚未实现**（直接退出 0）。
 
+如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot3 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-issue-sync.sh`。该脚本调用 `python -m bot3_issue_sync handle <payload>` 单次处理 GitCode / GitHub issue webhook。
+
 只跑 **单副本**：本地 JSON 状态不支持并发写。prod↔studio 可共用 `bot3-data` PVC（`BOT_MIRROR_MAP` 不可重叠）。
 
 能力对照见 [`docs/bot-capabilities.md`](../docs/bot-capabilities.md)。  
@@ -15,6 +17,7 @@
 
 ```bash
 python -m bot3_issue_sync serve
+bot3/scripts/jenkins-run-issue-sync.sh
 ```
 
 配置见 [`bot3.env.example`](./bot3.env.example)。GitCode webhook 常与 Bot 0 共用 Secret；GitHub webhook 常与 Bot 1 共用 Secret。

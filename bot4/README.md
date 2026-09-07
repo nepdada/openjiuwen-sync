@@ -21,8 +21,11 @@
 能力对照见 [`docs/bot-capabilities.md`](../docs/bot-capabilities.md)。  
 **K8s 部署**（生产 + studio）见 **[DEPLOY-UBUNTU-K8S.md](./DEPLOY-UBUNTU-K8S.md)**。
 
+如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot4 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-pr-sync.sh`。该脚本调用 `python -m bot4_pr_sync handle <payload>` 单次处理 GitCode PR webhook。
+
 ```bash
 python -m bot4_pr_sync serve
+bot4/scripts/jenkins-run-pr-sync.sh
 ```
 
 配置：[`bot4.env.example`](./bot4.env.example)（生产）、[`bot4-studio.env.example`](./bot4-studio.env.example)（测试仓）。
