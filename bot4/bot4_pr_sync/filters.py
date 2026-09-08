@@ -48,12 +48,13 @@ def evaluate_sync_gate(
     cla_yes_label: str = "openJiuwen-cla/yes",
     conflicted_label: str = "conflicted",
     body: str = "",
+    skip_cla_check: bool = False,
 ) -> SyncGateResult:
     if is_bot1_mirror_mr(body=body, labels=labels):
         return SyncGateResult(ok=False, reason="bot1_mirror_mr")
     if not is_open_state(state):
         return SyncGateResult(ok=False, reason="not_open")
-    if not has_cla_yes(labels, cla_yes_label=cla_yes_label):
+    if not skip_cla_check and not has_cla_yes(labels, cla_yes_label=cla_yes_label):
         return SyncGateResult(ok=False, reason="missing_cla_yes")
     if has_conflicted(labels, conflicted_label=conflicted_label):
         return SyncGateResult(ok=False, reason="conflicted")
@@ -67,6 +68,7 @@ def evaluate_event_gate(
     conflicted_label: str,
     labels_override: Optional[Sequence[str]] = None,
     body_override: Optional[str] = None,
+    skip_cla_check: bool = False,
 ) -> SyncGateResult:
     labels = list(labels_override) if labels_override is not None else list(event.labels)
     body = event.description if body_override is None else body_override
@@ -76,4 +78,5 @@ def evaluate_event_gate(
         cla_yes_label=cla_yes_label,
         conflicted_label=conflicted_label,
         body=body,
+        skip_cla_check=skip_cla_check,
     )

@@ -69,6 +69,8 @@ class Bot4Config:
     force_push: bool
     api_retry_attempts: int
     api_timeout_seconds: int
+    # Test/Jenkins escape hatch: skip the GitCode CLA-yes label gate. Keep off in production.
+    skip_cla_check: bool = False
     default_github_fork_repo: str = ""
     github_fork_token_configured: bool = False
     # Bidirectional issue-link sync (reads Bot3's read-only state to cross-map issues).
@@ -287,6 +289,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot4Config:
         force_push=parse_env_bool(os.getenv("BOT4_FORCE_PUSH", ""), default=True),
         api_retry_attempts=int(os.getenv("BOT4_API_RETRY_ATTEMPTS", "3")),
         api_timeout_seconds=int(os.getenv("BOT4_API_TIMEOUT_SECONDS", "60")),
+        skip_cla_check=parse_env_bool(os.getenv("BOT4_SKIP_CLA_CHECK", ""), default=False),
         default_github_fork_repo=os.getenv("BOT4_GITHUB_FORK_REPO", "").strip(),
         github_fork_token_configured=fork_configured,
         enable_issue_link_sync=parse_env_bool(

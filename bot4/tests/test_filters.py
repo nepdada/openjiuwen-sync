@@ -19,6 +19,29 @@ def test_gate_rejects_missing_cla() -> None:
     assert result.reason == "missing_cla_yes"
 
 
+def test_gate_skip_cla_check_allows_missing_cla() -> None:
+    result = evaluate_sync_gate(state="opened", labels=["bug"], skip_cla_check=True)
+    assert result.ok is True
+
+
+def test_gate_skip_cla_check_still_applies_other_gates() -> None:
+    result = evaluate_sync_gate(
+        state="opened",
+        labels=["conflicted"],
+        skip_cla_check=True,
+    )
+    assert result.ok is False
+    assert result.reason == "conflicted"
+
+    result = evaluate_sync_gate(
+        state="closed",
+        labels=["bug"],
+        skip_cla_check=True,
+    )
+    assert result.ok is False
+    assert result.reason == "not_open"
+
+
 def test_gate_rejects_conflicted() -> None:
     result = evaluate_sync_gate(
         state="opened",

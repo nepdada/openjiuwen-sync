@@ -131,6 +131,7 @@ class PrSyncProcessor:
             cla_yes_label=self._config.cla_yes_label,
             conflicted_label=self._config.conflicted_label,
             body=mr.description,
+            skip_cla_check=self._config.skip_cla_check,
         )
         if not gate.ok:
             log("bot4", f"skip {event.state_key} reason={gate.reason}")
