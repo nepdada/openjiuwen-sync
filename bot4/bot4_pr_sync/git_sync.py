@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
 from shared.logging.console import log
+from shared.retry import PUSH_RETRY_DELAYS, is_transient_git_sync_error
 from shared.utils.sha import normalize_sha
 
 
@@ -40,6 +42,24 @@ class GitCodeToGitHubSync:
             stderr = (result.stderr or result.stdout or "").strip()
             raise GitSyncError(f"git {' '.join(args)} failed: {stderr}")
         return (result.stdout or "").strip()
+
+    def _run_with_push_retry(self, args: list[str], *, cwd: Optional[Path] = None) -> str:
+        last_exc: GitSyncError | None = None
+        for attempt, delay in enumerate(PUSH_RETRY_DELAYS, start=1):
+            try:
+                return self._run(args, cwd=cwd)
+            except GitSyncError as exc:
+                last_exc = exc
+                if not is_transient_git_sync_error(str(exc)) or attempt >= len(PUSH_RETRY_DELAYS):
+                    raise
+                log(
+                    "bot4",
+                    f"git push transient error (attempt {attempt}/{len(PUSH_RETRY_DELAYS)}): {exc}; "
+                    f"retry in {delay:.0f}s",
+                )
+                time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
 
     def _ensure_remote(self, name: str, url: str) -> None:
         result = subprocess.run(
@@ -94,7 +114,7 @@ class GitCodeToGitHubSync:
         push_args = ["push", push_remote, f"{normalized}:refs/heads/{github_branch}"]
         if force_push:
             push_args.insert(1, "--force")
-        self._run(push_args)
+        self._run_with_push_retry(push_args)
         log(
             "bot4",
             f"pushed gitcode:{fetch_spec} ({normalized[:7]}) -> {push_remote}:{github_branch}",
