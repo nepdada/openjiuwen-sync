@@ -4,28 +4,22 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
-from bot0_gitcode_sync.comment_sync import CommentSyncWorker
-from bot0_gitcode_sync.config import Bot0Config, load_config
-from bot0_gitcode_sync.handler import MergeEventHandler
-from bot0_gitcode_sync.health import HealthServer
-from bot0_gitcode_sync.models.events import parse_merge_event
-from bot0_gitcode_sync.poller import MergeSyncPoller
-from bot0_gitcode_sync.repo_queue import run_repo_merge
-from bot0_gitcode_sync.server import WebhookServer
-from bot0_gitcode_sync.state import StateStore, get_state_store
+from bot0_gitcode_sync.webhook import parse_webhook_request
 from shared.logging.console import log
 
 
-def _handler_factory(config: Bot0Config, store: StateStore | None = None) -> MergeEventHandler:
+def _handler_factory(config, store=None):
+    from bot0_gitcode_sync.handler import MergeEventHandler
+    from bot0_gitcode_sync.state import get_state_store
+
     return MergeEventHandler(
         config, store or get_state_store(config.state_file, mirror_map=config.mirror_map)
     )
 
 
-def _log_startup_config(config: Bot0Config) -> None:
+def _log_startup_config(config) -> None:
     if config.uses_github_app and config.github_app is not None:
         log(
             "bot0",
@@ -46,12 +40,17 @@ def _log_startup_config(config: Bot0Config) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from bot0_gitcode_sync.comment_sync import CommentSyncWorker
+    from bot0_gitcode_sync.config import load_config
+    from bot0_gitcode_sync.server import WebhookServer
+    from bot0_gitcode_sync.state import get_state_store
+
     config = load_config()
     _log_startup_config(config)
     store = get_state_store(config.state_file, mirror_map=config.mirror_map)
     CommentSyncWorker(config, store=store).start()
 
-    def handler_factory() -> MergeEventHandler:
+    def handler_factory():
         return _handler_factory(config, store)
 
     server = WebhookServer(
@@ -70,6 +69,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_poll(args: argparse.Namespace) -> int:
+    from bot0_gitcode_sync.comment_sync import CommentSyncWorker
+    from bot0_gitcode_sync.config import load_config
+    from bot0_gitcode_sync.handler import MergeEventHandler
+    from bot0_gitcode_sync.health import HealthServer
+    from bot0_gitcode_sync.poller import MergeSyncPoller
+    from bot0_gitcode_sync.state import get_state_store
+
     config = load_config()
     _log_startup_config(config)
     store = get_state_store(config.state_file, mirror_map=config.mirror_map)
@@ -90,6 +96,11 @@ def cmd_poll(args: argparse.Namespace) -> int:
 
 
 def cmd_poll_once(args: argparse.Namespace) -> int:
+    from bot0_gitcode_sync.config import load_config
+    from bot0_gitcode_sync.handler import MergeEventHandler
+    from bot0_gitcode_sync.poller import MergeSyncPoller
+    from bot0_gitcode_sync.state import get_state_store
+
     config = load_config()
     store = get_state_store(config.state_file, mirror_map=config.mirror_map)
     outcomes = MergeSyncPoller(
@@ -109,19 +120,35 @@ def cmd_poll_once(args: argparse.Namespace) -> int:
 
 def cmd_handle(args: argparse.Namespace) -> int:
     """Process one webhook-shaped JSON file (local debugging only)."""
-    config = load_config()
-    payload = json.loads(Path(args.event_file).read_text(encoding="utf-8"))
-    event = parse_merge_event(payload, delivery_id=args.delivery_id or "cli-manual")
+    body = Path(args.event_file).read_bytes()
+    event = parse_webhook_request(body, delivery_id=args.delivery_id or "cli-manual")
     if event is None:
-        print("unsupported or invalid merge event", file=sys.stderr)
-        return 2
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "action": "skipped",
+                    "reason": "unsupported_event",
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    from bot0_gitcode_sync.config import load_config
+    from bot0_gitcode_sync.repo_queue import run_repo_merge
+
+    config = load_config()
     with _handler_factory(config) as handler:
-        result = run_repo_merge(event.gitcode_repo_full, lambda: handler.handle(event))
+        result = run_repo_merge(event.gitcode_repo_full, lambda: handler.handle_event(event))
     print(json.dumps(result.to_audit_dict(), indent=2, ensure_ascii=False))
     return 0
 
 
 def cmd_state_canonicalize(args: argparse.Namespace) -> int:
+    from bot0_gitcode_sync.config import load_config
+    from bot0_gitcode_sync.state import get_state_store
+
     config = load_config()
     store = get_state_store(config.state_file, mirror_map=config.mirror_map)
     stats = store.canonicalize_all(dry_run=args.dry_run)
