@@ -96,6 +96,8 @@ class Bot1Config:
     # When a pending PR has no CLA commit status after this age, GET
     # cla-assistant.io/check/... once per head SHA (public URL, no token).
     cla_recheck_after_seconds: int = 600
+    # Jenkins/test escape hatch: mirror without requiring GitHub CLA status.
+    skip_cla_check: bool = False
 
     @property
     def bot0_state_file(self) -> Optional[Path]:
@@ -309,6 +311,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         listen_port=int(os.getenv("BOT1_LISTEN_PORT", "8080")),
         webhook_secret=webhook_secret,
         skip_git_sync=_env_bool("BOT1_SKIP_GIT_SYNC", False),
+        skip_cla_check=_env_bool("BOT1_SKIP_CLA_CHECK", False),
         pending_poll_interval_seconds=int(os.getenv("BOT1_PENDING_POLL_INTERVAL_SECONDS", "60")),
         pending_retry_interval_seconds=int(os.getenv("BOT1_PENDING_RETRY_INTERVAL_SECONDS", "120")),
         state_prune_retention_days=int(os.getenv("BOT1_STATE_PRUNE_RETENTION_DAYS", "5")),

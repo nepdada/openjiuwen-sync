@@ -27,10 +27,12 @@ class GitHubPRGate:
         github_token: str,
         *,
         timeout: float = 60.0,
+        skip_cla_check: bool = False,
     ) -> None:
         self._owner = owner
         self._repo = repo
         self._pr_number = pr_number
+        self._skip_cla_check = bool(skip_cla_check)
         self._http = httpx.Client(
             base_url="https://api.github.com",
             timeout=timeout,
@@ -141,11 +143,23 @@ class GitHubPRGate:
                 return False
         return True
 
-    def are_all_checks_green(self, pr: Optional[dict[str, Any]] = None) -> bool:
+    def are_all_checks_green(
+        self,
+        pr: Optional[dict[str, Any]] = None,
+        *,
+        ignore_cla_statuses: bool = False,
+    ) -> bool:
         """True when combined commit status is success (or no statuses yet)."""
         head_sha = self._head_sha(pr)
         commit_status = self.get_commit_status(head_sha)
         statuses = commit_status.get("statuses") or []
+        if ignore_cla_statuses:
+            statuses = [
+                item
+                for item in statuses
+                if not self._commit_status_is_cla(str(item.get("context") or ""))
+            ]
+            return all(self._commit_status_is_green(item) for item in statuses)
         if not statuses:
             return True
         return commit_status.get("state") == "success"
@@ -166,10 +180,13 @@ class GitHubPRGate:
         if data.get("mergeable_state") == "dirty":
             return {"ready": False, "reason": "mergeable_state_dirty"}
 
-        if not self.is_cla_passed(data):
+        if not self._skip_cla_check and not self.is_cla_passed(data):
             return {"ready": False, "reason": "cla_not_signed"}
 
-        if not self.are_all_checks_green(data):
+        if not self.are_all_checks_green(
+            data,
+            ignore_cla_statuses=self._skip_cla_check,
+        ):
             return {"ready": False, "reason": "checks_not_green"}
 
         return {"ready": True, "reason": "ready"}

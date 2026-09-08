@@ -245,6 +245,31 @@ def test_are_all_checks_green_requires_combined_success() -> None:
     assert gate.are_all_checks_green(_pr()) is False
 
 
+def test_are_all_checks_green_can_ignore_cla_statuses() -> None:
+    gate = _gate()
+    gate.get_commit_status = MagicMock(
+        return_value=_commit_status(
+            state="failure",
+            statuses=[
+                _commit_status_entry("license/cla", state="failure"),
+                _commit_status_entry("build", state="success"),
+            ],
+        )
+    )
+
+    assert gate.are_all_checks_green(_pr(), ignore_cla_statuses=True) is True
+
+    gate.get_commit_status.return_value = _commit_status(
+        state="failure",
+        statuses=[
+            _commit_status_entry("CLA Assistant", state="failure"),
+            _commit_status_entry("build", state="failure"),
+        ],
+    )
+
+    assert gate.are_all_checks_green(_pr(), ignore_cla_statuses=True) is False
+
+
 def test_is_ready_for_mirror_success() -> None:
     gate = _gate()
     gate.get_pr = MagicMock(return_value=_pr())
@@ -261,6 +286,22 @@ def test_is_ready_for_mirror_allows_blocked_mergeable_state() -> None:
     gate.are_all_checks_green = MagicMock(return_value=True)
 
     assert gate.is_ready_for_mirror() == {"ready": True, "reason": "ready"}
+
+
+def test_is_ready_for_mirror_can_skip_cla_check() -> None:
+    gate = GitHubPRGate(
+        "acme",
+        "demo",
+        123,
+        "gh-token",
+        skip_cla_check=True,
+    )
+    gate.get_pr = MagicMock(return_value=_pr())
+    gate.is_cla_passed = MagicMock(return_value=False)
+    gate.are_all_checks_green = MagicMock(return_value=True)
+
+    assert gate.is_ready_for_mirror() == {"ready": True, "reason": "ready"}
+    gate.is_cla_passed.assert_not_called()
 
 
 @pytest.mark.parametrize(

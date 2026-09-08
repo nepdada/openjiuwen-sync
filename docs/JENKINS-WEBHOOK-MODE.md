@@ -51,6 +51,12 @@ python -m bot1_pr_mirror handle-pr --github-repo "$GITHUB_REPO" --github-pr "$GI
 
 也就是说，GitHub / GitCode API 和 git push 都发生在 Jenkins 节点上。
 
+若只是临时验证 Jenkins webhook 链路，GitHub PR 的 CLA Assistant 还没通过时可以显式设置：
+```bash
+export BOT1_SKIP_CLA_CHECK=1
+```
+开启后 Bot1 不再因 GitHub `license/cla` / `CLA Assistant` 状态失败而停在 `cla_not_signed`；生产环境建议保持关闭。
+
 ## Bot0：GitCode 合入 -> GitHub 分支同步
 
 ```bash

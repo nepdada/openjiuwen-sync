@@ -397,9 +397,12 @@ class PendingMirrorPoller:
                     pending.github_pr,
                     token,
                     timeout=self._config.github_api_timeout_seconds,
+                    skip_cla_check=self._config.skip_cla_check,
                 ) as gate:
                     pr = gate.get_pr()
                     readiness = gate.is_ready_for_mirror(pr)
+                    if self._config.skip_cla_check:
+                        return pr, readiness, False, False
                     cla_unsuccessful = gate.has_unsuccessful_cla_status(pr)
                     cla_missing = gate.has_missing_cla_status(pr)
                     return pr, readiness, cla_unsuccessful, cla_missing
