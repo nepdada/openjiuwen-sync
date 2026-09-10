@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -73,6 +73,10 @@ class Bot4Config:
     skip_cla_check: bool = False
     default_github_fork_repo: str = ""
     github_fork_token_configured: bool = False
+    # Per-member GitHub PATs so the PR author field shows the real contributor.
+    # Key: GitCode author login (lowercase). Value: that member's GitHub PAT.
+    # Falls back to the App token when the author has no entry here.
+    author_pr_tokens: dict[str, str] = field(default_factory=dict)
     # Bidirectional issue-link sync (reads Bot3's read-only state to cross-map issues).
     enable_issue_link_sync: bool = True
     issue_link_poll_seconds: int = 600
@@ -168,6 +172,29 @@ def _resolve_github_fork_token() -> tuple[str, bool]:
         )
     configured = bool(token)
     return token, configured
+
+
+def _resolve_author_pr_tokens() -> dict[str, str]:
+    """Parse BOT4_AUTHOR_GITHUB_TOKENS: "gitcode_login:token" pairs.
+
+    Values may reference token *files* with a ``file:`` prefix (K8s Secret
+    mounts keep real tokens out of env). Example::
+
+        BOT4_AUTHOR_GITHUB_TOKENS=alice:file:/secrets/pr-authors/alice bob:ghp_xxx
+    """
+    raw = os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", "").strip()
+    mapping: dict[str, str] = {}
+    if not raw:
+        return mapping
+    for chunk in raw.replace(";", " ").split():
+        login, sep, value = chunk.partition(":")
+        if not sep or not login or not value:
+            continue
+        if value.startswith("file:"):
+            value = read_token_file(value[len("file:") :])
+        if value:
+            mapping[login.strip().lower()] = value
+    return mapping
 
 
 def _resolve_webhook_secret() -> str:
@@ -290,6 +317,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot4Config:
         api_retry_attempts=int(os.getenv("BOT4_API_RETRY_ATTEMPTS", "3")),
         api_timeout_seconds=int(os.getenv("BOT4_API_TIMEOUT_SECONDS", "60")),
         skip_cla_check=parse_env_bool(os.getenv("BOT4_SKIP_CLA_CHECK", ""), default=False),
+        author_pr_tokens=_resolve_author_pr_tokens(),
         default_github_fork_repo=os.getenv("BOT4_GITHUB_FORK_REPO", "").strip(),
         github_fork_token_configured=fork_configured,
         enable_issue_link_sync=parse_env_bool(

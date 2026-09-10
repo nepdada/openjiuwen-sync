@@ -66,6 +66,8 @@ class PrSyncProcessor:
         self._github = github
         self._github_fork = github_fork or github
         self._issue_link_reconciler = issue_link_reconciler
+        # Per-member GitHub clients keyed by lowercase GitCode author login.
+        self._author_clients: dict[str, GitHubSyncClient] = {}
 
     def process(self, event: OpenPrEvent) -> str:
         result = self._process(event)
@@ -262,7 +264,7 @@ class PrSyncProcessor:
                 update_kwargs: dict[str, str] = {"title": mr.title}
                 if not bot4_managed_body_equivalent(body, previous_body):
                     update_kwargs["body"] = body
-                self._github.update_pull_request(
+                self._author_pr_client(mr).update_pull_request(
                     github_repo,
                     github_pr,
                     **update_kwargs,
@@ -282,14 +284,35 @@ class PrSyncProcessor:
                 )
                 create_fields = {**meta_fields, "github_pr": "0"}
                 create_body = upsert_bot4_meta(visible_body, fields=create_fields)
-                github_pr = self._github.create_pull_request(
-                    github_repo,
-                    title=mr.title,
-                    body=create_body,
-                    head=head,
-                    base=mr.target_branch,
-                    maintainer_can_modify=False,
-                )
+                author_client = self._author_pr_client(mr)
+                try:
+                    github_pr = author_client.create_pull_request(
+                        github_repo,
+                        title=mr.title,
+                        body=create_body,
+                        head=head,
+                        base=mr.target_branch,
+                        maintainer_can_modify=False,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 403:
+                        # Author token may lack repo scope: fall back to the App identity.
+                        log(
+                            "bot4",
+                            f"author token create failed {event.state_key}: "
+                            f"{GitHubSyncClient.http_error_detail(exc)}; "
+                            "falling back to app identity",
+                        )
+                        github_pr = self._github.create_pull_request(
+                            github_repo,
+                            title=mr.title,
+                            body=create_body,
+                            head=head,
+                            base=mr.target_branch,
+                            maintainer_can_modify=False,
+                        )
+                    else:
+                        raise
                 meta_fields["github_pr"] = str(github_pr)
                 visible_body = self._github_visible_body(
                     mr.description,
@@ -301,7 +324,7 @@ class PrSyncProcessor:
                     gitcode_repo_full=event.gitcode_repo_full,
                 )
                 body = upsert_bot4_meta(visible_body, fields=meta_fields)
-                self._github.update_pull_request(github_repo, github_pr, body=body)
+                author_client.update_pull_request(github_repo, github_pr, body=body)
                 action = "created"
         except httpx.HTTPStatusError as exc:
             log(
@@ -595,6 +618,25 @@ class PrSyncProcessor:
         if last_error is not None:
             raise last_error
         raise RuntimeError("unable to load GitCode MR details")
+
+    def _author_pr_client(self, mr: GitCodeMrDetails) -> GitHubSyncClient:
+        """GitHub client bound to the MR author's own PAT when configured.
+
+        Falls back to the shared App client so unmapped authors keep working.
+        The token only backs the *PR create/update* calls (author identity);
+        fork pushes still use the bot's GITHUB_FORK_TOKEN.
+        """
+        login = (mr.author_login or "").strip().lower()
+        token = self._config.author_pr_tokens.get(login, "") if login else ""
+        if not token:
+            return self._github
+        cached = self._author_clients.get(login)
+        if cached is not None:
+            return cached
+        client = GitHubSyncClient(token, timeout=self._config.api_timeout_seconds)
+        self._author_clients[login] = client
+        log("bot4", f"pr author identity login={login} (per-member token)")
+        return client
 
     def _push_branch(
         self,

@@ -19,6 +19,10 @@ class GitCodeMrDetails:
     state: str
     labels: tuple[str, ...]
     web_url: str = ""
+    # GitCode login of the MR author (``user.login``/``user.username``).
+    # Used to pick a per-member GitHub token so the PR author field shows
+    # the real contributor instead of the bot account.
+    author_login: str = ""
 
 
 def _pull_field(pull: object, *names: str, default: object = None) -> object:
@@ -92,6 +96,18 @@ def _source_branch_from_pull(pull: object) -> str:
     return ""
 
 
+def _author_login_from_pull(pull: object) -> str:
+    user = _pull_field(pull, "user")
+    login = ""
+    if isinstance(user, dict):
+        login = str(user.get("login") or user.get("username") or "")
+    elif user is not None:
+        login = str(
+            _pull_field(user, "login", "username", default="") or ""
+        )
+    return login.strip().lower()
+
+
 def parse_mr_details(
     pull: object,
     *,
@@ -135,6 +151,7 @@ def parse_mr_details(
         state=state,
         labels=labels,
         web_url=web_url,
+        author_login=_author_login_from_pull(pull),
     )
 
 

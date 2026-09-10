@@ -119,6 +119,26 @@ def test_load_config_derives_account_from_mirror_map(
     assert cfg.github_app.account_login == "gh-org"
 
 
+def test_load_config_author_pr_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pem = _write_pem(tmp_path)
+    _base_env(monkeypatch, pem)
+    monkeypatch.setenv("BOT4_DATA_DIR", str(tmp_path / "data"))
+    token_file = tmp_path / "alice-token"
+    token_file.write_text("alice-file-token\n", encoding="utf-8")
+    monkeypatch.setenv(
+        "BOT4_AUTHOR_GITHUB_TOKENS",
+        f"alice:file:{token_file} Bob:ghp_bob ;;empty:",
+    )
+
+    cfg = load_config(env_dir=tmp_path)
+    assert cfg.author_pr_tokens == {
+        "alice": "alice-file-token",
+        "bob": "ghp_bob",
+    }
+
+
 def test_load_config_requires_github_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
