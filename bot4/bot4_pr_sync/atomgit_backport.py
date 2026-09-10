@@ -38,7 +38,7 @@ from bot4_pr_sync.github_client import GitHubSyncClient
 from bot4_pr_sync.github_fork_repo import ensure_github_fork_repo
 from shared.logging.console import log
 
-ATOMGIT_API_BASE = "https://api.gitcode.com"
+ATOMGIT_API_BASE = "https://api.gitcode.com/api/v5"
 ATOMGIT_CLONE_TEMPLATE = "https://oauth2:{token}@gitcode.com/{owner}/{repo}.git"
 ATOMGIT_WEB_BASE = "https://gitcode.com"
 
