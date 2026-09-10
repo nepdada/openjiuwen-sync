@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""One-shot backport: AtomGit MRs -> GitHub PRs (fork branch + cross-fork PR).
+"""One-shot backport: GitCode-hosted MRs -> GitHub PRs (fork branch + cross-fork PR).
 
-Standalone script: talks to the AtomGit REST API with httpx and reuses Bot4's
-fork client for GitHub-side push/PR creation. Git layer only -- no AtomGit SDK.
+Standalone script: talks to the GitCode v5 REST API with httpx and reuses
+Bot4's fork client for GitHub-side push/PR creation. Git layer only -- no SDK.
 
-AtomGit v5-style API (compatible endpoints):
+GitCode v5-style API:
     GET /api/v5/repos/{owner}/{repo}/pulls            list MRs
     GET /api/v5/repos/{owner}/{repo}/pulls/{number}   MR detail
 
-Clone (token auth): https://oauth2:{token}@atomgit.com/{owner}/{repo}.git
+Clone (token auth): https://oauth2:{token}@gitcode.com/{owner}/{repo}.git
 
 Usage:
     python -m bot4_pr_sync.atomgit_backport \
@@ -17,7 +17,7 @@ Usage:
         --github-fork mindspore-ai-bot/hyper-parallel \
         --dry-run
     python -m bot4_pr_sync.atomgit_backport ... --mr 1361 1373
-    python -m bot4_pr_sync.atomgit_backport ... --all-open --workers 2
+    python -m bot4_pr_sync.atomgit_backport ... --all-open
 """
 
 from __future__ import annotations
@@ -38,8 +38,9 @@ from bot4_pr_sync.github_client import GitHubSyncClient
 from bot4_pr_sync.github_fork_repo import ensure_github_fork_repo
 from shared.logging.console import log
 
-ATOMGIT_API_BASE = "https://api.atomgit.com"
-ATOMGIT_CLONE_TEMPLATE = "https://oauth2:{token}@atomgit.com/{owner}/{repo}.git"
+ATOMGIT_API_BASE = "https://api.gitcode.com"
+ATOMGIT_CLONE_TEMPLATE = "https://oauth2:{token}@gitcode.com/{owner}/{repo}.git"
+ATOMGIT_WEB_BASE = "https://gitcode.com"
 
 
 class AtomGitError(RuntimeError):
@@ -76,7 +77,8 @@ class AtomGitMr:
             target_branch=str(base.get("ref") or ""),
             web_url=str(
                 raw.get("html_url")
-                or f"https://atomgit.com/{repo_full}/pulls/{raw.get('number') or raw.get('iid')}"
+                or raw.get("web_url")
+                or f"{ATOMGIT_WEB_BASE}/{repo_full}/pulls/{raw.get('number') or raw.get('iid')}"
             ),
             author_login=login.strip().lower(),
         )
