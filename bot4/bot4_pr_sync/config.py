@@ -21,6 +21,7 @@ from shared.config import (
     resolve_env_file,
 )
 from shared.github_app import GitHubAppCredentials, load_github_app_credentials_from_env
+from shared.logging.console import log
 
 DEFAULT_BOT4_ENV_FILES = (
     "/opt/prowx-deploy/bot4.env",
@@ -174,26 +175,73 @@ def _resolve_github_fork_token() -> tuple[str, bool]:
     return token, configured
 
 
-def _resolve_author_pr_tokens() -> dict[str, str]:
-    """Parse BOT4_AUTHOR_GITHUB_TOKENS: "gitcode_login:token" pairs.
-
-    Values may reference token *files* with a ``file:`` prefix (K8s Secret
-    mounts keep real tokens out of env). Example::
-
-        BOT4_AUTHOR_GITHUB_TOKENS=alice:file:/secrets/pr-authors/alice bob:ghp_xxx
-    """
-    raw = os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", "").strip()
-    mapping: dict[str, str] = {}
-    if not raw:
-        return mapping
-    for chunk in raw.replace(";", " ").split():
+def _parse_author_token_pairs(raw: str, mapping: dict[str, str]) -> None:
+    """Merge "login:token" pairs (space/comma/semicolon separated) into mapping."""
+    for chunk in raw.replace(";", " ").replace(",", " ").split():
         login, sep, value = chunk.partition(":")
         if not sep or not login or not value:
             continue
         if value.startswith("file:"):
             value = read_token_file(value[len("file:") :])
         if value:
-            mapping[login.strip().lower()] = value
+            mapping[login.strip().lower()] = value.strip()
+
+
+def _parse_author_token_line(line: str, mapping: dict[str, str]) -> bool:
+    """Parse one manifest line; True when a mapping entry was produced.
+
+    Falls back to whole-line "login : value" parsing when space-splitting
+    yields no valid pair (e.g. ``lisi : ghp_xxx`` with padded colons).
+    """
+    before = dict(mapping)
+    _parse_author_token_pairs(line, mapping)
+    if mapping != before:
+        return True
+    login, sep, value = line.partition(":")
+    if not sep or not login.strip() or not value.strip():
+        return False
+    value = value.strip()
+    if value.startswith("file:"):
+        value = read_token_file(value[len("file:") :])
+    if not value:
+        return False
+    mapping[login.strip().lower()] = value.strip()
+    return True
+
+
+def _parse_author_token_manifest(path: str) -> dict[str, str]:
+    """Parse a multi-line token manifest: one "name:token" per line.
+
+    Blank lines and lines starting with ``#`` are skipped. Values may also use
+    ``file:`` prefixes to reference per-member Secret files.
+    """
+    mapping: dict[str, str] = {}
+    text = Path(path).read_text(encoding="utf-8")
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not _parse_author_token_line(stripped, mapping):
+            log("bot4", f"author token manifest line {line_no} ignored: {stripped[:40]}...")
+    return mapping
+
+
+def _resolve_author_pr_tokens() -> dict[str, str]:
+    """Parse BOT4_AUTHOR_GITHUB_TOKENS: "gitcode_login:token" pairs.
+
+    Forms::
+
+        BOT4_AUTHOR_GITHUB_TOKENS=alice:file:/secrets/pr-authors/alice bob:ghp_xxx
+        # Whole multi-line manifest (one name:token per line, '#' comments):
+        BOT4_AUTHOR_GITHUB_TOKENS=file:/secrets/pr-authors/tokens.txt
+    """
+    raw = os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("file:"):
+        return _parse_author_token_manifest(raw[len("file:") :])
+    mapping: dict[str, str] = {}
+    _parse_author_token_pairs(raw, mapping)
     return mapping
 
 

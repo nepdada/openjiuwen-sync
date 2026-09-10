@@ -139,6 +139,34 @@ def test_load_config_author_pr_tokens(
     }
 
 
+def test_load_config_author_token_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pem = _write_pem(tmp_path)
+    _base_env(monkeypatch, pem)
+    monkeypatch.setenv("BOT4_DATA_DIR", str(tmp_path / "data"))
+    per_member = tmp_path / "carol-token"
+    per_member.write_text("carol-file-token\n", encoding="utf-8")
+    manifest = tmp_path / "tokens.txt"
+    manifest.write_text(
+        "# team roster\n"
+        "\n"
+        "zhangsan:ghp_zs_token\n"
+        "  lisi : ghp_ls_token  \n"
+        f"carol:file:{per_member}\n"
+        "no-colon-line\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BOT4_AUTHOR_GITHUB_TOKENS", f"file:{manifest}")
+
+    cfg = load_config(env_dir=tmp_path)
+    assert cfg.author_pr_tokens == {
+        "zhangsan": "ghp_zs_token",
+        "lisi": "ghp_ls_token",
+        "carol": "carol-file-token",
+    }
+
+
 def test_load_config_requires_github_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

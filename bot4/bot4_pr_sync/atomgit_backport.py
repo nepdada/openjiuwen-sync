@@ -174,9 +174,8 @@ class AtomGitClient:
         return AtomGitMr.from_api(raw, f"{owner}/{repo}")
 
 
-def _parse_author_tokens(raw: str) -> dict[str, str]:
-    """Parse 'login:token' pairs (comma/space separated; 'file:' reads a file)."""
-    mapping: dict[str, str] = {}
+def _parse_author_token_pairs(raw: str, mapping: dict[str, str]) -> None:
+    """Merge "login:token" pairs (space/comma/semicolon separated) into mapping."""
     for chunk in (raw or "").replace(",", " ").replace(";", " ").split():
         login, sep, value = chunk.partition(":")
         if not sep or not login or not value:
@@ -188,7 +187,60 @@ def _parse_author_tokens(raw: str) -> dict[str, str]:
                 log("backport", f"author token file read failed {login}: {exc}")
                 continue
         if value:
-            mapping[login.strip().lower()] = value
+            mapping[login.strip().lower()] = value.strip()
+
+
+def _parse_author_token_line(line: str, mapping: dict[str, str]) -> bool:
+    """Parse one manifest line; True when a mapping entry was produced.
+
+    Falls back to whole-line "login : value" parsing when space-splitting
+    yields no valid pair (e.g. ``lisi : ghp_xxx`` with padded colons).
+    """
+    before = dict(mapping)
+    _parse_author_token_pairs(line, mapping)
+    if mapping != before:
+        return True
+    login, sep, value = line.partition(":")
+    if not sep or not login.strip() or not value.strip():
+        return False
+    value = value.strip()
+    if value.startswith("file:"):
+        try:
+            value = Path(value[len("file:"):]).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            log("backport", f"author token file read failed {login.strip()}: {exc}")
+            return False
+    if not value:
+        return False
+    mapping[login.strip().lower()] = value.strip()
+    return True
+
+
+def _parse_author_token_manifest(path: str) -> dict[str, str]:
+    """Parse a multi-line token manifest: one "name:token" per line.
+
+    Blank lines and lines starting with ``#`` are skipped.
+    """
+    mapping: dict[str, str] = {}
+    text = Path(path).read_text(encoding="utf-8")
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not _parse_author_token_line(stripped, mapping):
+            log("backport", f"author token manifest line {line_no} ignored: {stripped[:40]}...")
+    return mapping
+
+
+def _parse_author_tokens(raw: str) -> dict[str, str]:
+    """Parse 'login:token' pairs, or a whole manifest via a leading 'file:'."""
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("file:"):
+        return _parse_author_token_manifest(raw[len("file:"):])
+    mapping: dict[str, str] = {}
+    _parse_author_token_pairs(raw, mapping)
     return mapping
 
 
