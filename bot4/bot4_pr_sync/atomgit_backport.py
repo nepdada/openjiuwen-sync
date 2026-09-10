@@ -55,11 +55,18 @@ class AtomGitMr:
     source_branch: str
     target_branch: str
     web_url: str
+    # AtomGit login of the MR author -- matched (lowercase) against the
+    # per-member token map so the GitHub PR author is the real contributor.
+    author_login: str = ""
 
     @classmethod
     def from_api(cls, raw: dict, repo_full: str) -> "AtomGitMr":
         head = raw.get("head") or {}
         base = raw.get("base") or {}
+        user = raw.get("user") or {}
+        login = ""
+        if isinstance(user, dict):
+            login = str(user.get("login") or user.get("username") or "")
         return cls(
             number=int(raw.get("number") or raw.get("iid") or 0),
             title=str(raw.get("title") or ""),
@@ -71,6 +78,7 @@ class AtomGitMr:
                 raw.get("html_url")
                 or f"https://atomgit.com/{repo_full}/pulls/{raw.get('number') or raw.get('iid')}"
             ),
+            author_login=login.strip().lower(),
         )
 
 
@@ -166,6 +174,24 @@ class AtomGitClient:
         return AtomGitMr.from_api(raw, f"{owner}/{repo}")
 
 
+def _parse_author_tokens(raw: str) -> dict[str, str]:
+    """Parse 'login:token' pairs (comma/space separated; 'file:' reads a file)."""
+    mapping: dict[str, str] = {}
+    for chunk in (raw or "").replace(",", " ").replace(";", " ").split():
+        login, sep, value = chunk.partition(":")
+        if not sep or not login or not value:
+            continue
+        if value.startswith("file:"):
+            try:
+                value = Path(value[len("file:"):]).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                log("backport", f"author token file read failed {login}: {exc}")
+                continue
+        if value:
+            mapping[login.strip().lower()] = value
+    return mapping
+
+
 def _backport_one(
     *,
     atomgit: AtomGitClient,
@@ -175,6 +201,7 @@ def _backport_one(
     workdir: _GitWorkdir,
     mr: AtomGitMr,
     dry_run: bool,
+    author_tokens: dict[str, str] | None = None,
 ) -> BackportOutcome:
     outcome = BackportOutcome(mr=mr.number, status="error")
     if not mr.head_sha:
@@ -186,9 +213,21 @@ def _backport_one(
         outcome.detail = (
             f"dry-run: would push {mr.head_sha[:7]} ({mr.source_branch}) "
             f"-> sync/pr-{mr.number}, base={mr.target_branch}"
+            + (
+                f" as author={mr.author_login}"
+                if (author_tokens or {}).get(mr.author_login)
+                else ""
+            )
         )
         return outcome
 
+    # PR create identity: the MR author's own PAT when mapped (PR author field
+    # shows the real contributor); the bot PAT otherwise. Fork pushes always
+    # use the bot PAT.
+    author_token = (author_tokens or {}).get(mr.author_login, "")
+    author_client: GitHubSyncClient | None = (
+        GitHubSyncClient(author_token, timeout=60.0) if author_token else None
+    )
     client = GitHubSyncClient(fork_pat, timeout=60.0)
     try:
         ensure_github_fork_repo(
@@ -215,20 +254,42 @@ def _backport_one(
             f"source_url: {mr.web_url}\n"
             f"<!-- /atomgit-backport-meta -->\n"
         )
-        github_pr = client.create_pull_request(
-            github_upstream,
-            title=mr.title or f"Backport AtomGit MR !{mr.number}",
-            body=body,
-            head=head,
-            base=mr.target_branch,
-        )
+        try:
+            github_pr = (author_client or client).create_pull_request(
+                github_upstream,
+                title=mr.title or f"Backport AtomGit MR !{mr.number}",
+                body=body,
+                head=head,
+                base=mr.target_branch,
+            )
+        except httpx.HTTPStatusError as exc:
+            if author_client is not None and exc.response.status_code == 403:
+                log(
+                    "backport",
+                    f"MR !{mr.number}: author token create failed "
+                    f"({mr.author_login}); falling back to bot identity",
+                )
+                github_pr = client.create_pull_request(
+                    github_upstream,
+                    title=mr.title or f"Backport AtomGit MR !{mr.number}",
+                    body=body,
+                    head=head,
+                    base=mr.target_branch,
+                )
+            else:
+                raise
         outcome.status = "created"
         outcome.github_pr = github_pr
         outcome.branch = branch
-        outcome.detail = f"github PR #{github_pr} from {mr.head_sha[:7]}"
+        outcome.detail = (
+            f"github PR #{github_pr} from {mr.head_sha[:7]}"
+            + (f" as author={mr.author_login}" if author_client is not None else "")
+        )
         return outcome
     finally:
         client.close()
+        if author_client is not None:
+            author_client.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -238,6 +299,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--github-fork", required=True, help="fork repo, e.g. mindspore-ai-bot/hyper-parallel")
     parser.add_argument("--atomgit-token", default="", help="AtomGit token (or env ATOMGIT_TOKEN)")
     parser.add_argument("--github-fork-token", default="", help="GitHub PAT (or env GITHUB_FORK_TOKEN)")
+    parser.add_argument(
+        "--author-tokens",
+        default="",
+        help=(
+            "Per-member GitHub PATs as 'atomgit_login:token' pairs (comma/space "
+            "separated); 'file:' prefix reads a Secret-mounted token file. "
+            "Falls back to env BOT4_AUTHOR_GITHUB_TOKENS."
+        ),
+    )
     parser.add_argument("--mr", type=int, nargs="*", default=[], help="Specific MR numbers")
     parser.add_argument("--all-open", action="store_true", help="Backport all open MRs")
     parser.add_argument("--workers", type=int, default=1)
@@ -253,6 +323,10 @@ def main(argv: list[str] | None = None) -> int:
     if not fork_pat and not args.dry_run:
         print("GITHUB_FORK_TOKEN is required (unless --dry-run)", file=sys.stderr)
         return 2
+
+    author_tokens = _parse_author_tokens(
+        args.author_tokens or os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", "")
+    )
 
     owner, repo = args.atomgit_repo.split("/", 1)
     atomgit = AtomGitClient(token)
@@ -288,33 +362,28 @@ def main(argv: list[str] | None = None) -> int:
     workdir = _GitWorkdir(path=workroot, atomgit_url=atomgit_url, fork_url=fork_url)
 
     outcomes: list[BackportOutcome] = []
-    if args.workers <= 1 or len(mrs) <= 1:
-        for mr in mrs:
-            outcome = _backport_one(
-                atomgit=atomgit,
-                fork_pat=fork_pat,
-                github_upstream=args.github_upstream,
-                github_fork=args.github_fork,
-                workdir=workdir,
-                mr=mr,
-                dry_run=args.dry_run,
+    if author_tokens:
+        print(
+            json.dumps(
+                {
+                    "author_token_logins": sorted(author_tokens),
+                },
+                indent=2,
             )
-            outcomes.append(outcome)
-            log("backport", f"MR !{outcome.mr}: {outcome.status} {outcome.detail}")
-    else:
-        # Git workdir is shared: serialize git ops, allow PR creation in parallel.
-        for mr in mrs:
-            outcome = _backport_one(
-                atomgit=atomgit,
-                fork_pat=fork_pat,
-                github_upstream=args.github_upstream,
-                github_fork=args.github_fork,
-                workdir=workdir,
-                mr=mr,
-                dry_run=args.dry_run,
-            )
-            outcomes.append(outcome)
-            log("backport", f"MR !{outcome.mr}: {outcome.status} {outcome.detail}")
+        )
+    for mr in mrs:
+        outcome = _backport_one(
+            atomgit=atomgit,
+            fork_pat=fork_pat,
+            github_upstream=args.github_upstream,
+            github_fork=args.github_fork,
+            workdir=workdir,
+            mr=mr,
+            dry_run=args.dry_run,
+            author_tokens=author_tokens,
+        )
+        outcomes.append(outcome)
+        log("backport", f"MR !{outcome.mr}: {outcome.status} {outcome.detail}")
 
     summary: dict[str, int] = {}
     for item in outcomes:
