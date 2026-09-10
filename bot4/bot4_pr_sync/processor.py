@@ -42,6 +42,27 @@ from shared.utils.sha import normalize_sha
 _TITLE_BODY_EDIT_ACTIONS = frozenset({"edit", "edited", "update", "updated"})
 
 
+def _author_create_retryable(exc: httpx.HTTPStatusError) -> bool:
+    """True when PR create failed on author identity, not the payload.
+
+    GitHub returns 403 for permission errors and 422 with
+    ``must be a collaborator`` when the fork repo belongs to a third party
+    the author cannot reach -- both are safe to retry as the App/bot identity.
+    """
+    if exc.response.status_code == 403:
+        return True
+    if exc.response.status_code != 422:
+        return False
+    text = ""
+    try:
+        payload = exc.response.json()
+        if isinstance(payload, dict):
+            text = str(payload.get("errors", ""))
+    except ValueError:
+        text = ""
+    return "must be a collaborator" in (text or str(exc)).lower()
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     action: str
@@ -295,8 +316,9 @@ class PrSyncProcessor:
                         maintainer_can_modify=False,
                     )
                 except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code == 403:
-                        # Author token may lack repo scope: fall back to the App identity.
+                    if _author_create_retryable(exc):
+                        # Author token may lack repo scope or collab on the
+                        # fork: fall back to the App identity.
                         log(
                             "bot4",
                             f"author token create failed {event.state_key}: "

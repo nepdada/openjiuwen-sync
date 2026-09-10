@@ -246,6 +246,27 @@ def _parse_author_tokens(raw: str) -> dict[str, str]:
     return mapping
 
 
+def _author_create_retryable(exc: httpx.HTTPStatusError) -> bool:
+    """True when PR create failed on author identity, not the payload.
+
+    GitHub returns 403 for permission errors and 422 with
+    ``must be a collaborator`` when the head repo belongs to a third party
+    the author cannot reach -- both are safe to retry as the bot.
+    """
+    if exc.response.status_code == 403:
+        return True
+    if exc.response.status_code != 422:
+        return False
+    text = ""
+    try:
+        payload = exc.response.json()
+        if isinstance(payload, dict):
+            text = str(payload.get("errors", ""))
+    except ValueError:
+        text = ""
+    return "must be a collaborator" in (text or str(exc)).lower()
+
+
 def _backport_one(
     *,
     atomgit: AtomGitClient,
@@ -317,7 +338,7 @@ def _backport_one(
                 base=mr.target_branch,
             )
         except httpx.HTTPStatusError as exc:
-            if author_client is not None and exc.response.status_code == 403:
+            if author_client is not None and _author_create_retryable(exc):
                 log(
                     "backport",
                     f"MR !{mr.number}: author token create failed "
