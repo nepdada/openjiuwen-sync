@@ -458,16 +458,23 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     for mr in mrs:
-        outcome = _backport_one(
-            atomgit=atomgit,
-            fork_pat=fork_pat,
-            github_upstream=args.github_upstream,
-            github_fork=args.github_fork,
-            workdir=workdir,
-            mr=mr,
-            dry_run=args.dry_run,
-            author_tokens=author_tokens,
-        )
+        try:
+            outcome = _backport_one(
+                atomgit=atomgit,
+                fork_pat=fork_pat,
+                github_upstream=args.github_upstream,
+                github_fork=args.github_fork,
+                workdir=workdir,
+                mr=mr,
+                dry_run=args.dry_run,
+                author_tokens=author_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad member must not stop the batch
+            outcome = BackportOutcome(
+                mr=mr.number,
+                status="error",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
         outcomes.append(outcome)
         log("backport", f"MR !{outcome.mr}: {outcome.status} {outcome.detail}")
 
