@@ -56,6 +56,15 @@ class GitHubIssuesClient:
             json={"title": title, "body": body},
         )
 
+    def create_issue_comment(
+        self, repo: str, issue_number: int, body: str
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/repos/{self._repo_path(repo)}/issues/{int(issue_number)}/comments",
+            json={"body": body},
+        )
+
     def update_issue(
         self,
         repo: str,
