@@ -9,6 +9,7 @@ from typing import Optional
 import httpx
 from gitcode_api import GitCode
 
+from bot4_pr_sync.author_identity import AuthorIdentity, resolve_fork_repo
 from bot4_pr_sync.body_rewrite import rewrite_gitcode_mr_body_for_github
 from bot4_pr_sync.config import Bot4Config
 from bot4_pr_sync.events import OpenPrEvent
@@ -173,6 +174,11 @@ class PrSyncProcessor:
             log("bot4", f"skip {event.state_key}: missing github fork repo for {github_repo}")
             return ProcessResult(action="skipped", reason="missing_github_fork_repo")
 
+        identity = self._config.author_pr_tokens.get((mr.author_login or "").lower())
+        member_fork_repo = ""
+        if identity is not None:
+            member_fork_repo = resolve_fork_repo(identity, github_repo) or ""
+
         branch = bot4_branch_name(mr.merge_request_id, prefix=self._config.branch_prefix)
         head_sha = normalize_sha(mr.head_sha)
         existing_meta = parse_bot4_meta(mr.description)
@@ -209,33 +215,38 @@ class PrSyncProcessor:
             )
 
         workdir = self._config.git_workdir / github_repo.replace("/", "__")
+        # Member fork: when the author has a fork identity, push there so the
+        # PR author can be the member (the bot's fork is invisible to them).
+        push_fork_repo = member_fork_repo or github_fork_repo
+        push_token = identity.token if member_fork_repo and identity else ""
 
         try:
             # Private forks are often visible only to GITHUB_FORK_TOKEN (PAT),
             # not the GitHub App installation used for upstream PR APIs.
             ensure_github_fork_repo(
-                self._github_fork,
+                self._author_push_client(identity) if member_fork_repo else self._github_fork,
                 upstream_repo=github_repo,
-                fork_repo=github_fork_repo,
+                fork_repo=push_fork_repo,
             )
             verify_fork_belongs_to_upstream(
                 self._github_fork,
                 upstream_repo=github_repo,
-                fork_repo=github_fork_repo,
+                fork_repo=push_fork_repo,
             )
             push_sha = self._push_branch(
                 target=target,
                 github_repo=github_repo,
-                github_fork_repo=github_fork_repo,
+                github_fork_repo=push_fork_repo,
                 workdir=workdir,
                 mr=mr,
                 branch=branch,
+                fork_token=push_token,
             )
         except (GitSyncError, httpx.HTTPStatusError, ValueError) as exc:
             log("bot4", f"push/fork failed {event.state_key}: {exc}")
             return ProcessResult(action="skipped", reason="push_failed")
 
-        head = github_pr_head_from_fork(self._github_fork, github_fork_repo, branch)
+        head = github_pr_head_from_fork(self._github_fork, push_fork_repo, branch)
         existing_pr = self._resolve_existing_github_pr(
             event=event,
             github_repo=github_repo,
@@ -646,18 +657,32 @@ class PrSyncProcessor:
 
         Falls back to the shared App client so unmapped authors keep working.
         The token only backs the *PR create/update* calls (author identity);
-        fork pushes still use the bot's GITHUB_FORK_TOKEN.
+        fork pushes use the member's fork token when a member fork is set,
+        otherwise the bot's GITHUB_FORK_TOKEN.
         """
         login = (mr.author_login or "").strip().lower()
-        token = self._config.author_pr_tokens.get(login, "") if login else ""
-        if not token:
+        identity = self._config.author_pr_tokens.get(login) if login else None
+        if identity is None:
             return self._github
         cached = self._author_clients.get(login)
         if cached is not None:
             return cached
-        client = GitHubSyncClient(token, timeout=self._config.api_timeout_seconds)
+        client = GitHubSyncClient(identity.token, timeout=self._config.api_timeout_seconds)
         self._author_clients[login] = client
         log("bot4", f"pr author identity login={login} (per-member token)")
+        return client
+
+    def _author_push_client(
+        self, identity: Optional[AuthorIdentity]
+    ) -> GitHubSyncClient:
+        """Client for fork creation/push when pushing to a member's fork."""
+        assert identity is not None
+        login = f"fork-push:{identity.fork_repo}"
+        cached = self._author_clients.get(login)
+        if cached is not None:
+            return cached
+        client = GitHubSyncClient(identity.token, timeout=self._config.api_timeout_seconds)
+        self._author_clients[login] = client
         return client
 
     def _push_branch(
@@ -669,6 +694,7 @@ class PrSyncProcessor:
         workdir: Path,
         mr: GitCodeMrDetails,
         branch: str,
+        fork_token: str = "",
     ) -> str:
         push_sha = normalize_sha(mr.head_sha)
         if not push_sha:
@@ -678,10 +704,12 @@ class PrSyncProcessor:
             workdir=workdir,
             github_remote_url=self._config.github_remote_url(
                 github_repo,
-                token=self._config.github_fork_token,
+                token=fork_token or self._config.github_fork_token,
             ),
             gitcode_remote_url=self._config.gitcode_remote_url(target),
-            github_fork_remote_url=self._config.github_fork_remote_url(github_fork_repo),
+            github_fork_remote_url=self._config.github_fork_remote_url(
+                github_fork_repo, token=fork_token or None
+            ),
         )
         pushed = syncer.push_gitcode_ref_to_github_branch(
             fetch_spec=fetch_spec,

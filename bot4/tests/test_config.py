@@ -8,6 +8,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from bot4_pr_sync.author_identity import AuthorIdentity
 from bot4_pr_sync.config import Bot4Config, load_config
 from shared.config import MirrorMap, MirrorTarget
 from shared.github_app import GitHubAppCredentials
@@ -134,8 +135,8 @@ def test_load_config_author_pr_tokens(
 
     cfg = load_config(env_dir=tmp_path)
     assert cfg.author_pr_tokens == {
-        "alice": "alice-file-token",
-        "bob": "ghp_bob",
+        "alice": AuthorIdentity(token="alice-file-token"),
+        "bob": AuthorIdentity(token="ghp_bob"),
     }
 
 
@@ -154,6 +155,7 @@ def test_load_config_author_token_manifest(
         "zhangsan:ghp_zs_token\n"
         "  lisi : ghp_ls_token  \n"
         f"carol:file:{per_member}\n"
+        "david:ghp_dh@david-he91\n"
         "no-colon-line\n",
         encoding="utf-8",
     )
@@ -161,9 +163,10 @@ def test_load_config_author_token_manifest(
 
     cfg = load_config(env_dir=tmp_path)
     assert cfg.author_pr_tokens == {
-        "zhangsan": "ghp_zs_token",
-        "lisi": "ghp_ls_token",
-        "carol": "carol-file-token",
+        "zhangsan": AuthorIdentity(token="ghp_zs_token"),
+        "lisi": AuthorIdentity(token="ghp_ls_token"),
+        "carol": AuthorIdentity(token="carol-file-token"),
+        "david": AuthorIdentity(token="ghp_dh", fork_repo="david-he91"),
     }
 
 

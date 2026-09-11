@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from bot4_pr_sync.author_identity import AuthorIdentity, parse_author_tokens
 from shared.bot4_pr_sync import DEFAULT_BOT4_BRANCH_PREFIX, SYNC_MANAGED_LABEL
 from shared.config import (
     DEFAULT_GITHUB_FORK_TOKEN_FILES,
@@ -74,10 +75,10 @@ class Bot4Config:
     skip_cla_check: bool = False
     default_github_fork_repo: str = ""
     github_fork_token_configured: bool = False
-    # Per-member GitHub PATs so the PR author field shows the real contributor.
-    # Key: GitCode author login (lowercase). Value: that member's GitHub PAT.
+    # Per-member GitHub PATs (and optional member forks) so the PR author
+    # field shows the real contributor. Key: GitCode author login (lowercase).
     # Falls back to the App token when the author has no entry here.
-    author_pr_tokens: dict[str, str] = field(default_factory=dict)
+    author_pr_tokens: dict[str, AuthorIdentity] = field(default_factory=dict)
     # Bidirectional issue-link sync (reads Bot3's read-only state to cross-map issues).
     enable_issue_link_sync: bool = True
     issue_link_poll_seconds: int = 600
@@ -109,10 +110,12 @@ class Bot4Config:
             repo=repo,
         )
 
-    def github_fork_remote_url(self, github_fork_repo: str) -> str:
+    def github_fork_remote_url(
+        self, github_fork_repo: str, *, token: Optional[str] = None
+    ) -> str:
         owner, repo = github_fork_repo.split("/", 1)
         return self.github_clone_url_template.format(
-            token=self.github_fork_token,
+            token=token if token is not None else self.github_fork_token,
             owner=owner,
             repo=repo,
         )
@@ -175,74 +178,23 @@ def _resolve_github_fork_token() -> tuple[str, bool]:
     return token, configured
 
 
-def _parse_author_token_pairs(raw: str, mapping: dict[str, str]) -> None:
-    """Merge "login:token" pairs (space/comma/semicolon separated) into mapping."""
-    for chunk in raw.replace(";", " ").replace(",", " ").split():
-        login, sep, value = chunk.partition(":")
-        if not sep or not login or not value:
-            continue
-        if value.startswith("file:"):
-            value = read_token_file(value[len("file:") :])
-        if value:
-            mapping[login.strip().lower()] = value.strip()
-
-
-def _parse_author_token_line(line: str, mapping: dict[str, str]) -> bool:
-    """Parse one manifest line; True when a mapping entry was produced.
-
-    Falls back to whole-line "login : value" parsing when space-splitting
-    yields no valid pair (e.g. ``lisi : ghp_xxx`` with padded colons).
-    """
-    before = dict(mapping)
-    _parse_author_token_pairs(line, mapping)
-    if mapping != before:
-        return True
-    login, sep, value = line.partition(":")
-    if not sep or not login.strip() or not value.strip():
-        return False
-    value = value.strip()
-    if value.startswith("file:"):
-        value = read_token_file(value[len("file:") :])
-    if not value:
-        return False
-    mapping[login.strip().lower()] = value.strip()
-    return True
-
-
-def _parse_author_token_manifest(path: str) -> dict[str, str]:
-    """Parse a multi-line token manifest: one "name:token" per line.
-
-    Blank lines and lines starting with ``#`` are skipped. Values may also use
-    ``file:`` prefixes to reference per-member Secret files.
-    """
-    mapping: dict[str, str] = {}
-    text = Path(path).read_text(encoding="utf-8")
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not _parse_author_token_line(stripped, mapping):
-            log("bot4", f"author token manifest line {line_no} ignored: {stripped[:40]}...")
-    return mapping
-
-
 def _resolve_author_pr_tokens() -> dict[str, str]:
-    """Parse BOT4_AUTHOR_GITHUB_TOKENS: "gitcode_login:token" pairs.
+    """Parse BOT4_AUTHOR_GITHUB_TOKENS into per-member author identities.
 
     Forms::
 
         BOT4_AUTHOR_GITHUB_TOKENS=alice:file:/secrets/pr-authors/alice bob:ghp_xxx
-        # Whole multi-line manifest (one name:token per line, '#' comments):
+        # Whole multi-line manifest (one name:token[@github-user] per line):
         BOT4_AUTHOR_GITHUB_TOKENS=file:/secrets/pr-authors/tokens.txt
+
+    Returns a raw ``dict[str, AuthorIdentity]`` (typed as ``dict[str, str]``
+    alias until the processor migrates fully; see ``author_identity``).
     """
-    raw = os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", "").strip()
-    if not raw:
-        return {}
-    if raw.startswith("file:"):
-        return _parse_author_token_manifest(raw[len("file:") :])
-    mapping: dict[str, str] = {}
-    _parse_author_token_pairs(raw, mapping)
-    return mapping
+    return dict(
+        parse_author_tokens(
+            os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", "").strip(), log_prefix="bot4"
+        )
+    )
 
 
 def _resolve_webhook_secret() -> str:

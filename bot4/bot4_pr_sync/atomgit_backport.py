@@ -34,6 +34,13 @@ from typing import Optional
 
 import httpx
 
+from bot4_pr_sync.author_identity import (
+    AuthorIdentity,
+    parse_author_token_line,
+    parse_author_token_manifest,
+    parse_author_tokens,
+    resolve_fork_repo,
+)
 from bot4_pr_sync.github_client import GitHubSyncClient
 from bot4_pr_sync.github_fork_repo import ensure_github_fork_repo
 from shared.logging.console import log
@@ -176,74 +183,19 @@ class AtomGitClient:
         return AtomGitMr.from_api(raw, f"{owner}/{repo}")
 
 
-def _parse_author_token_pairs(raw: str, mapping: dict[str, str]) -> None:
-    """Merge "login:token" pairs (space/comma/semicolon separated) into mapping."""
-    for chunk in (raw or "").replace(",", " ").replace(";", " ").split():
-        login, sep, value = chunk.partition(":")
-        if not sep or not login or not value:
-            continue
-        if value.startswith("file:"):
-            try:
-                value = Path(value[len("file:"):]).read_text(encoding="utf-8").strip()
-            except OSError as exc:
-                log("backport", f"author token file read failed {login}: {exc}")
-                continue
-        if value:
-            mapping[login.strip().lower()] = value.strip()
+def _parse_author_token_line(line: str, mapping: dict[str, AuthorIdentity]) -> bool:
+    """Deprecated shim: use ``author_identity.parse_author_token_line``."""
+    return parse_author_token_line(line, mapping, log_prefix="backport")
 
 
-def _parse_author_token_line(line: str, mapping: dict[str, str]) -> bool:
-    """Parse one manifest line; True when a mapping entry was produced.
-
-    Falls back to whole-line "login : value" parsing when space-splitting
-    yields no valid pair (e.g. ``lisi : ghp_xxx`` with padded colons).
-    """
-    before = dict(mapping)
-    _parse_author_token_pairs(line, mapping)
-    if mapping != before:
-        return True
-    login, sep, value = line.partition(":")
-    if not sep or not login.strip() or not value.strip():
-        return False
-    value = value.strip()
-    if value.startswith("file:"):
-        try:
-            value = Path(value[len("file:"):]).read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            log("backport", f"author token file read failed {login.strip()}: {exc}")
-            return False
-    if not value:
-        return False
-    mapping[login.strip().lower()] = value.strip()
-    return True
+def _parse_author_token_manifest(path: str) -> dict[str, AuthorIdentity]:
+    """Deprecated shim: use ``author_identity.parse_author_token_manifest``."""
+    return parse_author_token_manifest(path, log_prefix="backport")
 
 
-def _parse_author_token_manifest(path: str) -> dict[str, str]:
-    """Parse a multi-line token manifest: one "name:token" per line.
-
-    Blank lines and lines starting with ``#`` are skipped.
-    """
-    mapping: dict[str, str] = {}
-    text = Path(path).read_text(encoding="utf-8")
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not _parse_author_token_line(stripped, mapping):
-            log("backport", f"author token manifest line {line_no} ignored: {stripped[:40]}...")
-    return mapping
-
-
-def _parse_author_tokens(raw: str) -> dict[str, str]:
-    """Parse 'login:token' pairs, or a whole manifest via a leading 'file:'."""
-    raw = (raw or "").strip()
-    if not raw:
-        return {}
-    if raw.startswith("file:"):
-        return _parse_author_token_manifest(raw[len("file:"):])
-    mapping: dict[str, str] = {}
-    _parse_author_token_pairs(raw, mapping)
-    return mapping
+def _parse_author_tokens(raw: str) -> dict[str, AuthorIdentity]:
+    """Deprecated shim: use ``author_identity.parse_author_tokens``."""
+    return parse_author_tokens(raw, log_prefix="backport")
 
 
 def _author_create_retryable(exc: httpx.HTTPStatusError) -> bool:
@@ -276,41 +228,73 @@ def _backport_one(
     workdir: _GitWorkdir,
     mr: AtomGitMr,
     dry_run: bool,
-    author_tokens: dict[str, str] | None = None,
+    author_tokens: dict[str, AuthorIdentity] | None = None,
 ) -> BackportOutcome:
     outcome = BackportOutcome(mr=mr.number, status="error")
     if not mr.head_sha:
         outcome.status = "skipped"
         outcome.detail = "no head sha"
         return outcome
+    identity = (author_tokens or {}).get(mr.author_login)
     if dry_run:
         outcome.status = "skipped"
         outcome.detail = (
             f"dry-run: would push {mr.head_sha[:7]} ({mr.source_branch}) "
             f"-> sync/pr-{mr.number}, base={mr.target_branch}"
+            + (f" as author={mr.author_login}" if identity else "")
             + (
-                f" as author={mr.author_login}"
-                if (author_tokens or {}).get(mr.author_login)
+                f" via member fork={resolve_fork_repo(identity, github_upstream)}"
+                if identity and resolve_fork_repo(identity, github_upstream)
                 else ""
             )
         )
         return outcome
 
     # PR create identity: the MR author's own PAT when mapped (PR author field
-    # shows the real contributor); the bot PAT otherwise. Fork pushes always
-    # use the bot PAT.
-    author_token = (author_tokens or {}).get(mr.author_login, "")
+    # shows the real contributor); the bot PAT otherwise. When the identity
+    # declares a member fork (bare GitHub username allowed; fork name defaults
+    # to the upstream repo name), push there: a member cannot see the bot's
+    # fork, so creating the PR from it would 422 "must be a collaborator".
     author_client: GitHubSyncClient | None = (
-        GitHubSyncClient(author_token, timeout=60.0) if author_token else None
+        GitHubSyncClient(identity.token, timeout=60.0) if identity else None
     )
     client = GitHubSyncClient(fork_pat, timeout=60.0)
     try:
-        ensure_github_fork_repo(
-            client, upstream_repo=github_upstream, fork_repo=github_fork
-        )
+        pr_client = author_client or client
+        push_fork_repo = github_fork
+        if identity:
+            member_fork = resolve_fork_repo(identity, github_upstream)
+            if member_fork:
+                push_fork_repo = member_fork
+                fork_owner, fork_name = GitHubSyncClient.split_repo(push_fork_repo)
+                member_fork_url = (
+                    f"https://x-access-token:{identity.token}@github.com/"
+                    f"{fork_owner}/{fork_name}.git"
+                )
+                member_workdir = _GitWorkdir(
+                    path=workdir.path / f"fork-{mr.author_login}",
+                    atomgit_url=workdir.atomgit_url,
+                    fork_url=member_fork_url,
+                )
+                ensure_github_fork_repo(
+                    author_client,
+                    upstream_repo=github_upstream,
+                    fork_repo=push_fork_repo,
+                )
+            else:
+                ensure_github_fork_repo(
+                    client, upstream_repo=github_upstream, fork_repo=push_fork_repo
+                )
+                member_workdir = workdir
+        else:
+            ensure_github_fork_repo(
+                client, upstream_repo=github_upstream, fork_repo=push_fork_repo
+            )
+            member_workdir = workdir
+
         branch = f"sync/pr-{mr.number}"
-        workdir.push_mr_head(mr, branch)
-        fork_owner, _ = GitHubSyncClient.split_repo(github_fork)
+        member_workdir.push_mr_head(mr, branch)
+        fork_owner, _ = GitHubSyncClient.split_repo(push_fork_repo)
         head = f"{fork_owner}:{branch}"
 
         existing = client.find_pull_request_by_head(github_upstream, head)
@@ -330,7 +314,7 @@ def _backport_one(
             f"<!-- /atomgit-backport-meta -->\n"
         )
         try:
-            github_pr = (author_client or client).create_pull_request(
+            github_pr = pr_client.create_pull_request(
                 github_upstream,
                 title=mr.title or f"Backport AtomGit MR !{mr.number}",
                 body=body,
@@ -344,6 +328,9 @@ def _backport_one(
                     f"MR !{mr.number}: author token create failed "
                     f"({mr.author_login}); falling back to bot identity",
                 )
+                # The member fork is still a valid head (public forks are
+                # visible to any authenticated user), so only the identity
+                # changes here.
                 github_pr = client.create_pull_request(
                     github_upstream,
                     title=mr.title or f"Backport AtomGit MR !{mr.number}",
@@ -359,6 +346,7 @@ def _backport_one(
         outcome.detail = (
             f"github PR #{github_pr} from {mr.head_sha[:7]}"
             + (f" as author={mr.author_login}" if author_client is not None else "")
+            + (f" fork={push_fork_repo}" if push_fork_repo != github_fork else "")
         )
         return outcome
     finally:
