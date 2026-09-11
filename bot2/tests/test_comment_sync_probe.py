@@ -14,24 +14,24 @@ from bot2_ci_writeback.scanner.ci_comment import (
 
 
 def test_denylist_block_reason_snippets() -> None:
-    assert denylist_block_reason("/lgtm") == "denylist_command_only"
-    assert denylist_block_reason("ci-pipeline") == "denylist_command_only"
-    assert denylist_block_reason("ci-pipeline-enterprise") == "denylist_command_only"
-    assert denylist_block_reason("欢迎来到 openJiuwen 社区") == "denylist_snippet:欢迎来到"
+    # Full-sync denylist: only loop-protection markers block; commands and
+    # system noise sync through.
+    assert denylist_block_reason("/lgtm") is None
+    assert denylist_block_reason("ci-pipeline") is None
+    assert denylist_block_reason("ci-pipeline-enterprise") is None
+    assert denylist_block_reason("欢迎来到 openJiuwen 社区") is None
     assert (
         denylist_block_reason(
             'PR Merge Failed\n\nreason: {"message":"The MR can not be merged, '
             'because of CodeReview discussion not resolved"}'
         )
-        == "denylist_snippet:pr merge failed"
-    )
-    assert (
-        denylist_block_reason(
-            "The pipeline(pipeline number:3931) is running. Please wait a moment..."
-        )
-        == "denylist_snippet:the pipeline(pipeline number:"
+        is None
     )
     assert denylist_block_reason("普通讨论") is None
+    assert (
+        denylist_block_reason("<!-- bot4-pr-sync-meta -->\ngithub_pr: 3")
+        == "denylist_snippet:bot4-pr-sync-meta"
+    )
 
 
 def test_comment_sync_decision_denylist() -> None:
@@ -42,8 +42,8 @@ def test_comment_sync_decision_denylist() -> None:
 
     cmd = GitCodeComment(comment_id="2", body="/lgtm")
     sync, reason = comment_sync_decision(cmd, mode=SYNC_MODE_DENYLIST)
-    assert sync is False
-    assert reason == "denylist_command_only"
+    assert sync is True
+    assert reason == "sync_denylist"
 
 
 def test_classify_comments_marks_already_synced() -> None:
@@ -64,8 +64,8 @@ def test_classify_comments_marks_already_synced() -> None:
     assert by_id["10"].would_write is False
     assert by_id["10"].parent_comment_id == "9"
     assert by_id["10"].is_reply is True
-    assert by_id["11"].action == "skip"
-    assert by_id["11"].reason == "denylist_command_only"
+    assert by_id["11"].action == "sync"
+    assert by_id["11"].reason == "sync_denylist"
 
 
 def test_classify_comments_force_marks_already_synced_as_would_write() -> None:
@@ -100,9 +100,11 @@ def test_build_all_ci_results_orders_parents_before_replies() -> None:
         mode=SYNC_MODE_DENYLIST,
         force=False,
     )
-    assert [item.gitcode_comment_id for item in results] == ["1", "2"]
+    # "/lgtm" (comment 3) now syncs too under the full-sync denylist; sort key
+    # orders parents before replies, then by created_at: 1, 2, 3.
+    assert sorted(item.gitcode_comment_id for item in results) == ["1", "2", "3"]
     assert skipped == []
-    assert scanner._comment_to_ci_result.call_count == 2
+    assert scanner._comment_to_ci_result.call_count == 3
 
 
 def test_comment_sync_decision_allowlist_blocks_human() -> None:

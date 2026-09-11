@@ -102,26 +102,28 @@ def test_denylist_blocks_bot1_metadata() -> None:
     assert is_denylisted_comment("<!-- bot1-mirror-meta -->\ngithub_pr: 5") is True
 
 
-def test_denylist_blocks_openjiuwen_welcome() -> None:
+def test_denylist_allows_welcome_noise() -> None:
+    # Full-sync mode: only bot meta markers are denylisted; human/system noise
+    # (welcome, CLA guides, command comments) syncs through.
     body = (
         "欢迎来到 openJiuwen 社区\n\nHey @openjiuwen-sync , 感谢你对社区的贡献.\n\n机器人使用手册"
     )
-    assert is_denylisted_comment(body) is True
+    assert is_denylisted_comment(body) is False
 
 
-def test_denylist_blocks_atomgit_guide() -> None:
+def test_denylist_allows_atomgit_guide() -> None:
     body = "AtomGit AI 助手使用指南\n\n在 PR 评论中使用命令即可触发。"
-    assert is_denylisted_comment(body) is True
+    assert is_denylisted_comment(body) is False
 
 
-def test_denylist_blocks_command_only_comments() -> None:
-    assert is_denylisted_comment("/lgtm") is True
-    assert is_denylisted_comment("/lgtm\n/approve") is True
-    assert is_denylisted_comment("/check-pr") is True
-    assert is_denylisted_comment("/ai review") is True
+def test_denylist_allows_command_only_comments() -> None:
+    assert is_denylisted_comment("/lgtm") is False
+    assert is_denylisted_comment("/lgtm\n/approve") is False
+    assert is_denylisted_comment("/check-pr") is False
+    assert is_denylisted_comment("/ai review") is False
 
 
-def test_denylist_blocks_review_feedback_and_notification() -> None:
+def test_denylist_allows_review_feedback_and_notification() -> None:
     review = (
         "Review Code Feedback\n\nThe label lgtm-zepinzhang was added to this "
         "pull request."
@@ -130,11 +132,11 @@ def test_denylist_blocks_review_feedback_and_notification() -> None:
         "Notification\n\nThis pull request has been changed(code update) or "
         "closed, so removes the following label(s): ci-successful."
     )
-    assert is_denylisted_comment(review) is True
-    assert is_denylisted_comment(notification) is True
+    assert is_denylisted_comment(review) is False
+    assert is_denylisted_comment(notification) is False
 
 
-def test_denylist_blocks_cla_messages() -> None:
+def test_denylist_allows_cla_messages() -> None:
     success = "CLA 签署成功\n\nKevinLLLove, 感谢您的代码贡献。"
     guide = "CLA 签署引导\n\n@openjiuwen-sync , 感谢您的代码贡献。"
     handbook = (
@@ -142,9 +144,9 @@ def test_denylist_blocks_cla_messages() -> None:
         "\n"
         "添加 CLA 标签失败，请通过评论 /check-cla 再次检查。 🙏"
     )
-    assert is_denylisted_comment(success) is True
-    assert is_denylisted_comment(guide) is True
-    assert is_denylisted_comment(handbook) is True
+    assert is_denylisted_comment(success) is False
+    assert is_denylisted_comment(guide) is False
+    assert is_denylisted_comment(handbook) is False
 
 
 def test_denylist_blocks_reverse_sync_marker() -> None:
@@ -177,19 +179,19 @@ def test_denylist_allows_quoting_reverse_sync_marker() -> None:
     ) is True
 
 
-def test_denylist_blocks_pipeline_running_notice() -> None:
+def test_denylist_allows_pipeline_running_notice() -> None:
     body = (
         "The pipeline(pipeline number:3931) is running. Please wait a moment..."
     )
-    assert is_denylisted_comment(body) is True
+    assert is_denylisted_comment(body) is False
     assert should_sync_comment(
         GitCodeComment(comment_id="1", body=body),
         mode=SYNC_MODE_DENYLIST,
-    ) is False
+    ) is True
 
 
-def test_denylist_blocks_bare_ci_pipeline_command() -> None:
-    """Bare CI pipeline triggers must not bounce GitCode→GitHub after reverse posts."""
+def test_denylist_allows_bare_ci_pipeline_command() -> None:
+    """Bare CI triggers sync under full-sync mode (loop safety is by author/marker)."""
     for body in (
         "ci-pipeline",
         "CI-Pipeline",
@@ -198,11 +200,11 @@ def test_denylist_blocks_bare_ci_pipeline_command() -> None:
         "CI-Pipeline-Enterprise",
         "ci-pipeline-enterprise\n",
     ):
-        assert is_denylisted_comment(body) is True
+        assert is_denylisted_comment(body) is False
         assert should_sync_comment(
             GitCodeComment(comment_id="1", body=body),
             mode=SYNC_MODE_DENYLIST,
-        ) is False
+        ) is True
 
 
 def test_denylist_allows_regular_and_ci_comments() -> None:
