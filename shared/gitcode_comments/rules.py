@@ -66,13 +66,21 @@ _SUCCESS_RE = re.compile(r"(?:&#9989;|✅)\s*SUCCESS", re.IGNORECASE)
 _FAILED_RE = re.compile(r"(?:&#10060;|❌)\s*(?:FAILED|NOT_FOUND)", re.IGNORECASE)
 
 DENYLIST_SNIPPETS = (
-    # Loop protection only: bot-managed meta markers must never mirror, or the
-    # synced comment re-triggers the sync pipeline on the other platform.
     "bot1-mirror-meta",
     "bot4-pr-sync-meta",
     "bot2-ci-writeback",
     "bot2-github-comment-sync",
     "github pr mirror for codearts ci",
+    "欢迎来到",
+    "atomgit ai 助手",
+    "review code feedback",
+    "removes the following label",
+    "cla 签署成功",
+    "cla 签署引导",
+    "cla 签署指导手册",
+    "添加 cla 标签失败",
+    "pr merge failed",
+    "the pipeline(pipeline number:",
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -170,6 +178,8 @@ def denylist_block_reason(body: str) -> Optional[str]:
     for snippet in DENYLIST_SNIPPETS:
         if snippet in raw_lowered or snippet in stripped_lowered:
             return f"denylist_snippet:{snippet}"
+    if is_command_only_comment(text):
+        return "denylist_command_only"
     return None
 
 
