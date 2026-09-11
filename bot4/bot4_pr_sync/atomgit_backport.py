@@ -117,6 +117,12 @@ class _GitWorkdir:
         )
         if result.returncode != 0:
             stderr = (result.stderr or result.stdout or "").strip()
+            if "鉴权失败" in stderr or "Authentication failed" in stderr:
+                stderr += (
+                    " (the PAT in the author-token manifest has no push access to "
+                    f"{self.fork_url}; check that the token is not expired, belongs "
+                    "to the fork owner, and has Contents: read/write on it)"
+                )
             raise RuntimeError(f"git {' '.join(args)} failed: {stderr}")
         return (result.stdout or "").strip()
 
