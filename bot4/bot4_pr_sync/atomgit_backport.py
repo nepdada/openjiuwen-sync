@@ -378,6 +378,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--mr", type=int, nargs="*", default=[], help="Specific MR numbers")
+    parser.add_argument(
+        "--skip-mr",
+        type=int,
+        nargs="*",
+        default=[],
+        help="Skip these MR numbers (e.g. authors without a token mapping)",
+    )
     parser.add_argument("--all-open", action="store_true", help="Backport all open MRs")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--dry-run", action="store_true")
@@ -396,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     author_tokens = _parse_author_tokens(
         args.author_tokens or os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", "")
     )
+    skip_mrs = set(args.skip_mr)
 
     owner, repo = args.atomgit_repo.split("/", 1)
     atomgit = AtomGitClient(token)
@@ -410,6 +418,15 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         atomgit.close()
 
+    skipped_by_flag = [mr for mr in mrs if mr.number in skip_mrs]
+    if skipped_by_flag:
+        mrs = [mr for mr in mrs if mr.number not in skip_mrs]
+        log(
+            "backport",
+            "skipped by --skip-mr: "
+            + ", ".join(f"!{mr.number} (author={mr.author_login or 'unknown'})" for mr in skipped_by_flag),
+        )
+
     print(
         json.dumps(
             {
@@ -417,8 +434,8 @@ def main(argv: list[str] | None = None) -> int:
                 "github_upstream": args.github_upstream,
                 "github_fork": args.github_fork,
                 "mrs": [m.number for m in mrs],
+                "skip_mr": sorted(skip_mrs),
                 "dry_run": args.dry_run,
-                "workers": args.workers,
             },
             indent=2,
         )
