@@ -149,6 +149,36 @@ def _issue_author_login(raw_issue: dict[str, Any]) -> str:
     return login.strip().lower()
 
 
+def _find_existing_by_title(
+    client: GitHubIssuesClient, github_repo: str, title: str, author_login: str
+) -> int:
+    """Search recent issues (and PRs filtered out) for an exact title match.
+
+    Used as a race guard: the startup meta scan can miss issues created by a
+    previous run (they drift past page 1 as new issues/PRs arrive). Issues
+    carry the source_url in the meta block, so an exact-title hit by the same
+    author is treated as already migrated. Returns the GitHub issue number or 0.
+    """
+    try:
+        batch = client.list_issues(
+            github_repo, state="all", per_page=100, max_pages=3
+        )
+    except httpx.HTTPStatusError:
+        return 0
+    wanted = title.strip().casefold()
+    for raw in batch:
+        if raw.get("pull_request") is not None:
+            continue  # /issues also returns PRs; never treat a PR as the issue
+        if str(raw.get("title") or "").strip().casefold() != wanted:
+            continue
+        user = raw.get("user") or {}
+        owner = str(user.get("login") or "").strip().lower()
+        if author_login and owner and owner != author_login:
+            continue  # same title by a different account is not our duplicate
+        return int(raw.get("number") or 0)
+    return 0
+
+
 def _backfill_issue(
     *,
     gitcode: GitCodeIssuesClient,
@@ -204,6 +234,17 @@ def _backfill_issue(
     issue_state = "closed" if str(raw_issue.get("state") or "") == "closed" else "open"
 
     known = existing.get(number)
+    if known is None:
+        # Race guard: the startup scan may be stale (earlier runs' issues drift
+        # past page 1, pages may have been skipped on transient errors).
+        # Re-check just this issue before creating, by title match on the
+        # author's own recent issues.
+        title_hit = _find_existing_by_title(
+            issue_client, github_repo, title, author_login
+        )
+        if title_hit:
+            existing[number] = title_hit
+            known = title_hit
     if known:
         outcome.status = "skipped_existing"
         outcome.github_issue = known
