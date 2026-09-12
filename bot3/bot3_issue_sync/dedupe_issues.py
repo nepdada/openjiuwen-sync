@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from bot4_pr_sync.author_identity import parse_author_tokens
 from shared.logging.console import log
 
 
@@ -111,7 +112,17 @@ def _group_duplicates(issues: list[dict], *, require_author: bool) -> list[DupGr
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--github-repo", required=True, help="e.g. mindspore-ai/hyper-parallel")
-    parser.add_argument("--github-token", default="", help="or env GITHUB_ISSUES_TOKEN / GITHUB_TOKEN")
+    parser.add_argument("--github-token", default="", help="Shared token fallback (or env GITHUB_ISSUES_TOKEN / GITHUB_TOKEN)")
+    parser.add_argument(
+        "--author-tokens",
+        default="",
+        help=(
+            "Per-member GitHub PATs as 'login:token' pairs (or 'file:' manifest, "
+            "same format as Bot4). Each duplicate is closed with ITS AUTHOR's "
+            "token when mapped; --github-token is only a fallback. "
+            "Falls back to env BOT4_AUTHOR_GITHUB_TOKENS."
+        ),
+    )
     parser.add_argument(
         "--close",
         action="store_true",
@@ -136,12 +147,38 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    token = args.github_token or os.getenv("GITHUB_ISSUES_TOKEN", "") or os.getenv("GITHUB_TOKEN", "")
-    if not token:
+    shared_token = (
+        args.github_token
+        or os.getenv("GITHUB_ISSUES_TOKEN", "")
+        or os.getenv("GITHUB_TOKEN", "")
+    )
+    if not shared_token:
         print("GITHUB_ISSUES_TOKEN (or --github-token) is required", file=sys.stderr)
         return 2
 
-    client = GitHubRaw(token)
+    # Close identity: use the duplicate author's own token when mapped (same
+    # txt as Bot4/backfill) so no suspended-bot credentials are ever used.
+    author_identities = parse_author_tokens(
+        args.author_tokens or os.getenv("BOT4_AUTHOR_GITHUB_TOKENS", ""),
+        log_prefix="dedupe",
+    )
+    member_tokens = {login: idn.token for login, idn in author_identities.items()}
+    member_clients: dict[str, GitHubRaw] = {}
+
+    def client_for(author: str) -> GitHubRaw:
+        login = (author or "").strip().lower()
+        token = member_tokens.get(login)
+        if token:
+            cached = member_clients.get(login)
+            if cached is None:
+                cached = GitHubRaw(token)
+                member_clients[login] = cached
+                log("dedupe", f"closing as author={login} (per-member token)")
+            return cached
+        return shared_client
+
+    shared_client = GitHubRaw(shared_token)
+    client = GitHubRaw(shared_token)  # listing uses the shared token (read-only)
     try:
         issues = client.list_issues(args.github_repo)
         log("dedupe", f"scanned {len(issues)} issues (PRs excluded)")
@@ -151,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         report = []
-        to_close: list[tuple[int, int]] = []  # (duplicate_number, keep_number)
+        to_close: list[tuple[int, str, int]] = []  # (duplicate_number, author, keep_number)
         for group in groups:
             keep = group.keep()
             dups = [i for i in group.issues if i.get("number") != keep.get("number")]
@@ -167,7 +204,9 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
             for d in dups:
-                to_close.append((int(d.get("number") or 0), int(keep.get("number") or 0)))
+                to_close.append(
+                    (int(d.get("number") or 0), group.author, int(keep.get("number") or 0))
+                )
 
         print(json.dumps({"mode": "close" if args.close else "dry-run", "groups": report}, indent=2, ensure_ascii=False))
 
@@ -175,18 +214,31 @@ def main(argv: list[str] | None = None) -> int:
             log("dedupe", f"dry-run: {len(to_close)} duplicates would be closed; pass --close to apply")
             return 0
 
-        for number, keep_number in to_close:
+        for number, author, keep_number in to_close:
+            closer = client_for(author)
             try:
-                client.close_issue(args.github_repo, number, args.label)
+                closer.close_issue(args.github_repo, number, args.label)
                 log("dedupe", f"closed #{number} (kept #{keep_number})")
             except httpx.HTTPStatusError as exc:
-                log("dedupe", f"close failed #{number}: {exc.response.status_code} (kept #{keep_number})")
+                detail = ""
+                try:
+                    detail = str(exc.response.json().get("message", ""))
+                except ValueError:
+                    pass
+                log(
+                    "dedupe",
+                    f"close failed #{number} as {author or 'unknown'}: "
+                    f"{exc.response.status_code} {detail} (kept #{keep_number})",
+                )
             if args.request_interval > 0:
                 time.sleep(args.request_interval)
         log("dedupe", f"done: closed {len(to_close)} duplicates")
         return 0
     finally:
         client.close()
+        shared_client.close()
+        for cached in member_clients.values():
+            cached.close()
 
 
 if __name__ == "__main__":
