@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Close duplicate GitHub issues created by repeated backfill runs.
+
+Detects duplicates by exact title (+ author) among non-PR issues and closes
+all but the "best" copy of each group. Keep rule, in order:
+  1. the issue with the most comments (has the conversation history)
+  2. failing that, the oldest issue
+The duplicates get closed and labelled ``backfill-duplicate``; their meta
+mapping stays intact (the kept copy still carries gitcode_issue).
+
+Every action is gated: run with --dry-run first (default), then pass --close.
+
+Usage:
+    python -m bot3_issue_sync.dedupe_issues \
+        --github-repo mindspore-ai/hyper-parallel \
+        --github-token "$GITHUB_ISSUES_TOKEN" \
+        --dry-run
+    python -m bot3_issue_sync.dedupe_issues ... --close --request-interval 1.0
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+import httpx
+
+from shared.logging.console import log
+
+
+class GitHubRaw:
+    """Minimal GitHub issues client for the cleanup (listing + close + label)."""
+
+    def __init__(self, token: str, *, timeout: float = 60.0) -> None:
+        self._http = httpx.Client(
+            base_url="https://api.github.com",
+            timeout=timeout,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2026-03-10",
+            },
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def list_issues(self, repo: str, *, max_pages: int = 100) -> list[dict]:
+        """List all non-PR issues, all states, newest first."""
+        owner, name = repo.split("/", 1)
+        results: list[dict] = []
+        for page in range(1, max_pages + 1):
+            response = self._http.get(
+                f"/repos/{owner}/{name}/issues",
+                params={
+                    "state": "all",
+                    "per_page": "100",
+                    "page": str(page),
+                },
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            results.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                break
+        return [item for item in results if item.get("pull_request") is None]
+
+    def close_issue(self, repo: str, number: int, label: str) -> None:
+        owner, name = repo.split("/", 1)
+        label_response = self._http.post(
+            f"/repos/{owner}/{name}/issues/{int(number)}/labels",
+            json={"labels": [label]},
+        )
+        label_response.raise_for_status()
+        response = self._http.patch(
+            f"/repos/{owner}/{name}/issues/{int(number)}",
+            json={"state": "closed", "state_reason": "not_planned"},
+        )
+        response.raise_for_status()
+
+
+@dataclass
+class DupGroup:
+    title: str
+    author: str
+    issues: list[dict] = field(default_factory=list)
+
+    def keep(self) -> dict:
+        return max(self.issues, key=lambda i: (int(i.get("comments") or 0), -int(i.get("number") or 0)))
+
+
+def _group_duplicates(issues: list[dict], *, require_author: bool) -> list[DupGroup]:
+    groups: dict[tuple[str, str], DupGroup] = {}
+    for raw in issues:
+        title = str(raw.get("title") or "").strip().casefold()
+        if not title:
+            continue
+        author = str((raw.get("user") or {}).get("login") or "").strip().lower()
+        key = (title, author if require_author else "")
+        groups.setdefault(key, DupGroup(title=title, author=author)).issues.append(raw)
+    return [g for g in groups.values() if len(g.issues) > 1]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--github-repo", required=True, help="e.g. mindspore-ai/hyper-parallel")
+    parser.add_argument("--github-token", default="", help="or env GITHUB_ISSUES_TOKEN / GITHUB_TOKEN")
+    parser.add_argument(
+        "--close",
+        action="store_true",
+        help="Actually close duplicates (default is a dry-run report only)",
+    )
+    parser.add_argument(
+        "--same-author",
+        action="store_true",
+        default=True,
+        help="Only group issues by the same author (default; different authors are distinct)",
+    )
+    parser.add_argument(
+        "--label",
+        default="backfill-duplicate",
+        help="Label applied to closed duplicates (default backfill-duplicate)",
+    )
+    parser.add_argument(
+        "--request-interval",
+        type=float,
+        default=1.0,
+        help="Seconds between write calls (default 1.0)",
+    )
+    args = parser.parse_args(argv)
+
+    token = args.github_token or os.getenv("GITHUB_ISSUES_TOKEN", "") or os.getenv("GITHUB_TOKEN", "")
+    if not token:
+        print("GITHUB_ISSUES_TOKEN (or --github-token) is required", file=sys.stderr)
+        return 2
+
+    client = GitHubRaw(token)
+    try:
+        issues = client.list_issues(args.github_repo)
+        log("dedupe", f"scanned {len(issues)} issues (PRs excluded)")
+        groups = _group_duplicates(issues, require_author=args.same_author)
+        if not groups:
+            print(json.dumps({"duplicates": []}, indent=2))
+            return 0
+
+        report = []
+        to_close: list[tuple[int, int]] = []  # (duplicate_number, keep_number)
+        for group in groups:
+            keep = group.keep()
+            dups = [i for i in group.issues if i.get("number") != keep.get("number")]
+            report.append(
+                {
+                    "title": group.title[:80],
+                    "author": group.author,
+                    "keep": {"number": keep.get("number"), "comments": keep.get("comments")},
+                    "duplicates": [
+                        {"number": d.get("number"), "comments": d.get("comments")}
+                        for d in dups
+                    ],
+                }
+            )
+            for d in dups:
+                to_close.append((int(d.get("number") or 0), int(keep.get("number") or 0)))
+
+        print(json.dumps({"mode": "close" if args.close else "dry-run", "groups": report}, indent=2, ensure_ascii=False))
+
+        if not args.close:
+            log("dedupe", f"dry-run: {len(to_close)} duplicates would be closed; pass --close to apply")
+            return 0
+
+        for number, keep_number in to_close:
+            try:
+                client.close_issue(args.github_repo, number, args.label)
+                log("dedupe", f"closed #{number} (kept #{keep_number})")
+            except httpx.HTTPStatusError as exc:
+                log("dedupe", f"close failed #{number}: {exc.response.status_code} (kept #{keep_number})")
+            if args.request_interval > 0:
+                time.sleep(args.request_interval)
+        log("dedupe", f"done: closed {len(to_close)} duplicates")
+        return 0
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
