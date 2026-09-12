@@ -78,14 +78,27 @@ def _meta_block(repo_full: str, issue_number: int, web_url: str) -> str:
 def _find_existing_by_meta(
     github: GitHubIssuesClient, github_repo: str, gitcode_repo_full: str
 ) -> dict[int, int]:
-    """Map gitcode issue number -> github issue number from meta blocks."""
+    """Map gitcode issue number -> github issue number from meta blocks.
+
+    Page failures (rate limit, transient 403) are logged and skipped so the
+    backfill keeps going with a partial mapping; unmapped issues simply get
+    re-created, and --resume can reconcile later.
+    """
     mapping: dict[int, int] = {}
     per_page = 100
     max_pages = 100  # GitHub caps at 10000 issues via page param; plenty for backfill
     for page in range(1, max_pages + 1):
-        batch = github.list_issues(
-            github_repo, state="all", per_page=per_page, max_pages=1, page=page
-        )
+        try:
+            batch = github.list_issues(
+                github_repo, state="all", per_page=per_page, max_pages=1, page=page
+            )
+        except httpx.HTTPStatusError as exc:
+            log(
+                "backfill",
+                f"scan page {page} failed ({exc.response.status_code} {exc.response.reason_phrase}); "
+                "continuing with partial mapping",
+            )
+            break
         if not batch:
             break
         for raw in batch:
