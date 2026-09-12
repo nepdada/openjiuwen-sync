@@ -164,6 +164,7 @@ def _backfill_issue(
     client_cache: dict[str, GitHubIssuesClient] | None = None,
     member_transport: httpx.BaseTransport | None = None,
     request_interval: float = 0.0,
+    authors_only: bool = False,
 ) -> IssueOutcome:
     number = int(raw_issue.get("number") or 0)
     outcome = IssueOutcome(gitcode_issue=number, status="error")
@@ -173,6 +174,12 @@ def _backfill_issue(
 
     author_login = _issue_author_login(raw_issue)
     identity = (author_identities or {}).get(author_login)
+    if identity is None and authors_only:
+        # Only create issues for members with a token mapping; never touch the
+        # shared (suspended) bot account.
+        outcome.status = "skipped"
+        outcome.detail = f"author={author_login or 'unknown'} not in token mapping (--authors-only)"
+        return outcome
     # PR-like authorship: when the GitCode issue author has a GitHub token in
     # the mapping, create the GitHub issue as that member; the shared token
     # covers everyone else.
@@ -287,6 +294,15 @@ def main(argv: list[str] | None = None) -> int:
             "Falls back to env BOT4_AUTHOR_GITHUB_TOKENS."
         ),
     )
+    parser.add_argument(
+        "--authors-only",
+        action="store_true",
+        help=(
+            "Only sync issues whose GitCode author has a token in the mapping; "
+            "skip everyone else (the shared GitHub token is never used for "
+            "creates). Ideal while the bot account is suspended."
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=0, help="Max issues to process (0 = all)")
     parser.add_argument(
@@ -338,6 +354,17 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(existing) and sorted(existing)[0]}..{sorted(existing)[-1]}" if existing else
             f"scanned github issues: 0 already migrated",
         )
+        if args.authors_only:
+            eligible = [
+                r for r in raw_issues
+                if (author_identities or {}).get(_issue_author_login(r)) is not None
+            ]
+            log(
+                "backfill",
+                f"--authors-only: {len(eligible)}/{len(raw_issues)} issues "
+                f"have a mapped author and will be processed",
+            )
+            raw_issues = eligible
         print(
             json.dumps(
                 {
@@ -347,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                     "issues": [int(r.get("number") or 0) for r in raw_issues],
                     "already_migrated": sorted(existing),
                     "author_token_logins": sorted(author_identities),
+                    "authors_only": args.authors_only,
                     "dry_run": args.dry_run,
                 },
                 indent=2,
@@ -377,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
                     author_identities=author_identities,
                     client_cache=client_cache,
                     request_interval=args.request_interval,
+                    authors_only=args.authors_only,
                 )
             except Exception as exc:  # noqa: BLE001 - batch resilience
                 outcome = IssueOutcome(
