@@ -81,10 +81,10 @@ def _find_existing_by_meta(
     """Map gitcode issue number -> github issue number from meta blocks."""
     mapping: dict[int, int] = {}
     per_page = 100
-    page = 1
-    while True:
+    max_pages = 100  # GitHub caps at 10000 issues via page param; plenty for backfill
+    for page in range(1, max_pages + 1):
         batch = github.list_issues(
-            github_repo, state="all", per_page=per_page, max_pages=1
+            github_repo, state="all", per_page=per_page, max_pages=1, page=page
         )
         if not batch:
             break
@@ -99,7 +99,6 @@ def _find_existing_by_meta(
                 mapping[int(issue_match.group(1))] = int(raw.get("number") or 0)
         if len(batch) < per_page:
             break
-        page += 1
     return mapping
 
 
@@ -290,6 +289,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.gitcode_repo, state=args.state, per_page=100, max_pages=100
             )
         existing = _find_existing_by_meta(github, args.github_repo, args.gitcode_repo)
+        log(
+            "backfill",
+            f"scanned github issues: {len(existing)} already migrated, "
+            f"{len(existing) and sorted(existing)[0]}..{sorted(existing)[-1]}" if existing else
+            f"scanned github issues: 0 already migrated",
+        )
         print(
             json.dumps(
                 {
@@ -308,7 +313,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         outcomes: list[IssueOutcome] = []
-        for raw in raw_issues:
+        for index, raw in enumerate(raw_issues, start=1):
+            if index == 1 or index % 20 == 0:
+                log(
+                    "backfill",
+                    f"progress {index}/{len(raw_issues)} "
+                    f"(gitcode issue #{raw.get('number')})",
+                )
             try:
                 outcome = _backfill_issue(
                     gitcode=gitcode,

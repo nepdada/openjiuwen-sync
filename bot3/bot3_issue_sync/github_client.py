@@ -193,12 +193,15 @@ class GitHubIssuesClient:
         state: str = "all",
         per_page: int = 100,
         max_pages: int = 5,
+        page: int = 1,
     ) -> list[dict[str, Any]]:
+        """List issues/PRs starting at ``page`` (1-based)."""
         return self._list(
             f"/repos/{self._repo_path(repo)}/issues",
             params={"state": state},
             per_page=per_page,
             max_pages=max_pages,
+            start_page=page,
         )
 
     def list_issue_comments(
@@ -222,14 +225,18 @@ class GitHubIssuesClient:
         params: dict[str, str] | None = None,
         per_page: int,
         max_pages: int,
+        start_page: int = 1,
     ) -> list[dict[str, Any]]:
         if not 1 <= per_page <= 100:
             raise ValueError("per_page must be between 1 and 100")
         if max_pages < 1:
             raise ValueError("max_pages must be >= 1")
+        if start_page < 1:
+            raise ValueError("start_page must be >= 1")
 
         results: list[dict[str, Any]] = []
-        for page in range(1, max_pages + 1):
+        for offset in range(max_pages):
+            page = start_page + offset
             page_params = {**(params or {}), "per_page": str(per_page), "page": str(page)}
             batch = self._request("GET", path, params=page_params)
             if not isinstance(batch, list) or not batch:
