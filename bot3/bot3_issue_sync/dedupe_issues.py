@@ -52,7 +52,11 @@ class GitHubRaw:
         self._http.close()
 
     def list_issues(self, repo: str, *, max_pages: int = 100) -> list[dict]:
-        """List all non-PR issues, all states, newest first."""
+        """List all non-PR issues, all states, newest first.
+
+        A 403 mid-scan (rate limit / revoked shared token) ends the scan and
+        returns what was collected so far — enough for a partial dedupe pass.
+        """
         owner, name = repo.split("/", 1)
         results: list[dict] = []
         for page in range(1, max_pages + 1):
@@ -64,6 +68,13 @@ class GitHubRaw:
                     "page": str(page),
                 },
             )
+            if response.status_code == 403:
+                log(
+                    "dedupe",
+                    f"scan stopped at page {page} (403; shared token rate-limited "
+                    f"or unauthorized): partial scan with {len(results)} issues",
+                )
+                break
             response.raise_for_status()
             batch = response.json()
             if not isinstance(batch, list) or not batch:
@@ -178,9 +189,20 @@ def main(argv: list[str] | None = None) -> int:
         return shared_client
 
     shared_client = GitHubRaw(shared_token)
-    client = GitHubRaw(shared_token)  # listing uses the shared token (read-only)
+    client = GitHubRaw(shared_token)  # listing prefers the shared token (read-only)
     try:
         issues = client.list_issues(args.github_repo)
+        if not issues and member_tokens:
+            # Shared token may be rate-limited/suspended (403 from page 1);
+            # retry the scan with the first member token so --close still works.
+            fallback_login = sorted(member_tokens)[0]
+            log(
+                "dedupe",
+                f"shared token scan empty; retrying scan as author={fallback_login} "
+                "(per-member token)",
+            )
+            client = member_clients.setdefault(fallback_login, GitHubRaw(member_tokens[fallback_login]))
+            issues = client.list_issues(args.github_repo)
         log("dedupe", f"scanned {len(issues)} issues (PRs excluded)")
         groups = _group_duplicates(issues, require_author=args.same_author)
         if not groups:
