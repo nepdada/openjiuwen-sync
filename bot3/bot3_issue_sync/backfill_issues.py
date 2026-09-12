@@ -63,6 +63,22 @@ class IssueOutcome:
     detail: str = ""
 
 
+_throttle_state = {"last": 0.0}
+
+
+def _throttle(interval: float) -> None:
+    """Sleep so consecutive GitHub writes are at least ``interval`` apart."""
+    if interval <= 0:
+        return
+    import time
+
+    now = time.monotonic()
+    wait = interval - (now - _throttle_state["last"])
+    if wait > 0:
+        time.sleep(wait)
+    _throttle_state["last"] = time.monotonic()
+
+
 def _meta_block(repo_full: str, issue_number: int, web_url: str) -> str:
     return (
         f"{META_BEGIN}\n"
@@ -147,6 +163,7 @@ def _backfill_issue(
     author_identities: dict[str, AuthorIdentity] | None = None,
     client_cache: dict[str, GitHubIssuesClient] | None = None,
     member_transport: httpx.BaseTransport | None = None,
+    request_interval: float = 0.0,
 ) -> IssueOutcome:
     number = int(raw_issue.get("number") or 0)
     outcome = IssueOutcome(gitcode_issue=number, status="error")
@@ -197,6 +214,7 @@ def _backfill_issue(
             f"{_meta_block(gitcode_repo_full, number, web_url)}\n"
         )
         created = issue_client.create_issue(github_repo, title, create_body)
+        _throttle(request_interval)
         gh_number = int(created.get("number") or 0)
         outcome.status = "created"
         outcome.github_issue = gh_number
@@ -206,6 +224,7 @@ def _backfill_issue(
         )
         if issue_state == "closed":
             issue_client.update_issue(github_repo, gh_number, state="closed")
+            _throttle(request_interval)
         existing[number] = gh_number
     else:
         gh_number = known
@@ -224,6 +243,7 @@ def _backfill_issue(
             if body_text in existing_bodies:
                 continue
             github.create_issue_comment(github_repo, gh_number, body_text)
+            _throttle(request_interval)
             count += 1
         outcome.comments_added = count
 
@@ -269,6 +289,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=0, help="Max issues to process (0 = all)")
+    parser.add_argument(
+        "--request-interval",
+        type=float,
+        default=1.0,
+        help=(
+            "Minimum seconds between GitHub write calls (issue create/close, "
+            "comment post) to stay clear of rate/abuse limits. Default 1.0; "
+            "0 disables throttling."
+        ),
+    )
     args = parser.parse_args(argv)
 
     gc_token = args.gitcode_token or os.getenv("GITCODE_TOKEN", "")
@@ -346,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
                     resume=args.resume,
                     author_identities=author_identities,
                     client_cache=client_cache,
+                    request_interval=args.request_interval,
                 )
             except Exception as exc:  # noqa: BLE001 - batch resilience
                 outcome = IssueOutcome(
