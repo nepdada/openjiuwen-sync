@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -278,18 +279,42 @@ def _backfill_issue(
                 and issue_client is not github
                 and exc.response.status_code == 403
             ):
+                reason = ""
+                try:
+                    reason = str(exc.response.json().get("message", ""))[:150]
+                except ValueError:
+                    pass
                 # Member token rejected (suspended account, missing upstream
                 # repo grant, or rate-limited): fall back to the shared token
                 # for THIS issue so the batch keeps moving.
                 log(
                     "backfill",
                     f"author token create failed #{number} as {author_login}: "
-                    f"403; falling back to shared token",
+                    f"403 {reason}; falling back to shared token",
                 )
                 created = github.create_issue(github_repo, title, create_body)
-                outcome.detail = f"author-token 403 fallback; "
+                outcome.detail = "author-token 403 fallback; "
             else:
-                raise
+                # Secondary rate limit / abuse detection: GitHub returns 403
+                # with a Retry-After hint. Wait it out and retry once before
+                # giving up on this issue.
+                retry_after = exc.response.headers.get("Retry-After")
+                if retry_after and exc.response.status_code == 403:
+                    try:
+                        wait = min(float(retry_after) + 1.0, 120.0)
+                    except ValueError:
+                        wait = 30.0
+                    log(
+                        "backfill",
+                        f"secondary rate limit on create #{number}; "
+                        f"waiting {wait:.0f}s (Retry-After) then retrying once",
+                    )
+                    time.sleep(wait)
+                    created = issue_client.create_issue(
+                        github_repo, title, create_body
+                    )
+                else:
+                    raise
         _throttle(request_interval)
         gh_number = int(created.get("number") or 0)
         outcome.status = "created"
@@ -487,6 +512,19 @@ def main(argv: list[str] | None = None) -> int:
                     client_cache=client_cache,
                     request_interval=args.request_interval,
                     authors_only=args.authors_only,
+                )
+            except httpx.HTTPStatusError as exc:
+                body = ""
+                try:
+                    body = str(exc.response.json().get("message", ""))[:200]
+                except ValueError:
+                    body = (exc.response.text or "")[:200]
+                outcome = IssueOutcome(
+                    gitcode_issue=int(raw.get("number") or 0),
+                    status="error",
+                    detail=(
+                        f"{exc.response.status_code} {exc.response.reason_phrase}: {body}"
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 - batch resilience
                 outcome = IssueOutcome(
