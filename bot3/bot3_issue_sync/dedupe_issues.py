@@ -33,6 +33,47 @@ import httpx
 from bot4_pr_sync.author_identity import parse_author_tokens
 from shared.logging.console import log
 
+# Flaky-network tolerance: DNS failures (gaierror), connect/read timeouts and
+# connection resets are retried with backoff before giving up on a request.
+_TRANSIENT_NETWORK_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+    httpx.WriteTimeout,
+    httpx.PoolTimeout,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+)
+
+
+def _request_with_retry(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    attempts: int = 4,
+    base_delay: float = 2.0,
+    **kwargs,
+) -> httpx.Response:
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return client.request(method, url, **kwargs)
+        except _TRANSIENT_NETWORK_ERRORS as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                break
+            delay = base_delay * (2 ** (attempt - 1))
+            log(
+                "dedupe",
+                f"network error ({type(exc).__name__}), retry {attempt}/{attempts - 1} "
+                f"in {delay:.0f}s: {str(exc)[:120]}",
+            )
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
 
 class GitHubRaw:
     """Minimal GitHub issues client for the cleanup (listing + close + label)."""
@@ -56,18 +97,30 @@ class GitHubRaw:
 
         A 403 mid-scan (rate limit / revoked shared token) ends the scan and
         returns what was collected so far — enough for a partial dedupe pass.
+        Network errors are retried; if a page still fails it is skipped so
+        the scan continues with the next page.
         """
         owner, name = repo.split("/", 1)
         results: list[dict] = []
         for page in range(1, max_pages + 1):
-            response = self._http.get(
-                f"/repos/{owner}/{name}/issues",
-                params={
-                    "state": "all",
-                    "per_page": "100",
-                    "page": str(page),
-                },
-            )
+            try:
+                response = _request_with_retry(
+                    self._http,
+                    "GET",
+                    f"/repos/{owner}/{name}/issues",
+                    params={
+                        "state": "all",
+                        "per_page": "100",
+                        "page": str(page),
+                    },
+                )
+            except _TRANSIENT_NETWORK_ERRORS as exc:
+                log(
+                    "dedupe",
+                    f"scan page {page} unreachable after retries "
+                    f"({type(exc).__name__}); skipping to next page",
+                )
+                continue
             if response.status_code == 403:
                 log(
                     "dedupe",
@@ -86,12 +139,16 @@ class GitHubRaw:
 
     def close_issue(self, repo: str, number: int, label: str) -> None:
         owner, name = repo.split("/", 1)
-        label_response = self._http.post(
+        label_response = _request_with_retry(
+            self._http,
+            "POST",
             f"/repos/{owner}/{name}/issues/{int(number)}/labels",
             json={"labels": [label]},
         )
         label_response.raise_for_status()
-        response = self._http.patch(
+        response = _request_with_retry(
+            self._http,
+            "PATCH",
             f"/repos/{owner}/{name}/issues/{int(number)}",
             json={"state": "closed", "state_reason": "not_planned"},
         )
@@ -240,12 +297,14 @@ def main(argv: list[str] | None = None) -> int:
             log("dedupe", f"dry-run: {len(to_close)} duplicates would be closed; pass --close to apply")
             return 0
 
+        failed = 0
         for number, author, keep_number in to_close:
             closer = client_for(author)
             try:
                 closer.close_issue(args.github_repo, number, args.label)
                 log("dedupe", f"closed #{number} (kept #{keep_number})")
             except httpx.HTTPStatusError as exc:
+                failed += 1
                 detail = ""
                 try:
                     detail = str(exc.response.json().get("message", ""))
@@ -256,9 +315,20 @@ def main(argv: list[str] | None = None) -> int:
                     f"close failed #{number} as {author or 'unknown'}: "
                     f"{exc.response.status_code} {detail} (kept #{keep_number})",
                 )
+            except _TRANSIENT_NETWORK_ERRORS as exc:
+                failed += 1
+                log(
+                    "dedupe",
+                    f"close failed #{number} (network, {type(exc).__name__}); "
+                    "moving on to next issue",
+                )
             if args.request_interval > 0:
                 time.sleep(args.request_interval)
-        log("dedupe", f"done: closed {len(to_close)} duplicates")
+        log(
+            "dedupe",
+            f"done: {len(to_close) - failed}/{len(to_close)} closed, "
+            f"{failed} failed (rerun to retry failures)",
+        )
         return 0
     finally:
         client.close()
