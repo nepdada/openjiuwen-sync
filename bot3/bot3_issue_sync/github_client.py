@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import httpx
 
+from shared.logging.console import log
 from shared.retry import is_transient_github_error, retry_call
 
 TokenProvider = Callable[[], str]
@@ -254,10 +255,19 @@ class GitHubIssuesClient:
             response.raise_for_status()
             return response.json()
 
+        def on_retry(attempt: int, exc: BaseException) -> None:
+            log(
+                "github",
+                f"{method} {path} transient error (attempt {attempt}/"
+                f"{self._retry_attempts}): {type(exc).__name__}: "
+                f"{str(exc)[:120]}",
+            )
+
         return retry_call(
             send,
             max_attempts=self._retry_attempts,
             should_retry=is_transient_github_error,
+            on_retry=on_retry,
         )
 
     def _inject_auth(self, request: httpx.Request) -> None:

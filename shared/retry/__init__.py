@@ -20,8 +20,13 @@ def retry_call(
     max_delay: float = 30.0,
     retry_on: tuple[type[BaseException], ...] = (Exception,),
     should_retry: Callable[[BaseException], bool] | None = None,
+    on_retry: Callable[[int, BaseException], None] | None = None,
 ) -> T:
-    """Call ``fn`` up to ``max_attempts`` times with exponential backoff."""
+    """Call ``fn`` up to ``max_attempts`` times with exponential backoff.
+
+    ``on_retry(attempt, exc)`` fires before each backoff sleep so callers can
+    log transient failures.
+    """
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1")
 
@@ -38,6 +43,11 @@ def retry_call(
             last_exc = exc
             if attempt >= max_attempts:
                 break
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, exc)
+                except Exception:  # noqa: BLE001 - logging must never break retry
+                    pass
             delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
             time.sleep(delay)
 

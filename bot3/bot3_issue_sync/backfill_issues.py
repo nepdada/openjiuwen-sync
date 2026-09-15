@@ -115,6 +115,15 @@ def _find_existing_by_meta(
                 "continuing with partial mapping",
             )
             break
+        except httpx.RequestError as exc:
+            # DNS/connect failures already retried inside the client; after
+            # retries are exhausted skip this page and try the next one.
+            log(
+                "backfill",
+                f"scan page {page} unreachable ({type(exc).__name__}); "
+                "skipping to next page",
+            )
+            continue
         if not batch:
             break
         for raw in batch:
