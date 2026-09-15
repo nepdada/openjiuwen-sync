@@ -111,6 +111,10 @@ class DupGroup:
 def _group_duplicates(issues: list[dict], *, require_author: bool) -> list[DupGroup]:
     groups: dict[tuple[str, str], DupGroup] = {}
     for raw in issues:
+        # Already-closed issues need no action (they were handled in a
+        # previous run, or closed manually) — never re-close them.
+        if str(raw.get("state") or "") == "closed":
+            continue
         title = str(raw.get("title") or "").strip().casefold()
         if not title:
             continue
