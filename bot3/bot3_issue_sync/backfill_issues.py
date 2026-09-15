@@ -270,17 +270,48 @@ def _backfill_issue(
             f"{body}\n\n"
             f"{_meta_block(gitcode_repo_full, number, web_url)}\n"
         )
-        created = issue_client.create_issue(github_repo, title, create_body)
+        try:
+            created = issue_client.create_issue(github_repo, title, create_body)
+        except httpx.HTTPStatusError as exc:
+            if (
+                identity is not None
+                and issue_client is not github
+                and exc.response.status_code == 403
+            ):
+                # Member token rejected (suspended account, missing upstream
+                # repo grant, or rate-limited): fall back to the shared token
+                # for THIS issue so the batch keeps moving.
+                log(
+                    "backfill",
+                    f"author token create failed #{number} as {author_login}: "
+                    f"403; falling back to shared token",
+                )
+                created = github.create_issue(github_repo, title, create_body)
+                outcome.detail = f"author-token 403 fallback; "
+            else:
+                raise
         _throttle(request_interval)
         gh_number = int(created.get("number") or 0)
         outcome.status = "created"
         outcome.github_issue = gh_number
         outcome.detail = (
-            f"created from {web_url}"
+            outcome.detail
+            + f"created from {web_url}"
             + (f" as author={author_login}" if identity is not None else "")
         )
         if issue_state == "closed":
-            issue_client.update_issue(github_repo, gh_number, state="closed")
+            try:
+                issue_client.update_issue(github_repo, gh_number, state="closed")
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 403 and issue_client is not github:
+                    log(
+                        "backfill",
+                        f"author token close failed #{gh_number} as {author_login}: "
+                        f"403; falling back to shared token",
+                    )
+                    github.update_issue(github_repo, gh_number, state="closed")
+                else:
+                    raise
             _throttle(request_interval)
         existing[number] = gh_number
     else:
