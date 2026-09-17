@@ -8,6 +8,7 @@ from pathlib import Path
 
 from bot0_gitcode_sync.webhook import parse_webhook_request
 from shared.logging.console import log
+from shared.retry import retry_call
 
 
 def _handler_factory(config, store=None):
@@ -156,6 +157,88 @@ def cmd_state_canonicalize(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_branch(args: argparse.Namespace) -> int:
+    """One-shot branch alignment GitCode -> GitHub (e.g. triggered by a GitHub
+    ``pull_request.closed`` webhook so merged PRs reach GitCode immediately).
+
+    Runs with the same lost-merge protection as the webhook path
+    (``_preserve_unmerged_github_commits``), and requires no state store.
+    """
+    from bot0_gitcode_sync.config import load_config
+    from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
+    from bot0_gitcode_sync.github_auth import resolve_github_token
+    from bot0_gitcode_sync.repo_queue import run_repo_merge
+
+    config = load_config()
+    target = config.mirror_map.resolve_github_repo(args.github_repo)
+    if target is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"github repo {args.github_repo} not in BOT_MIRROR_MAP",
+                },
+                indent=2,
+            )
+        )
+        return 2
+
+    workdir = config.git_workdir / f"{target.gitcode_owner}__{target.gitcode_repo}".replace(
+        "/", "_"
+    )
+    syncer = GitCodeToGitHubSync(
+        workdir=workdir,
+        github_remote_url=config.github_remote_url(
+            args.github_repo, token=resolve_github_token(config)
+        ),
+        gitcode_remote_url=config.gitcode_remote_url(target),
+        command_timeout_seconds=config.git_command_timeout_seconds,
+    )
+
+    def _push() -> str:
+        return syncer.sync_branch(args.branch, force_push=config.force_push)
+
+    try:
+        sha = run_repo_merge(
+            f"{target.gitcode_owner}/{target.gitcode_repo}",
+            lambda: retry_call(
+                _push,
+                max_attempts=config.push_retry_attempts,
+                retry_on=(GitSyncError,),
+            ),
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "action": "sync_branch",
+                    "github_repo": args.github_repo,
+                    "gitcode_repo": target.full_name,
+                    "branch": args.branch,
+                    "sha": sha,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except GitSyncError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "action": "sync_branch",
+                    "github_repo": args.github_repo,
+                    "gitcode_repo": target.full_name,
+                    "branch": args.branch,
+                    "error": str(exc)[:500],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Bot 0: GitCode merge → GitHub sync")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -184,6 +267,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Report only, do not write state",
     )
     canonicalize.set_defaults(func=cmd_state_canonicalize)
+
+    sync_branch = sub.add_parser(
+        "sync-branch",
+        help="One-shot branch alignment GitCode -> GitHub (GitHub merged-PR trigger)",
+    )
+    sync_branch.add_argument("--github-repo", required=True, help="e.g. mindspore-ai/hyper-parallel")
+    sync_branch.add_argument("--branch", default="master", help="Branch to align (default master)")
+    sync_branch.set_defaults(func=cmd_sync_branch)
 
     args = parser.parse_args(argv)
     return args.func(args)
