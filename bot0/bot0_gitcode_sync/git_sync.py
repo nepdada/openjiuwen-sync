@@ -131,6 +131,10 @@ class GitCodeToGitHubSync:
         try:
             self._run(
                 [
+                    "-c",
+                    "user.name=bot0-sync",
+                    "-c",
+                    "user.email=bot0-sync@openjiuwen.local",
                     "merge",
                     "--no-ff",
                     "-m",
@@ -142,7 +146,12 @@ class GitCodeToGitHubSync:
             # Conflicts (both sides touched the same file) cannot be resolved
             # automatically: abort the merge and hard-fail the sync instead of
             # silently erasing the GitHub-only commits.
-            self._run(["merge", "--abort"])
+            try:
+                self._run(["merge", "--abort"])
+            except GitSyncError:
+                # No merge in progress (e.g. the failure was pre-merge, like a
+                # missing committer identity) — nothing to abort.
+                pass
             raise GitSyncError(
                 f"preserve-merge on {branch} conflicted; alignment aborted so no "
                 f"GitHub-only commits are lost: {exc}"
