@@ -96,11 +96,82 @@ class GitCodeToGitHubSync:
         if self._is_shallow():
             self._run(["fetch", "--unshallow", "gitcode"])
 
+    def _preserve_unmerged_github_commits(self, branch: str) -> bool:
+        """Merge GitHub-only commits into the GitCode lineage before reset-align.
+
+        Scenario: a PR merged on GitHub (but never on GitCode) puts merge
+        commits on ``github/{branch}`` that ``gitcode/{branch}`` never saw.
+        A hard reset to the GitCode tip would erase those merges from the
+        branch history. To prevent that, if ``github/{branch}`` has commits
+        that are NOT reachable from ``gitcode/{branch}``, merge the GitHub
+        tip into the GitCode tip (no-ff) so both lineages are preserved,
+        then push the preservation merge to BOTH remotes (pushing only to
+        GitHub would leave GitCode behind and re-trigger a merge on every
+        future sync).
+
+        Returns True when a preservation merge commit was created.
+        """
+        github_sha = self._run(["rev-parse", f"refs/remotes/github/{branch}"])
+        gitcode_sha = self._run(["rev-parse", f"refs/remotes/gitcode/{branch}"])
+        if github_sha == gitcode_sha:
+            return False
+        # Is the GitHub tip already contained in the GitCode lineage?
+        # merge-base github gitcode == github tip  -> nothing would be lost.
+        merge_base = self._run(["merge-base", github_sha, gitcode_sha])
+        if merge_base == github_sha:
+            return False
+        # GitHub has commits GitCode lacks. Preserve them via a merge commit.
+        log(
+            "bot0",
+            f"preserving GitHub-only commits on {branch}: "
+            f"github={github_sha[:7]} not contained in gitcode={gitcode_sha[:7]}; "
+            "merging before alignment",
+        )
+        self._run(["checkout", "-B", branch, gitcode_sha])
+        try:
+            self._run(
+                [
+                    "merge",
+                    "--no-ff",
+                    "-m",
+                    f"Preserve GitHub-only history before GitCode alignment ({github_sha[:7]})",
+                    github_sha,
+                ]
+            )
+        except GitSyncError as exc:
+            # Conflicts (both sides touched the same file) cannot be resolved
+            # automatically: abort the merge and hard-fail the sync instead of
+            # silently erasing the GitHub-only commits.
+            self._run(["merge", "--abort"])
+            raise GitSyncError(
+                f"preserve-merge on {branch} conflicted; alignment aborted so no "
+                f"GitHub-only commits are lost: {exc}"
+            ) from exc
+        preserved_sha = normalize_sha(self._run(["rev-parse", "HEAD"]))
+        # Push the preservation merge back to GitCode too, so both lineages
+        # contain it and future syncs see identical tips (idempotent).
+        self._run(["push", "gitcode", f"{preserved_sha}:refs/heads/{branch}", "--force"])
+        log(
+            "bot0",
+            f"preservation merge {preserved_sha[:7]} pushed back to gitcode:{branch}",
+        )
+        return True
+
     def sync_branch(self, branch: str, *, force_push: bool) -> str:
         """Fetch ``branch`` from GitCode and push it to GitHub."""
         self.ensure_repo()
         self._ensure_not_shallow()
         self._run(["fetch", "gitcode", branch])
+        self._run(["fetch", "github", branch])
+        if self._preserve_unmerged_github_commits(branch):
+            # HEAD now holds gitcode tip + merged GitHub-only history.
+            push_args = ["push", "github", "HEAD:refs/heads/" + branch]
+            if force_push:
+                push_args.insert(1, "--force")
+            self._run(push_args)
+            sha = normalize_sha(self._run(["rev-parse", "HEAD"]))
+            log("bot0", f"synced gitcode:{branch} + preserved github history -> github:{branch} ({sha[:7]})")
+            return sha
         self._run(["checkout", "-B", branch])
         self._run(["reset", "--hard", f"gitcode/{branch}"])
         push_args = ["push", "github", branch]
