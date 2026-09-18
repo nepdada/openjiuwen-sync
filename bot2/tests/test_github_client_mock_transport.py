@@ -213,7 +213,7 @@ def test_labels_and_check_run() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path.endswith("/labels"):
             return httpx.Response(
-                200, json=[{"name": "ci-running"}, {"name": ""}]
+                200, json=[{"name": "ci-pipeline-running"}, {"name": ""}]
             )
         if request.method == "DELETE" and "/labels/" in request.url.path:
             if request.url.path.endswith("/missing"):
@@ -227,9 +227,9 @@ def test_labels_and_check_run() -> None:
 
     with _client(handler) as client:
         assert client.add_labels("acme/demo", 1, []) == []
-        assert client.add_labels("acme/demo", 1, ["ci-running"]) == ["ci-running"]
+        assert client.add_labels("acme/demo", 1, ["ci-pipeline-running"]) == ["ci-pipeline-running"]
         client.remove_label("acme/demo", 1, "")
-        client.remove_label("acme/demo", 1, "ci-failed")
+        client.remove_label("acme/demo", 1, "ci-pipeline-failed")
         client.remove_label("acme/demo", 1, "missing")
         assert (
             client.create_check_run(

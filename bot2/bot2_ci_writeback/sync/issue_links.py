@@ -81,7 +81,7 @@ def format_github_forward_comment(
     if stale:
         lines.append(
             "_Stale: GitHub PR head has moved on; "
-            "preserving this CI result without changing `ci-running`._"
+            "preserving this CI result without changing `ci-pipeline-running`._"
         )
     lines.append("")
     lines.append(rewritten)

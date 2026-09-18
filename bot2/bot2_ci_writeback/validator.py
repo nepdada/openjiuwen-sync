@@ -64,7 +64,7 @@ class HeadShaValidator:
                 "bot2",
                 f"stale result {github_repo}#{github_pr} "
                 f"mirror={mirror_sha[:7]} github={current[:7]} — "
-                f"will write back without changing ci-running",
+                f"will write back without changing ci-pipeline-running",
             )
         return ValidationResult(
             github_repo=github_repo,

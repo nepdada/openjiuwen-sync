@@ -52,15 +52,15 @@ def test_mirror_filter_labels_and_probable() -> None:
     assert labels_from_pull(
         {
             "labels": [
-                "ci-running",
-                {"name": "ci-failed"},
+                "ci-pipeline-running",
+                {"name": "ci-pipeline-failed"},
                 {"title": "x"},
                 SimpleNamespace(name="y"),
                 12,
             ]
         }
-    ) == ["ci-running", "ci-failed", "x", "y"]
-    assert has_ci_signal(["ci-running"])
+    ) == ["ci-pipeline-running", "ci-pipeline-failed", "x", "y"]
+    assert has_ci_signal(["ci-pipeline-running"])
     assert not has_ci_signal(["other"])
     assert is_probable_bot1_mirror(
         {"title": "[mirror] x", "source_branch": "github-pr-1", "body": ""}

@@ -86,5 +86,5 @@ def test_format_writeback_comment_includes_head_sha() -> None:
 def test_format_writeback_comment_marks_stale() -> None:
     body = format_writeback_comment(head_sha="abc123", body="ci output", stale=True)
     assert "head_sha: `abc123`" in body
-    assert "ci-running" in body
+    assert "ci-pipeline-running" in body
     assert "ci output" in body

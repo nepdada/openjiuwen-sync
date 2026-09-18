@@ -26,7 +26,7 @@ def test_is_probable_bot1_mirror() -> None:
 
 
 def test_has_ci_signal() -> None:
-    assert has_ci_signal(["stat/needs-squash", "ci-successful"]) is True
+    assert has_ci_signal(["stat/needs-squash", "ci-pipeline-passed"]) is True
     assert has_ci_signal(["openJiuwen-cla/no"]) is False
 
 
@@ -120,7 +120,7 @@ github_repo: org/repo
 head_sha: abc
 base_branch: main
 <!-- /bot1-mirror-meta -->""",
-        "labels": [{"name": "ci-successful"}],
+        "labels": [{"name": "ci-pipeline-passed"}],
     }
     client.pulls.list_labels.return_value = []
     client.request.return_value = []
@@ -139,19 +139,19 @@ def test_list_labels_prefers_list_labels_api_over_stale_pull_embed() -> None:
     client.pulls.list_labels.return_value = [
         {"name": "stat/needs-squash"},
         {"name": "openJiuwen-cla/yes"},
-        {"name": "ci-running"},
+        {"name": "ci-pipeline-running"},
     ]
     pull = {
         "labels": [
             {"name": "stat/needs-squash"},
             {"name": "openJiuwen-cla/yes"},
-            {"name": "ci-successful"},
+            {"name": "ci-pipeline-passed"},
         ]
     }
     scanner = GitCodeScanner(client, target)
     names = scanner._list_labels(75, pull=pull, fetch_remote=True)  # noqa: SLF001
-    assert "ci-running" in names
-    assert "ci-successful" not in names
+    assert "ci-pipeline-running" in names
+    assert "ci-pipeline-passed" not in names
     client.pulls.list_labels.assert_called_once()
 
 

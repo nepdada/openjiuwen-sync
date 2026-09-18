@@ -128,7 +128,7 @@ def test_denylist_blocks_review_feedback_and_notification() -> None:
     )
     notification = (
         "Notification\n\nThis pull request has been changed(code update) or "
-        "closed, so removes the following label(s): ci-successful."
+        "closed, so removes the following label(s): ci-pipeline-passed."
     )
     assert is_denylisted_comment(review) is True
     assert is_denylisted_comment(notification) is True

@@ -21,7 +21,7 @@ def test_flips_cla_no_to_yes() -> None:
     client = MagicMock()
     client.pulls.get.return_value = {
         "body": META_BODY,
-        "labels": [{"name": GITCODE_CLA_NO_LABEL}, {"name": "ci-running"}],
+        "labels": [{"name": GITCODE_CLA_NO_LABEL}, {"name": "ci-pipeline-running"}],
     }
     svc = GitCodeClaLabelService(client, MirrorTarget("openJiuwen", "test-sync"))
 

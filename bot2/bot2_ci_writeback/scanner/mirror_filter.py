@@ -7,7 +7,9 @@ from shared.bot4_pr_sync import BOT4_META_START
 
 MIRROR_BRANCH_PREFIX = "github-pr-"
 MIRROR_TITLE_PREFIX = "[mirror]"
-CI_SIGNAL_LABELS = frozenset({"ci-running", "ci-successful", "ci-failed"})
+CI_SIGNAL_LABELS = frozenset(
+    {"ci-pipeline-running", "ci-pipeline-passed", "ci-pipeline-failed"}
+)
 
 
 def is_bot1_mirror_branch(branch_name: str) -> bool:

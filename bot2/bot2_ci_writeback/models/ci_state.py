@@ -10,9 +10,9 @@ from bot2_ci_writeback.metadata import MirrorMetadata
 
 
 class CIStatus(str, Enum):
-    RUNNING = "ci-running"
-    SUCCESSFUL = "ci-successful"
-    FAILED = "ci-failed"
+    RUNNING = "ci-pipeline-running"
+    SUCCESSFUL = "ci-pipeline-passed"
+    FAILED = "ci-pipeline-failed"
     UNKNOWN = "unknown"
 
     @property

@@ -158,7 +158,7 @@ def test_run_for_github_pr_processes_only_matching_snapshot(tmp_path: Path) -> N
         ),
         gitcode_owner="openJiuwen",
         gitcode_repo="test-sync",
-        labels=["ci-successful"],
+        labels=["ci-pipeline-passed"],
         ci_results=[],
         github_pr_open=True,
     )

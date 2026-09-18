@@ -480,7 +480,7 @@ def test_deferred_cleanup_marks_cleaned_when_branch_delete_forbidden(tmp_path) -
 
 
 def test_process_snapshot_syncs_running_label_even_with_synced_ci_comments(tmp_path) -> None:
-    """GitCode ci-running must reach GitHub even when CI comments are already synced."""
+    """GitCode ci-pipeline-running must reach GitHub even when CI comments are already synced."""
     config = _config(tmp_path)
     store = StateStore(config.state_file)
     sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
@@ -488,18 +488,18 @@ def test_process_snapshot_syncs_running_label_even_with_synced_ci_comments(tmp_p
 
     snapshot = _snapshot(CIStatus.RUNNING, comment_id="99")
     # Labels say running; comment may still carry an older status in fixtures.
-    snapshot.labels = ["ci-running", "stat/needs-squash"]
+    snapshot.labels = ["ci-pipeline-running", "stat/needs-squash"]
     snapshot.ci_results[0] = replace(
         snapshot.ci_results[0],
         status=CIStatus.RUNNING,
-        labels=("ci-running",),
+        labels=("ci-pipeline-running",),
     )
     snapshot.ci_result = snapshot.ci_results[0]
 
     github = MagicMock()
     github.current_head_sha.return_value = snapshot.metadata.head_sha
     github.is_pr_open.return_value = True
-    github.add_labels.return_value = ["ci-running"]
+    github.add_labels.return_value = ["ci-pipeline-running"]
 
     with CIResultProcessor(config, store, github_client=github) as processor:
         outcomes = processor.process_snapshot(snapshot)
@@ -511,22 +511,22 @@ def test_process_snapshot_syncs_running_label_even_with_synced_ci_comments(tmp_p
     removed = [c.args[2] for c in github.remove_label.call_args_list]
     assert CIStatus.SUCCESSFUL.value in removed
     assert CIStatus.FAILED.value in removed
-    assert store.get_last_synced_labels(sync_key) == ("ci-running",)
+    assert store.get_last_synced_labels(sync_key) == ("ci-pipeline-running",)
 
 
 def test_terminal_writeback_not_undone_by_stale_running_labels(tmp_path) -> None:
-    """Same-pass stale ci-running must not flip GitHub back after ci-failed writeback."""
+    """Same-pass stale ci-pipeline-running must not flip GitHub back after ci-pipeline-failed writeback."""
     config = _config(tmp_path)
     store = StateStore(config.state_file)
     sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
 
     snapshot = _snapshot(CIStatus.FAILED, comment_id="101")
     # Scan-time labels still show running (stale), but the CI HTML is FAILED.
-    snapshot.labels = ["ci-running", "stat/needs-squash"]
+    snapshot.labels = ["ci-pipeline-running", "stat/needs-squash"]
     snapshot.ci_results[0] = replace(
         snapshot.ci_results[0],
         status=CIStatus.FAILED,
-        labels=("ci-failed",),
+        labels=("ci-pipeline-failed",),
         comment_body=FIXTURE.read_text(encoding="utf-8"),
     )
     snapshot.ci_result = snapshot.ci_results[0]
@@ -534,63 +534,63 @@ def test_terminal_writeback_not_undone_by_stale_running_labels(tmp_path) -> None
     github = MagicMock()
     github.current_head_sha.return_value = snapshot.metadata.head_sha
     github.is_pr_open.return_value = True
-    github.add_labels.return_value = ["ci-failed"]
+    github.add_labels.return_value = ["ci-pipeline-failed"]
     github.create_pr_comment.return_value = 555
 
     with CIResultProcessor(config, store, github_client=github) as processor:
         outcomes = processor.process_snapshot(snapshot)
 
-    assert any(o.writeback_ok and o.ci_status == "ci-failed" for o in outcomes)
-    assert all(o.reason != "label_sync" or o.ci_status != "ci-running" for o in outcomes)
-    # Final GitHub label ops must not re-add ci-running after terminal writeback.
+    assert any(o.writeback_ok and o.ci_status == "ci-pipeline-failed" for o in outcomes)
+    assert all(o.reason != "label_sync" or o.ci_status != "ci-pipeline-running" for o in outcomes)
+    # Final GitHub label ops must not re-add ci-pipeline-running after terminal writeback.
     added = []
     for call in github.add_labels.call_args_list:
         added.extend(call.args[2] if len(call.args) > 2 else call.kwargs.get("labels") or [])
-    assert "ci-running" not in added
-    assert store.get_last_synced_labels(sync_key) == ("ci-failed",)
+    assert "ci-pipeline-running" not in added
+    assert store.get_last_synced_labels(sync_key) == ("ci-pipeline-failed",)
 
 
 def test_running_after_terminal_requires_fresh_gitcode_labels(tmp_path) -> None:
-    """Do not regress last_synced ci-failed → ci-running on a stale snapshot."""
+    """Do not regress last_synced ci-pipeline-failed → ci-pipeline-running on a stale snapshot."""
     config = _config(tmp_path)
     store = StateStore(config.state_file)
     sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
-    store.mark_labels_synced(sync_key, ("ci-failed",))
+    store.mark_labels_synced(sync_key, ("ci-pipeline-failed",))
     store.mark_comment_synced(sync_key, "99")
 
     snapshot = _snapshot(CIStatus.RUNNING, comment_id="99")
-    snapshot.labels = ["ci-running"]
+    snapshot.labels = ["ci-pipeline-running"]
     snapshot.ci_results = []
     snapshot.ci_result = None
 
     github = MagicMock()
     github.current_head_sha.return_value = snapshot.metadata.head_sha
     github.is_pr_open.return_value = True
-    github.add_labels.return_value = ["ci-running"]
+    github.add_labels.return_value = ["ci-pipeline-running"]
 
     with CIResultProcessor(config, store, github_client=github) as processor:
         # Stale snapshot said running, but a fresh read still shows failed.
         with patch.object(
             processor,
             "_fresh_gitcode_ci_labels",
-            return_value=["ci-failed"],
+            return_value=["ci-pipeline-failed"],
         ):
             processor.process_snapshot(snapshot)
 
-    assert store.get_last_synced_labels(sync_key) == ("ci-failed",)
+    assert store.get_last_synced_labels(sync_key) == ("ci-pipeline-failed",)
     for call in github.add_labels.call_args_list:
         labels = call.args[2] if len(call.args) > 2 else call.kwargs.get("labels") or []
-        assert "ci-running" not in labels
+        assert "ci-pipeline-running" not in labels
 
-    # Genuine re-run: fresh labels confirm only ci-running → allow sync.
+    # Genuine re-run: fresh labels confirm only ci-pipeline-running → allow sync.
     github.reset_mock()
     with CIResultProcessor(config, store, github_client=github) as processor:
         with patch.object(
             processor,
             "_fresh_gitcode_ci_labels",
-            return_value=["ci-running"],
+            return_value=["ci-pipeline-running"],
         ):
             outcomes = processor.process_snapshot(snapshot)
 
-    assert any(o.reason == "label_sync" and o.ci_status == "ci-running" for o in outcomes)
-    assert store.get_last_synced_labels(sync_key) == ("ci-running",)
+    assert any(o.reason == "label_sync" and o.ci_status == "ci-pipeline-running" for o in outcomes)
+    assert store.get_last_synced_labels(sync_key) == ("ci-pipeline-running",)

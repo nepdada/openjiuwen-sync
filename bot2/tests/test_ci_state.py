@@ -2,9 +2,9 @@ from bot2_ci_writeback.models.ci_state import CIStatus, infer_status_from_commen
 
 
 def test_resolve_from_labels() -> None:
-    assert resolve_ci_status(labels=["ci-running"]) == CIStatus.RUNNING
-    assert resolve_ci_status(labels=["ci-running", "ci-successful"]) == CIStatus.SUCCESSFUL
-    assert resolve_ci_status(labels=["ci-failed"]) == CIStatus.FAILED
+    assert resolve_ci_status(labels=["ci-pipeline-running"]) == CIStatus.RUNNING
+    assert resolve_ci_status(labels=["ci-pipeline-running", "ci-pipeline-passed"]) == CIStatus.SUCCESSFUL
+    assert resolve_ci_status(labels=["ci-pipeline-failed"]) == CIStatus.FAILED
 
 
 def test_infer_status_from_comment_body() -> None:

@@ -124,7 +124,7 @@ def test_writeback_falls_back_to_issue_reply_when_review_reply_422() -> None:
 def test_writeback_posts_gitcode_comment_verbatim() -> None:
     client = MagicMock()
     client.create_pr_comment.return_value = 1
-    client.add_labels.return_value = ["ci-successful"]
+    client.add_labels.return_value = ["ci-pipeline-passed"]
     body = FIXTURE.read_text(encoding="utf-8")
 
     service = GitHubWritebackService(client, retry_attempts=1)
@@ -148,7 +148,7 @@ def test_writeback_posts_gitcode_comment_verbatim() -> None:
 def test_writeback_removes_ci_running_on_terminal_status() -> None:
     client = MagicMock()
     client.create_pr_comment.return_value = 1
-    client.add_labels.return_value = ["ci-successful"]
+    client.add_labels.return_value = ["ci-pipeline-passed"]
 
     service = GitHubWritebackService(client, retry_attempts=1)
     service.writeback(
@@ -169,7 +169,7 @@ def test_writeback_removes_ci_running_on_terminal_status() -> None:
 
 def test_sync_labels_successful_clears_failed() -> None:
     client = MagicMock()
-    client.add_labels.return_value = ["ci-successful"]
+    client.add_labels.return_value = ["ci-pipeline-passed"]
 
     service = GitHubWritebackService(client, retry_attempts=1)
     applied = service.sync_labels(
@@ -178,7 +178,7 @@ def test_sync_labels_successful_clears_failed() -> None:
             github_pr=121,
             head_sha="abc1234567890abcdef1234567890abcdef12345678",
             status=CIStatus.SUCCESSFUL,
-            labels=("ci-successful", "ci-failed"),
+            labels=("ci-pipeline-passed", "ci-pipeline-failed"),
         ),
         stale=False,
     )
@@ -187,13 +187,13 @@ def test_sync_labels_successful_clears_failed() -> None:
         (("acme/demo", 121, CIStatus.RUNNING.value),),
         (("acme/demo", 121, CIStatus.FAILED.value),),
     ]
-    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-successful"])
-    assert applied == ["ci-successful"]
+    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-pipeline-passed"])
+    assert applied == ["ci-pipeline-passed"]
 
 
 def test_sync_labels_failed_clears_successful() -> None:
     client = MagicMock()
-    client.add_labels.return_value = ["ci-failed"]
+    client.add_labels.return_value = ["ci-pipeline-failed"]
 
     service = GitHubWritebackService(client, retry_attempts=1)
     service.sync_labels(
@@ -202,7 +202,7 @@ def test_sync_labels_failed_clears_successful() -> None:
             github_pr=121,
             head_sha="abc1234567890abcdef1234567890abcdef12345678",
             status=CIStatus.FAILED,
-            labels=("ci-failed",),
+            labels=("ci-pipeline-failed",),
         ),
         stale=False,
     )
@@ -211,12 +211,12 @@ def test_sync_labels_failed_clears_successful() -> None:
         (("acme/demo", 121, CIStatus.RUNNING.value),),
         (("acme/demo", 121, CIStatus.SUCCESSFUL.value),),
     ]
-    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-failed"])
+    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-pipeline-failed"])
 
 
 def test_sync_labels_running_clears_terminal() -> None:
     client = MagicMock()
-    client.add_labels.return_value = ["ci-running"]
+    client.add_labels.return_value = ["ci-pipeline-running"]
 
     service = GitHubWritebackService(client, retry_attempts=1)
     applied = service.sync_labels(
@@ -225,7 +225,7 @@ def test_sync_labels_running_clears_terminal() -> None:
             github_pr=121,
             head_sha="abc1234567890abcdef1234567890abcdef12345678",
             status=CIStatus.RUNNING,
-            labels=("ci-running",),
+            labels=("ci-pipeline-running",),
         ),
         stale=False,
     )
@@ -234,8 +234,8 @@ def test_sync_labels_running_clears_terminal() -> None:
         (("acme/demo", 121, CIStatus.SUCCESSFUL.value),),
         (("acme/demo", 121, CIStatus.FAILED.value),),
     ]
-    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-running"])
-    assert applied == ["ci-running"]
+    client.add_labels.assert_called_once_with("acme/demo", 121, ["ci-pipeline-running"])
+    assert applied == ["ci-pipeline-running"]
 
 
 def test_stale_writeback_skips_label_changes() -> None:
