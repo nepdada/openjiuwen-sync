@@ -170,7 +170,7 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
     from bot0_gitcode_sync.repo_queue import run_repo_merge
 
     config = load_config()
-    target = config.mirror_map.resolve_github_repo(args.github_repo)
+    target = config.mirror_map.resolve(args.github_repo)
     if target is None:
         print(
             json.dumps(
