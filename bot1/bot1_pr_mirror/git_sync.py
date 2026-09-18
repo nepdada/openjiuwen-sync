@@ -97,10 +97,31 @@ class GitMirrorSync:
         return resolved
 
     def push_pr_head_to_mirror_branch(self, branch: str) -> None:
-        """Push the last fetched PR head (FETCH_HEAD) to a GitCode mirror branch."""
+        """Push the last fetched PR head (FETCH_HEAD) to a GitCode mirror branch.
+
+        GitCode server hooks often refuse force-pushes outright (``Deny by
+        project hooks setting 'default'``), so try a plain fast-forward push
+        first and only retry with ``--force`` when the remote rejects the
+        non-ff push for that reason. A stale mirror branch that has diverged
+        (e.g. history rewritten upstream) can still be rescued via --force
+        where the hook allows it.
+        """
         self.ensure_repo()
         self._ensure_not_shallow()
-        self._run(["push", "--force", "gitcode", f"FETCH_HEAD:refs/heads/{branch}"], retry_push=True)
+        spec = f"FETCH_HEAD:refs/heads/{branch}"
+        try:
+            self._run(["push", "gitcode", spec], retry_push=True)
+        except GitSyncError as exc:
+            text = str(exc)
+            force_denied = "force-push" in text or "force pushed" in text.lower()
+            if not force_denied:
+                raise
+            log(
+                "bot1",
+                f"fast-forward push to gitcode:{branch} rejected as non-ff; "
+                "retrying with --force (server hook may still deny)",
+            )
+            self._run(["push", "--force", "gitcode", spec], retry_push=True)
         resolved = normalize_sha(self._run(["rev-parse", "FETCH_HEAD"]))
         log("bot1", f"pushed pull head ({resolved[:7]}) -> gitcode:{branch}")
 
