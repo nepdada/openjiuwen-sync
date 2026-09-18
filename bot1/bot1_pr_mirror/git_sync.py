@@ -99,12 +99,15 @@ class GitMirrorSync:
     def push_pr_head_to_mirror_branch(self, branch: str) -> None:
         """Push the last fetched PR head (FETCH_HEAD) to a GitCode mirror branch.
 
-        GitCode server hooks often refuse force-pushes outright (``Deny by
-        project hooks setting 'default'``), so try a plain fast-forward push
-        first and only retry with ``--force`` when the remote rejects the
-        non-ff push for that reason. A stale mirror branch that has diverged
-        (e.g. history rewritten upstream) can still be rescued via --force
-        where the hook allows it.
+        Push order, per target-hook reality:
+        1. plain push — works when the PR head fast-forwards the mirror;
+        2. ``--force`` — when the mirror diverged (author rebased/force-pushed
+           the GitHub PR). The main ``mindspore/hyper-parallel`` repo denies
+           force-pushes via hooks, but the external branch repo
+           (``mindspore-ci-bot/...``) allows them, so this rescue path is
+           expected to succeed there.
+        A plain-push rejection for any other reason (auth, hook policy on the
+        main repo) surfaces unchanged.
         """
         self.ensure_repo()
         self._ensure_not_shallow()
@@ -113,13 +116,15 @@ class GitMirrorSync:
             self._run(["push", "gitcode", spec], retry_push=True)
         except GitSyncError as exc:
             text = str(exc)
+            non_ff = "(non-fast-forward)" in text or "non-fast-forward" in text
             force_denied = "force-push" in text or "force pushed" in text.lower()
-            if not force_denied:
+            if not non_ff and not force_denied:
                 raise
             log(
                 "bot1",
-                f"fast-forward push to gitcode:{branch} rejected as non-ff; "
-                "retrying with --force (server hook may still deny)",
+                f"plain push to gitcode:{branch} rejected "
+                f"({'non-fast-forward' if non_ff else 'force denied'}); "
+                "retrying with --force",
             )
             self._run(["push", "--force", "gitcode", spec], retry_push=True)
         resolved = normalize_sha(self._run(["rev-parse", "FETCH_HEAD"]))
