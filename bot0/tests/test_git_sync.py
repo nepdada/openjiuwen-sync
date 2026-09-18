@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
 from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncTimeoutError
 
 
@@ -102,6 +101,34 @@ def test_sync_github_branch_to_gitcode_without_force(
         "push",
         "gitcode",
         f"{github_sha}:refs/heads/develop",
+    ] in calls
+
+
+def test_sync_github_source_branch_to_different_gitcode_target(
+    syncer: GitCodeToGitHubSync,
+) -> None:
+    calls: list[list[str]] = []
+    github_sha = "abc123def4567890abcdef1234567890abcdef12"
+
+    def fake_run(args: list[str], *, cwd: Path | None = None) -> str:
+        calls.append(args)
+        if args[:2] == ["rev-parse", "FETCH_HEAD"]:
+            return github_sha
+        return ""
+
+    syncer._run = fake_run  # type: ignore[method-assign]
+    syncer.sync_github_branch_to_gitcode(
+        "main",
+        target_branch="master",
+        force_push=True,
+    )
+
+    assert ["fetch", "github", "refs/heads/main"] in calls
+    assert [
+        "push",
+        "--force",
+        "gitcode",
+        f"{github_sha}:refs/heads/master",
     ] in calls
 
 

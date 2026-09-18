@@ -6,10 +6,9 @@ import argparse
 import json
 from pathlib import Path
 
+from bot0_gitcode_sync.webhook import parse_webhook_request
 from shared.logging.console import log
 from shared.retry import retry_call
-
-from bot0_gitcode_sync.webhook import parse_webhook_request
 
 
 def _handler_factory(config, store=None):
@@ -171,6 +170,8 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
     from bot0_gitcode_sync.repo_queue import run_repo_merge
 
     config = load_config()
+    source_branch = getattr(args, "source_branch", None) or args.branch
+    target_branch = getattr(args, "target_branch", None) or args.branch
     target = config.mirror_map.resolve(args.github_repo)
     if target is None:
         print(
@@ -198,7 +199,8 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
 
     def _push() -> str:
         return syncer.sync_github_branch_to_gitcode(
-            args.branch,
+            source_branch,
+            target_branch=target_branch,
             force_push=config.force_push,
         )
 
@@ -218,7 +220,9 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
                     "action": "sync_branch",
                     "github_repo": args.github_repo,
                     "gitcode_repo": target.full_name,
-                    "branch": args.branch,
+                    "branch": target_branch,
+                    "source_branch": source_branch,
+                    "target_branch": target_branch,
                     "sha": sha,
                 },
                 indent=2,
@@ -233,7 +237,9 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
                     "action": "sync_branch",
                     "github_repo": args.github_repo,
                     "gitcode_repo": target.full_name,
-                    "branch": args.branch,
+                    "branch": target_branch,
+                    "source_branch": source_branch,
+                    "target_branch": target_branch,
                     "error": str(exc)[:500],
                 },
                 indent=2,
@@ -277,7 +283,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Mirror an exact GitHub branch SHA to GitCode (GitHub merged-PR trigger)",
     )
     sync_branch.add_argument("--github-repo", required=True, help="e.g. mindspore-ai/hyper-parallel")
-    sync_branch.add_argument("--branch", default="master", help="Branch to align (default master)")
+    sync_branch.add_argument(
+        "--branch",
+        default="master",
+        help="Source and target branch when both names match (default master)",
+    )
+    sync_branch.add_argument(
+        "--source-branch",
+        help="GitHub source branch (overrides --branch)",
+    )
+    sync_branch.add_argument(
+        "--target-branch",
+        help="GitCode target branch (overrides --branch)",
+    )
     sync_branch.set_defaults(func=cmd_sync_branch)
 
     args = parser.parse_args(argv)
