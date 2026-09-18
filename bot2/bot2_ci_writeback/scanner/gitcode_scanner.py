@@ -800,5 +800,10 @@ def _is_gitcode_open(state: str) -> bool:
 
 
 def _terminal_labels(labels: list[str]) -> tuple[str, ...]:
-    terminal = [label for label in labels if label in {"ci-successful", "ci-failed", "ci-running"}]
-    return tuple(terminal)
+    """Pick CI labels to mirror onto the GitHub PR.
+
+    Includes GitCode's own pipeline gate label (``ci-pipeline-passed``, set
+    once the MR has passed the project gate) alongside the classic ci-* trio.
+    """
+    synced = {"ci-successful", "ci-failed", "ci-running", "ci-pipeline-passed"}
+    return tuple(label for label in labels if label in synced)
