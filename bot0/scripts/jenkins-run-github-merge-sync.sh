@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Run Bot0's one-shot branch alignment (GitCode -> GitHub) from a Jenkins job
+# Run Bot0's one-shot branch mirror (GitHub -> GitCode) from a Jenkins job
 # triggered by a GitHub `pull_request.closed` webhook. When a PR is MERGED on
-# GitHub, this aligns the branch immediately so the merged code reaches
-# GitCode without waiting for the next GitCode-side merge event.
+# GitHub, this pushes the exact GitHub branch SHA to GitCode without creating
+# a synthetic merge commit.
 #
 # Required env (provided by the Jenkins GitHub plugin / webhook payload):
 #   payload / WEBHOOK_PAYLOAD / WEBHOOK_PAYLOAD_FILE  — the pull_request event
@@ -94,7 +94,7 @@ main() {
     die "could not resolve repository full_name from payload"
   fi
 
-  log "aligning $repo:$base_branch from gitcode (preserve-merge protection active)"
+  log "mirroring exact GitHub SHA for $repo:$base_branch to GitCode"
   exec "$PYTHON_BIN" -m bot0_gitcode_sync sync-branch \
     --github-repo "$repo" \
     --branch "$base_branch"
