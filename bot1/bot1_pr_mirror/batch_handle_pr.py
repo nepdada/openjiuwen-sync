@@ -65,7 +65,7 @@ def _process_one(config, github_repo: str, pr_number: int, action: str) -> PrOut
         record = store.get_sync(f"{github_repo}#{pr_number}")
         if record is not None and record.status == "active":
             outcome.status = "skipped_active"
-            outcome.detail = f"already active head={(record.head_sha or '')[:7]}"
+            outcome.detail = f"already active head={(record.last_head_sha or '')[:7]}"
             return outcome
 
         owner, repo = GitHubPRClient.split_repo(github_repo)
