@@ -127,8 +127,12 @@ def cmd_handle(args: argparse.Namespace) -> int:
         else:
             result = handler.enqueue_sync(event)
             poller = PendingMirrorPoller(config, github_scan=False)
-            poller.process_state_key(event.state_key)
+            outcome = poller.process_state_key(event.state_key)
     print(json.dumps(result.__dict__, indent=2, ensure_ascii=False))
+    # Surface real sync failures to Jenkins: the PR stays queued for later
+    # retries, but the build must go red so the failure is noticed.
+    if outcome is not None and outcome.status in {"waiting", "error"}:
+        return 1
     return 0
 
 
