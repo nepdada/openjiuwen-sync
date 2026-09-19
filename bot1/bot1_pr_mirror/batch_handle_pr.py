@@ -62,12 +62,6 @@ def _process_one(config, github_repo: str, pr_number: int, action: str) -> PrOut
     outcome = PrOutcome(github_repo=github_repo, github_pr=pr_number, status="error")
     try:
         store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
-        record = store.get_sync(f"{github_repo}#{pr_number}")
-        if record is not None and record.status == "active":
-            outcome.status = "skipped_active"
-            outcome.detail = f"already active head={(record.last_head_sha or '')[:7]}"
-            return outcome
-
         owner, repo = GitHubPRClient.split_repo(github_repo)
         payload = call_github_with_retry(
             config,
