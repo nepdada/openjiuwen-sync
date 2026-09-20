@@ -35,6 +35,7 @@ GitCode PR 上的**全部标签**会按集合对齐到 GitHub PR（不再只限 
 
 - GitCode 有、GitHub 没有 → 加到 GitHub
 - GitCode 删掉、GitHub 还有 → 从 GitHub 移除
+- **例外：`mindspore-cla/no`、`mindspore-cla/yes` 不同步**（CLA 门控状态仅存在于 GitCode 侧）
 - CI 状态标签保持互斥：终态只保留解析出的那一个（terminal 优先于 running）
 - 集合未变化时跳过，不产生 API 调用
 

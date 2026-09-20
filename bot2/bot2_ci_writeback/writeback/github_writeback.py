@@ -112,13 +112,16 @@ class GitHubWritebackService:
         github_repo: str,
         github_pr: int,
         desired: tuple[str, ...],
+        excluded: frozenset[str] = frozenset(),
     ) -> list[str]:
         """Make GitHub PR labels match the GitCode label set exactly.
 
         Adds every desired label missing on GitHub and removes GitHub labels
-        that GitCode no longer has. CI terminal labels keep their mutual
-        exclusion: the resolved status (terminal beats running) is the only CI
-        label kept even if GitCode still carries several.
+        that GitCode no longer has. Labels in ``excluded`` are never added and
+        never removed (e.g. CLA gate state is GitCode-only). CI terminal
+        labels keep their mutual exclusion: the resolved status (terminal
+        beats running) is the only CI label kept even if GitCode still
+        carries several.
         """
         desired = tuple(dict.fromkeys(label.strip() for label in desired if label.strip()))
 
@@ -143,7 +146,7 @@ class GitHubWritebackService:
         desired_set = set(desired)
         existing = self._client.list_labels(github_repo, github_pr)
         for label in existing:
-            if label not in desired_set:
+            if label not in desired_set and label not in excluded:
                 self._client.remove_label(github_repo, github_pr, label)
 
         existing_set = set(existing)

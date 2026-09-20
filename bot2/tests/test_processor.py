@@ -684,3 +684,58 @@ def test_label_sync_skips_when_set_unchanged(tmp_path) -> None:
     assert all(o.reason != "label_sync" for o in outcomes)
     github.add_labels.assert_not_called()
     github.remove_label.assert_not_called()
+
+
+def test_label_sync_excludes_cla_labels(tmp_path) -> None:
+    """mindspore-cla/* 是 GitCode 门控状态，不得同步到 GitHub。"""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+
+    snapshot = _snapshot(CIStatus.UNKNOWN, comment_id="204")
+    snapshot.labels = [
+        "mindspore-cla/no",
+        "mindspore-cla/yes",
+        "priority/high",
+    ]
+    snapshot.ci_results = []
+    snapshot.ci_result = None
+
+    github = MagicMock()
+    github.current_head_sha.return_value = snapshot.metadata.head_sha
+    github.is_pr_open.return_value = True
+    github.list_labels.return_value = []
+    github.add_labels.return_value = ["priority/high"]
+
+    with CIResultProcessor(config, store, github_client=github) as processor:
+        outcomes = processor.process_snapshot(snapshot)
+
+    assert any(o.reason == "label_sync" and o.writeback_ok for o in outcomes)
+    github.add_labels.assert_called_once_with("acme/demo", 1, ["priority/high"])
+    assert store.get_last_synced_labels(sync_key) == ("priority/high",)
+
+
+def test_label_sync_leaves_cla_labels_on_github_untouched(tmp_path) -> None:
+    """GitHub 上已存在的 cla 标签保持不动（既不加也不删）。"""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+    store.mark_labels_synced(sync_key, ("priority/high",))
+
+    snapshot = _snapshot(CIStatus.UNKNOWN, comment_id="205")
+    snapshot.labels = ["priority/high"]
+    snapshot.ci_results = []
+    snapshot.ci_result = None
+
+    github = MagicMock()
+    github.current_head_sha.return_value = snapshot.metadata.head_sha
+    github.is_pr_open.return_value = True
+    github.list_labels.return_value = ["priority/high", "mindspore-cla/yes"]
+
+    with CIResultProcessor(config, store, github_client=github) as processor:
+        outcomes = processor.process_snapshot(snapshot)
+
+    # 集合未变化（cla 被排除在 desired 外），label_sync 完全跳过
+    assert all(o.reason != "label_sync" for o in outcomes)
+    github.remove_label.assert_not_called()
+    github.add_labels.assert_not_called()

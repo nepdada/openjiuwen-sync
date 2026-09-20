@@ -25,6 +25,10 @@ from bot2_ci_writeback.models.ci_state import (
 from bot2_ci_writeback.models.writeback import ProcessOutcome, WritebackPayload
 from bot2_ci_writeback.pr_locks import PerPrLocks
 from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner
+from bot2_ci_writeback.scanner.mirror_filter import (
+    LABEL_SYNC_EXCLUDED,
+    label_syncable,
+)
 from bot2_ci_writeback.scanner.review_comment import should_use_github_review_comment
 from bot2_ci_writeback.state.store import PendingWriteback, StateStore, pending_to_payload
 from bot2_ci_writeback.validator import HeadShaValidator
@@ -1024,13 +1028,14 @@ class CIResultProcessor:
         suppress_running: bool = False,
     ) -> Optional[ProcessOutcome]:
         meta = snapshot.metadata
-        # Sync the FULL GitCode label set to GitHub (no ci-* whitelist).
+        # Sync the FULL GitCode label set to GitHub (no ci-* whitelist),
+        # minus excluded labels (CLA gate state is GitCode-only).
         # CIStatus.UNKNOWN.value is an enum placeholder, never a real GitCode
         # label — drop it so a label-less PR does not gain a bogus GitHub tag.
         desired = tuple(
             label
             for label in snapshot.labels
-            if label and label != CIStatus.UNKNOWN.value
+            if label_syncable(label) and label != CIStatus.UNKNOWN.value
         )
         status = resolve_ci_status(labels=snapshot.labels)
 
@@ -1065,9 +1070,11 @@ class CIResultProcessor:
                     return None
                 status = resolve_ci_status(labels=fresh)
                 # Keep CI labels canonical (single status) but pass all other
-                # GitCode labels through unchanged.
+                # GitCode labels through unchanged (minus excluded labels).
                 non_ci = [
-                    label for label in fresh if status_from_label(label) is None
+                    label
+                    for label in fresh
+                    if status_from_label(label) is None and label_syncable(label)
                 ]
                 desired = (*non_ci, status.value)
 
@@ -1115,6 +1122,7 @@ class CIResultProcessor:
                 github_repo=meta.github_repo,
                 github_pr=meta.github_pr,
                 desired=desired,
+                excluded=LABEL_SYNC_EXCLUDED,
             )
         except Exception as exc:
             outcome.error = str(exc)

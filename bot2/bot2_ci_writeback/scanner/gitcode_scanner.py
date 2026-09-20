@@ -41,6 +41,7 @@ from bot2_ci_writeback.scanner.mirror_filter import (
     is_bot1_mirror_branch,
     is_probable_bot1_mirror,
     is_syncable_pr_body,
+    label_syncable,
     labels_from_pull,
     pull_body,
     pull_number,
@@ -800,5 +801,5 @@ def _is_gitcode_open(state: str) -> bool:
 
 
 def _terminal_labels(labels: list[str]) -> tuple[str, ...]:
-    """Labels to mirror onto the GitHub PR (full set, no ci-* whitelist)."""
-    return tuple(label for label in labels if label)
+    """Labels to mirror onto the GitHub PR (full set minus excluded labels)."""
+    return tuple(label for label in labels if label_syncable(label))

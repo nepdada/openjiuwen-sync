@@ -3,13 +3,27 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from bot2_ci_writeback.bot1_registry import load_bot1_last_head_sha, load_gitcode_pr_numbers
-from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner
+from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner, _terminal_labels
 from bot2_ci_writeback.scanner.mirror_filter import (
     has_ci_signal,
     is_bot1_mirror_branch,
     is_probable_bot1_mirror,
+    label_syncable,
 )
 from shared.config.mirror_map import MirrorTarget
+
+
+def test_label_syncable_excludes_cla_labels() -> None:
+    assert label_syncable("mindspore-cla/no") is False
+    assert label_syncable("mindspore-cla/yes") is False
+    assert label_syncable("priority/high") is True
+    assert label_syncable("ci-pipeline-passed") is True
+    assert label_syncable("") is False
+
+
+def test_terminal_labels_drops_cla_labels() -> None:
+    labels = ["mindspore-cla/no", "mindspore-cla/yes", "priority/high"]
+    assert _terminal_labels(labels) == ("priority/high",)
 
 
 def test_is_bot1_mirror_branch() -> None:

@@ -10,6 +10,13 @@ MIRROR_TITLE_PREFIX = "[mirror]"
 CI_SIGNAL_LABELS = frozenset(
     {"ci-pipeline-running", "ci-pipeline-passed", "ci-pipeline-failed"}
 )
+# CLA labels are GitCode-only gate state; they must never reach the GitHub PR.
+LABEL_SYNC_EXCLUDED = frozenset({"mindspore-cla/no", "mindspore-cla/yes"})
+
+
+def label_syncable(label: str) -> bool:
+    """True when the GitCode label may be mirrored onto the GitHub PR."""
+    return bool(label) and label not in LABEL_SYNC_EXCLUDED
 
 
 def is_bot1_mirror_branch(branch_name: str) -> bool:
