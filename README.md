@@ -10,7 +10,7 @@ GitHub ↔ GitCode 镜像同步流水线：六个 bot 协同完成 PR 镜像、�
 |-----|------|------|
 | Bot 0 | [`bot0/`](bot0/) | GitCode PR 合入 → GitHub 分支同步；收尾 Bot1 镜像 PR / Bot4 sync PR；**未被 Bot4 搬运过**的已合入原生 PR 可导出为 GitHub PR |
 | Bot 1 | [`bot1/`](bot1/) | GitHub PR → GitCode 镜像 PR + CI；跳过 Bot0 export / Bot4 sync PR；双向 PR↔Issue 关联（含 tombstone） |
-| Bot 2 | [`bot2/`](bot2/) | 镜像 PR / Bot4 PR 评论双向同步（默认 blacklist）；CI 结果/`ci-*` 回写；GitCode CLA `no`→`yes`（镜像 PR 与「回合」PR） |
+| Bot 2 | [`bot2/`](bot2/) | 镜像 PR / Bot4 PR 评论双向同步（默认 blacklist）；CI 结果回写 + GitCode→GitHub 全量标签同步（无白名单）；GitCode CLA `no`→`yes`（镜像 PR 与「回合」PR） |
 | Bot 3 | [`bot3/`](bot3/) | GitCode 原生 Issue → GitHub（反向可选）；「安全漏洞」及 private issue 不同步 |
 | Bot 4 | [`bot4/`](bot4/) | GitCode open PR（`cla/yes`、非 conflicted）→ GitHub fork `sync/pr-{n}`；双向 PR Issue 关联（依赖 Bot3） |
 | Bot 5 | [`bot5/`](bot5/) | GitCode Release → GitHub Release（CronJob；与 Bot0 共用 GitHub App） |

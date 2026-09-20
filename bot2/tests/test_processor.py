@@ -499,6 +499,12 @@ def test_process_snapshot_syncs_running_label_even_with_synced_ci_comments(tmp_p
     github = MagicMock()
     github.current_head_sha.return_value = snapshot.metadata.head_sha
     github.is_pr_open.return_value = True
+    # GitHub still carries the stale terminal labels; align_labels must clear them.
+    github.list_labels.return_value = [
+        "ci-pipeline-passed",
+        "ci-pipeline-failed",
+        "stat/needs-squash",
+    ]
     github.add_labels.return_value = ["ci-pipeline-running"]
 
     with CIResultProcessor(config, store, github_client=github) as processor:
@@ -508,10 +514,15 @@ def test_process_snapshot_syncs_running_label_even_with_synced_ci_comments(tmp_p
     assert "label_sync" in reasons
     assert any(o.reason == "label_sync" and o.writeback_ok for o in outcomes)
     github.add_labels.assert_called()
+    added = [c.args[2] for c in github.add_labels.call_args_list]
+    assert CIStatus.RUNNING.value in added[0]
     removed = [c.args[2] for c in github.remove_label.call_args_list]
     assert CIStatus.SUCCESSFUL.value in removed
     assert CIStatus.FAILED.value in removed
-    assert store.get_last_synced_labels(sync_key) == ("ci-pipeline-running",)
+    assert store.get_last_synced_labels(sync_key) == (
+        "ci-pipeline-running",
+        "stat/needs-squash",
+    )
 
 
 def test_terminal_writeback_not_undone_by_stale_running_labels(tmp_path) -> None:
@@ -594,3 +605,82 @@ def test_running_after_terminal_requires_fresh_gitcode_labels(tmp_path) -> None:
 
     assert any(o.reason == "label_sync" and o.ci_status == "ci-pipeline-running" for o in outcomes)
     assert store.get_last_synced_labels(sync_key) == ("ci-pipeline-running",)
+
+
+def test_label_sync_no_whitelist_non_ci_labels_sync(tmp_path) -> None:
+    """非 CI 标签（旧白名单只放行 ci-pipeline-*）也必须同步到 GitHub。"""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+
+    snapshot = _snapshot(CIStatus.UNKNOWN, comment_id="201")
+    snapshot.labels = ["priority/high", "type/bug", "area/ci"]
+    snapshot.ci_results = []
+    snapshot.ci_result = None
+
+    github = MagicMock()
+    github.current_head_sha.return_value = snapshot.metadata.head_sha
+    github.is_pr_open.return_value = True
+    github.list_labels.return_value = []
+    github.add_labels.return_value = list(snapshot.labels)
+
+    with CIResultProcessor(config, store, github_client=github) as processor:
+        outcomes = processor.process_snapshot(snapshot)
+
+    assert any(o.reason == "label_sync" and o.writeback_ok for o in outcomes)
+    github.add_labels.assert_called_once_with(
+        "acme/demo", 1, ["priority/high", "type/bug", "area/ci"]
+    )
+    assert store.get_last_synced_labels(sync_key) == (
+        "priority/high",
+        "type/bug",
+        "area/ci",
+    )
+
+
+def test_label_sync_removes_github_labels_gone_from_gitcode(tmp_path) -> None:
+    """GitCode 删掉的标签，GitHub 侧也要移除（集合对齐）。"""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+    store.mark_labels_synced(sync_key, ("stale-label", "priority/high"))
+
+    snapshot = _snapshot(CIStatus.UNKNOWN, comment_id="202")
+    snapshot.labels = ["priority/high"]
+    snapshot.ci_results = []
+    snapshot.ci_result = None
+
+    github = MagicMock()
+    github.current_head_sha.return_value = snapshot.metadata.head_sha
+    github.is_pr_open.return_value = True
+    github.list_labels.return_value = ["stale-label", "priority/high"]
+
+    with CIResultProcessor(config, store, github_client=github) as processor:
+        outcomes = processor.process_snapshot(snapshot)
+
+    assert any(o.reason == "label_sync" and o.writeback_ok for o in outcomes)
+    github.remove_label.assert_called_once_with("acme/demo", 1, "stale-label")
+    github.add_labels.assert_not_called()
+    assert store.get_last_synced_labels(sync_key) == ("priority/high",)
+
+
+def test_label_sync_skips_when_set_unchanged(tmp_path) -> None:
+    """标签集合没变化时不得反复打标签。"""
+    config = _config(tmp_path)
+    store = StateStore(config.state_file)
+    sync_key = StateStore.gitcode_pr_key("org", "mirror", 10)
+    store.mark_labels_synced(sync_key, ("priority/high",))
+
+    snapshot = _snapshot(CIStatus.UNKNOWN, comment_id="203")
+    snapshot.labels = ["priority/high"]
+    snapshot.ci_results = []
+    snapshot.ci_result = None
+
+    github = MagicMock()
+
+    with CIResultProcessor(config, store, github_client=github) as processor:
+        outcomes = processor.process_snapshot(snapshot)
+
+    assert all(o.reason != "label_sync" for o in outcomes)
+    github.add_labels.assert_not_called()
+    github.remove_label.assert_not_called()

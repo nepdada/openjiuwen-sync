@@ -15,7 +15,13 @@ from bot2_ci_writeback.cla_labels import GitCodeClaLabelService
 from bot2_ci_writeback.cleanup import MirrorCleanupService
 from bot2_ci_writeback.config import Bot2Config
 from bot2_ci_writeback.metadata import parse_bot4_sync_meta
-from bot2_ci_writeback.models.ci_state import CIResult, CIStatus, MirrorPRSnapshot, resolve_ci_status
+from bot2_ci_writeback.models.ci_state import (
+    CIResult,
+    CIStatus,
+    MirrorPRSnapshot,
+    resolve_ci_status,
+    status_from_label,
+)
 from bot2_ci_writeback.models.writeback import ProcessOutcome, WritebackPayload
 from bot2_ci_writeback.pr_locks import PerPrLocks
 from bot2_ci_writeback.scanner.gitcode_scanner import GitCodeScanner
@@ -1018,12 +1024,15 @@ class CIResultProcessor:
         suppress_running: bool = False,
     ) -> Optional[ProcessOutcome]:
         meta = snapshot.metadata
+        # Sync the FULL GitCode label set to GitHub (no ci-* whitelist).
+        # CIStatus.UNKNOWN.value is an enum placeholder, never a real GitCode
+        # label — drop it so a label-less PR does not gain a bogus GitHub tag.
+        desired = tuple(
+            label
+            for label in snapshot.labels
+            if label and label != CIStatus.UNKNOWN.value
+        )
         status = resolve_ci_status(labels=snapshot.labels)
-        if status == CIStatus.UNKNOWN:
-            return None
-        # Sync terminal results and ci-running (re-triggered pipelines).
-        if not (status.is_terminal or status == CIStatus.RUNNING):
-            return None
 
         last_synced = self._store.get_last_synced_labels(sync_key)
         last_terminal = tuple(
@@ -1055,15 +1064,14 @@ class CIResultProcessor:
                     )
                     return None
                 status = resolve_ci_status(labels=fresh)
-                if status == CIStatus.UNKNOWN:
-                    return None
-                if not (status.is_terminal or status == CIStatus.RUNNING):
-                    return None
+                # Keep CI labels canonical (single status) but pass all other
+                # GitCode labels through unchanged.
+                non_ci = [
+                    label for label in fresh if status_from_label(label) is None
+                ]
+                desired = (*non_ci, status.value)
 
-        # Canonical single status label — avoid churn from bags like
-        # (ci-running, ci-failed) vs (ci-failed,) comparing unequal.
-        label_tuple = (status.value,)
-        if label_tuple == self._store.get_last_synced_labels(sync_key):
+        if desired == self._store.get_last_synced_labels(sync_key):
             return None
 
         validation = HeadShaValidator(self._get_github()).validate(
@@ -1077,7 +1085,7 @@ class CIResultProcessor:
             head_sha=meta.head_sha,
             status=status,
             comment_body="",
-            labels=label_tuple,
+            labels=desired,
             stale=validation.stale,
         )
         outcome = ProcessOutcome(
@@ -1103,18 +1111,23 @@ class CIResultProcessor:
             bot4_meta_resolver=self._bot4_meta_resolver,
         )
         try:
-            svc.sync_labels(payload, stale=False)
+            applied = svc.align_labels(
+                github_repo=meta.github_repo,
+                github_pr=meta.github_pr,
+                desired=desired,
+            )
         except Exception as exc:
             outcome.error = str(exc)
             outcome.writeback_ok = False
             return outcome
 
-        self._store.mark_labels_synced(sync_key, label_tuple)
+        self._store.mark_labels_synced(sync_key, desired)
         outcome.writeback_ok = True
         log(
             "bot2",
             f"label sync ok {meta.github_repo}#{meta.github_pr} "
-            f"gitcode_pr={snapshot.gitcode_pr_number} labels={list(label_tuple)}",
+            f"gitcode_pr={snapshot.gitcode_pr_number} labels={list(desired)}"
+            f" (added/removed={len(applied)})",
         )
         return outcome
 

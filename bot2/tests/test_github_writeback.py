@@ -256,3 +256,79 @@ def test_stale_writeback_skips_label_changes() -> None:
 
     client.remove_label.assert_not_called()
     client.add_labels.assert_not_called()
+
+
+def test_align_labels_adds_missing_and_removes_stale() -> None:
+    client = MagicMock()
+    client.list_labels.return_value = ["old-label", "kept-label"]
+    client.add_labels.return_value = ["new-label", "ci-pipeline-passed"]
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    applied = service.align_labels(
+        github_repo="acme/demo",
+        github_pr=121,
+        desired=("kept-label", "new-label", "ci-pipeline-passed"),
+    )
+
+    removed = [c.args[2] for c in client.remove_label.call_args_list]
+    assert removed == ["old-label"]
+    client.add_labels.assert_called_once_with(
+        "acme/demo", 121, ["new-label", "ci-pipeline-passed"]
+    )
+    assert applied == ["new-label", "ci-pipeline-passed"]
+
+
+def test_align_labels_non_ci_labels_no_whitelist() -> None:
+    """任意 GitCode 标签都同步，不再限制 ci-pipeline-* 白名单。"""
+    client = MagicMock()
+    client.list_labels.return_value = []
+    client.add_labels.return_value = ["priority/high", "type/bug", "area/ci"]
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    applied = service.align_labels(
+        github_repo="acme/demo",
+        github_pr=121,
+        desired=("priority/high", "type/bug", "area/ci"),
+    )
+
+    client.remove_label.assert_not_called()
+    client.add_labels.assert_called_once_with(
+        "acme/demo", 121, ["priority/high", "type/bug", "area/ci"]
+    )
+    assert applied == ["priority/high", "type/bug", "area/ci"]
+
+
+def test_align_labels_terminal_exclusivity_kept() -> None:
+    """CI 状态标签互斥语义保留：终态只保留解析出的那一个。"""
+    client = MagicMock()
+    client.list_labels.return_value = ["ci-pipeline-running"]
+    client.add_labels.return_value = ["ci-pipeline-failed"]
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    service.align_labels(
+        github_repo="acme/demo",
+        github_pr=121,
+        desired=("ci-pipeline-failed", "ci-pipeline-running", "stat/x"),
+    )
+
+    removed = [c.args[2] for c in client.remove_label.call_args_list]
+    assert removed == ["ci-pipeline-running"]
+    client.add_labels.assert_called_once_with(
+        "acme/demo", 121, ["stat/x", "ci-pipeline-failed"]
+    )
+
+
+def test_align_labels_noop_when_already_aligned() -> None:
+    client = MagicMock()
+    client.list_labels.return_value = ["a", "b"]
+
+    service = GitHubWritebackService(client, retry_attempts=1)
+    applied = service.align_labels(
+        github_repo="acme/demo",
+        github_pr=121,
+        desired=("b", "a"),
+    )
+
+    client.remove_label.assert_not_called()
+    client.add_labels.assert_not_called()
+    assert applied == []

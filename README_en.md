@@ -10,7 +10,7 @@ Production is **webhook `serve`** first (Bot 0 listens only for merge webhooks, 
 |-----|-----------|------|
 | Bot 0 | [`bot0/`](bot0/) | GitCode PR merge → GitHub branch sync; finalize Bot1 mirror PRs / Bot4 sync PRs; optionally export merged native PRs that **Bot 4 never synced** as GitHub PRs |
 | Bot 1 | [`bot1/`](bot1/) | GitHub PR → GitCode mirror PR + CI; skip Bot0 export / Bot4 sync PRs; bidirectional PR↔Issue links (with tombstones) |
-| Bot 2 | [`bot2/`](bot2/) | Bidirectional comments on mirror PRs / Bot4 PRs (default blacklist); CI result / `ci-*` writeback; GitCode CLA `no`→`yes` (mirror PRs and backport PRs) |
+| Bot 2 | [`bot2/`](bot2/) | Bidirectional comments on mirror PRs / Bot4 PRs (default blacklist); CI result writeback + full GitCode→GitHub label sync (no whitelist); GitCode CLA `no`→`yes` (mirror PRs and backport PRs) |
 | Bot 3 | [`bot3/`](bot3/) | Native GitCode issues → GitHub (reverse optional); do not sync security bugs or private issues |
 | Bot 4 | [`bot4/`](bot4/) | Open GitCode PRs (`cla/yes`, not conflicted) → GitHub fork `sync/pr-{n}`; bidirectional PR issue-link sync (depends on Bot 3) |
 | Bot 5 | [`bot5/`](bot5/) | GitCode Release → GitHub Release (CronJob; shares Bot 0’s GitHub App) |

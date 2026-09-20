@@ -287,6 +287,27 @@ class GitHubWritebackClient:
             return
         response.raise_for_status()
 
+    def list_labels(self, github_repo: str, github_pr: int) -> list[str]:
+        owner, repo = self.split_repo(github_repo)
+        names: list[str] = []
+        page = 1
+        while True:
+            response = self._http.get(
+                f"/repos/{owner}/{repo}/issues/{github_pr}/labels",
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            if not isinstance(batch, list):
+                break
+            for item in batch:
+                if isinstance(item, dict) and item.get("name"):
+                    names.append(str(item["name"]))
+            if len(batch) < 100:
+                break
+            page += 1
+        return names
+
     def add_labels(self, github_repo: str, github_pr: int, labels: list[str]) -> list[str]:
         if not labels:
             return []

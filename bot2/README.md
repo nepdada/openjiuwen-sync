@@ -26,8 +26,17 @@ Bot 0 **仅**为「未被 Bot4 搬运」的原生导出 PR 做评论同步；镜
 
 从 GitCode PR 评论区识别 `check.py` 写出的 CI 结果，回写到对应 GitHub PR（**始终带 mirror `head_sha`**）：
 
-- head 仍新鲜：评论 + 同步 `ci-*`，去掉 `ci-running`
+- head 仍新鲜：评论 + 同步标签，去掉 `ci-running`
 - head 已过期：只留言，**不改** `ci-running`
+
+## 标签同步（无白名单）
+
+GitCode PR 上的**全部标签**会按集合对齐到 GitHub PR（不再只限 `ci-pipeline-*`）：
+
+- GitCode 有、GitHub 没有 → 加到 GitHub
+- GitCode 删掉、GitHub 还有 → 从 GitHub 移除
+- CI 状态标签保持互斥：终态只保留解析出的那一个（terminal 优先于 running）
+- 集合未变化时跳过，不产生 API 调用
 
 GitHub 上手工改 `ci-*` **不会**回写到 GitCode。识别规则见 `bot2_ci_writeback/scanner/ci_comment.py`。
 

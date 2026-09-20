@@ -90,7 +90,7 @@ class GitCodeScanner:
         github_pr_open: GitHubPROpenChecker,
         synced_comment_ids: Callable[[str, str, int], set[str]],
     ) -> list[MirrorPRSnapshot]:
-        """Return open Bot 1 mirror PRs with CI signals and an open GitHub PR."""
+        """Return open Bot 1 mirror PRs (any labels) with an open GitHub PR."""
         snapshots: list[MirrorPRSnapshot] = []
         for pr_number in self._active_scan_pr_numbers():
             snapshot = self._scan_pr_by_number(
@@ -106,7 +106,7 @@ class GitCodeScanner:
             log(
                 "bot2",
                 f"{self._target.gitcode_owner}/{self._target.gitcode_repo}: "
-                f"{len(snapshots)} active bot1 mirror PR(s) with CI signals",
+                f"{len(snapshots)} active bot1 mirror PR(s)",
             )
         return snapshots
 
@@ -532,9 +532,9 @@ class GitCodeScanner:
 
         labels = self._list_labels(int(number), pull=pull, fetch_remote=True)
 
-        if require_ci_signal and not has_ci_signal(labels):
-            return None
-
+        # No ci-* gate: label sync must see every label change, so snapshots
+        # are always returned. Comment listing still skips pointless API calls
+        # when there is no CI signal at all and nothing needs syncing.
         comments: list[GitCodeComment] = []
         if has_ci_signal(labels) or not require_ci_signal:
             comments = self._list_comments(int(number))
@@ -800,6 +800,5 @@ def _is_gitcode_open(state: str) -> bool:
 
 
 def _terminal_labels(labels: list[str]) -> tuple[str, ...]:
-    """Pick CI labels to mirror onto the GitHub PR (pipeline gate trio)."""
-    synced = {"ci-pipeline-passed", "ci-pipeline-failed", "ci-pipeline-running"}
-    return tuple(label for label in labels if label in synced)
+    """Labels to mirror onto the GitHub PR (full set, no ci-* whitelist)."""
+    return tuple(label for label in labels if label)

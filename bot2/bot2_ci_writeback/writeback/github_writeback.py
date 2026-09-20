@@ -7,7 +7,7 @@ from typing import Optional
 
 import httpx
 
-from bot2_ci_writeback.models.ci_state import CIStatus
+from bot2_ci_writeback.models.ci_state import CIStatus, status_from_label
 from bot2_ci_writeback.models.writeback import WritebackPayload, WritebackResult
 from bot2_ci_writeback.sync.issue_links import (
     Bot1PrIndex,
@@ -105,6 +105,52 @@ class GitHubWritebackService:
                 obsolete.value,
             )
         return self._client.add_labels(payload.github_repo, payload.github_pr, desired)
+
+    def align_labels(
+        self,
+        *,
+        github_repo: str,
+        github_pr: int,
+        desired: tuple[str, ...],
+    ) -> list[str]:
+        """Make GitHub PR labels match the GitCode label set exactly.
+
+        Adds every desired label missing on GitHub and removes GitHub labels
+        that GitCode no longer has. CI terminal labels keep their mutual
+        exclusion: the resolved status (terminal beats running) is the only CI
+        label kept even if GitCode still carries several.
+        """
+        desired = tuple(dict.fromkeys(label.strip() for label in desired if label.strip()))
+
+        # Terminal exclusivity: mirror only the resolved CI status label.
+        ci_found = [
+            status_from_label(label)
+            for label in desired
+            if status_from_label(label) is not None
+        ]
+        if ci_found:
+            resolved = CIStatus.RUNNING
+            for terminal in (CIStatus.SUCCESSFUL, CIStatus.FAILED):
+                if terminal in ci_found:
+                    resolved = terminal
+                    break
+            keep = resolved.value
+            desired = (
+                *(label for label in desired if status_from_label(label) is None),
+                keep,
+            )
+
+        desired_set = set(desired)
+        existing = self._client.list_labels(github_repo, github_pr)
+        for label in existing:
+            if label not in desired_set:
+                self._client.remove_label(github_repo, github_pr, label)
+
+        existing_set = set(existing)
+        to_add = [label for label in desired if label not in existing_set]
+        if not to_add:
+            return []
+        return self._client.add_labels(github_repo, github_pr, to_add)
 
     def _remap_review_line(self, payload: WritebackPayload) -> Optional[int]:
         if not payload.review_path or payload.review_line <= 0:
