@@ -2,9 +2,10 @@
 """Batch-drive Bot1 ``handle-pr`` over many GitHub PRs (backlog catch-up).
 
 Reuse in-process helpers instead of shelling out so one process can share the
-GitHub token mint path and skip already-active mirrors. Concurrency is opt-in;
-each worker re-reads state under the store's file lock, so two PRs never
-clobber each other.
+GitHub token mint path. Active records are deliberately rechecked: the normal
+handler compares the live GitHub head with the GitCode branch and performs an
+idempotent no-op when they already match. Concurrency is opt-in; each worker
+re-reads state under the store's file lock, so two PRs never clobber each other.
 
 Usage (from repo root, with bot1 env loaded as in Jenkins):
     python -m bot1_pr_mirror.batch_handle_pr \
@@ -23,6 +24,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
+from shared.logging.console import log
+
 from bot1_pr_mirror.config import load_config
 from bot1_pr_mirror.github_client import GitHubPRClient
 from bot1_pr_mirror.github_retry import call_github_with_retry, resolve_github_token
@@ -30,7 +33,6 @@ from bot1_pr_mirror.handler import PREventHandler
 from bot1_pr_mirror.models.events import pull_request_event_from_api
 from bot1_pr_mirror.poller import PendingMirrorPoller
 from bot1_pr_mirror.state import JsonFileStateStore
-from shared.logging.console import log
 
 
 @dataclass
@@ -84,9 +86,13 @@ def _process_one(config, github_repo: str, pr_number: int, action: str) -> PrOut
             else:
                 result = handler.enqueue_sync(event)
                 poller = PendingMirrorPoller(config, github_scan=False)
-                poller.process_state_key(event.state_key)
-        outcome.status = "skipped" if result.skipped else result.action
-        outcome.detail = result.reason
+                poll_outcome = poller.process_state_key(event.state_key)
+        if not event.is_cleanup and poll_outcome is not None:
+            outcome.status = poll_outcome.status
+            outcome.detail = poll_outcome.reason
+        else:
+            outcome.status = "skipped" if result.skipped else result.action
+            outcome.detail = result.reason
     except Exception as exc:  # noqa: BLE001 - batch runner keeps going
         outcome.detail = f"{type(exc).__name__}: {exc}"
     return outcome
@@ -113,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="List target PRs and active skips without processing",
+        help="List target PRs and active state without processing",
     )
     args = parser.parse_args(argv)
 

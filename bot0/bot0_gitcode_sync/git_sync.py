@@ -1,10 +1,9 @@
-"""Git branch sync from GitCode to GitHub."""
+"""Git branch synchronization between GitCode and GitHub."""
 
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Optional
 
 from shared.logging.console import log
 from shared.utils.sha import normalize_sha
@@ -34,7 +33,7 @@ class GitCodeToGitHubSync:
         self._github_fork_url = github_fork_remote_url
         self._command_timeout_seconds = float(command_timeout_seconds)
 
-    def _run(self, args: list[str], *, cwd: Optional[Path] = None) -> str:
+    def _run(self, args: list[str], *, cwd: Path | None = None) -> str:
         timeout = self._command_timeout_seconds if self._command_timeout_seconds > 0 else None
         try:
             result = subprocess.run(
@@ -189,6 +188,36 @@ class GitCodeToGitHubSync:
         self._run(push_args)
         sha = normalize_sha(self._run(["rev-parse", "HEAD"]))
         log("bot0", f"synced gitcode:{branch} -> github:{branch} ({sha[:7]})")
+        return sha
+
+    def sync_github_branch_to_gitcode(
+        self,
+        source_branch: str,
+        *,
+        target_branch: str | None = None,
+        force_push: bool,
+    ) -> str:
+        """Mirror a GitHub branch to a GitCode branch without creating commits.
+
+        GitHub is the source of truth for this path.  Resolve the fetched
+        GitHub tip and push that exact object id to the requested GitCode branch;
+        do not checkout, merge, rebase, or alter either history locally.
+        """
+        gitcode_branch = target_branch or source_branch
+        self.ensure_repo()
+        self._ensure_not_shallow()
+        self._run(["fetch", "github", f"refs/heads/{source_branch}"])
+        sha = normalize_sha(self._run(["rev-parse", "FETCH_HEAD"]))
+        self._run(["cat-file", "-e", f"{sha}^{{commit}}"])
+        push_args = ["push", "gitcode", f"{sha}:refs/heads/{gitcode_branch}"]
+        if force_push:
+            push_args.insert(1, "--force")
+        self._run(push_args)
+        log(
+            "bot0",
+            f"mirrored github:{source_branch} -> gitcode:{gitcode_branch} "
+            f"({sha[:7]}, exact sha)",
+        )
         return sha
 
     def push_gitcode_ref_to_github_branch(

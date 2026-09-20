@@ -5,7 +5,6 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
-from typing import Optional
 
 from shared.logging.console import log
 from shared.retry import PUSH_RETRY_DELAYS, is_transient_git_sync_error
@@ -28,12 +27,12 @@ class GitMirrorSync:
         self._github_url = github_remote_url
         self._gitcode_url = gitcode_remote_url
 
-    def _run(self, args: list[str], *, cwd: Optional[Path] = None, retry_push: bool = False) -> str:
+    def _run(self, args: list[str], *, cwd: Path | None = None, retry_push: bool = False) -> str:
         if retry_push:
             return self._run_with_push_retry(args, cwd=cwd)
         return self._run_once(args, cwd=cwd)
 
-    def _run_once(self, args: list[str], *, cwd: Optional[Path] = None) -> str:
+    def _run_once(self, args: list[str], *, cwd: Path | None = None) -> str:
         result = subprocess.run(
             ["git", *args],
             cwd=cwd or self._workdir,
@@ -46,7 +45,7 @@ class GitMirrorSync:
             raise GitSyncError(f"git {' '.join(args)} failed: {stderr}")
         return (result.stdout or "").strip()
 
-    def _run_with_push_retry(self, args: list[str], *, cwd: Optional[Path] = None) -> str:
+    def _run_with_push_retry(self, args: list[str], *, cwd: Path | None = None) -> str:
         last_exc: GitSyncError | None = None
         for attempt, delay in enumerate(PUSH_RETRY_DELAYS, start=1):
             try:
@@ -115,16 +114,27 @@ class GitMirrorSync:
         try:
             self._run(["push", "gitcode", spec], retry_push=True)
         except GitSyncError as exc:
-            text = str(exc)
-            non_ff = "(non-fast-forward)" in text or "non-fast-forward" in text
-            force_denied = "force-push" in text or "force pushed" in text.lower()
-            if not non_ff and not force_denied:
+            text = str(exc).lower()
+            # Git reports the same stale/diverged remote condition with
+            # different stable markers depending on the Git version and
+            # transport.  In particular, a remote branch that contains a
+            # commit absent locally is commonly reported as ``(fetch first)``
+            # rather than ``(non-fast-forward)``.
+            needs_force = any(
+                marker in text
+                for marker in (
+                    "non-fast-forward",
+                    "fetch first",
+                    "force-push",
+                    "force pushed",
+                )
+            )
+            if not needs_force:
                 raise
             log(
                 "bot1",
-                f"plain push to gitcode:{branch} rejected "
-                f"({'non-fast-forward' if non_ff else 'force denied'}); "
-                "retrying with --force",
+                f"plain push to gitcode:{branch} rejected because the remote "
+                "branch diverged; retrying with --force",
             )
             self._run(["push", "--force", "gitcode", spec], retry_push=True)
         resolved = normalize_sha(self._run(["rev-parse", "FETCH_HEAD"]))

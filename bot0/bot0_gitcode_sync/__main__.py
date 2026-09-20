@@ -158,11 +158,11 @@ def cmd_state_canonicalize(args: argparse.Namespace) -> int:
 
 
 def cmd_sync_branch(args: argparse.Namespace) -> int:
-    """One-shot branch alignment GitCode -> GitHub (e.g. triggered by a GitHub
-    ``pull_request.closed`` webhook so merged PRs reach GitCode immediately).
+    """Mirror an exact GitHub branch SHA to GitCode.
 
-    Runs with the same lost-merge protection as the webhook path
-    (``_preserve_unmerged_github_commits``), and requires no state store.
+    This is triggered by a GitHub ``pull_request.closed`` webhook after a PR
+    is merged.  GitHub is the source of truth: no preservation merge or other
+    synthetic commit is created.
     """
     from bot0_gitcode_sync.config import load_config
     from bot0_gitcode_sync.git_sync import GitCodeToGitHubSync, GitSyncError
@@ -170,6 +170,8 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
     from bot0_gitcode_sync.repo_queue import run_repo_merge
 
     config = load_config()
+    source_branch = getattr(args, "source_branch", None) or args.branch
+    target_branch = getattr(args, "target_branch", None) or args.branch
     target = config.mirror_map.resolve(args.github_repo)
     if target is None:
         print(
@@ -196,7 +198,11 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
     )
 
     def _push() -> str:
-        return syncer.sync_branch(args.branch, force_push=config.force_push)
+        return syncer.sync_github_branch_to_gitcode(
+            source_branch,
+            target_branch=target_branch,
+            force_push=config.force_push,
+        )
 
     try:
         sha = run_repo_merge(
@@ -214,7 +220,9 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
                     "action": "sync_branch",
                     "github_repo": args.github_repo,
                     "gitcode_repo": target.full_name,
-                    "branch": args.branch,
+                    "branch": target_branch,
+                    "source_branch": source_branch,
+                    "target_branch": target_branch,
                     "sha": sha,
                 },
                 indent=2,
@@ -229,7 +237,9 @@ def cmd_sync_branch(args: argparse.Namespace) -> int:
                     "action": "sync_branch",
                     "github_repo": args.github_repo,
                     "gitcode_repo": target.full_name,
-                    "branch": args.branch,
+                    "branch": target_branch,
+                    "source_branch": source_branch,
+                    "target_branch": target_branch,
                     "error": str(exc)[:500],
                 },
                 indent=2,
@@ -270,10 +280,22 @@ def main(argv: list[str] | None = None) -> int:
 
     sync_branch = sub.add_parser(
         "sync-branch",
-        help="One-shot branch alignment GitCode -> GitHub (GitHub merged-PR trigger)",
+        help="Mirror an exact GitHub branch SHA to GitCode (GitHub merged-PR trigger)",
     )
     sync_branch.add_argument("--github-repo", required=True, help="e.g. mindspore-ai/hyper-parallel")
-    sync_branch.add_argument("--branch", default="master", help="Branch to align (default master)")
+    sync_branch.add_argument(
+        "--branch",
+        default="master",
+        help="Source and target branch when both names match (default master)",
+    )
+    sync_branch.add_argument(
+        "--source-branch",
+        help="GitHub source branch (overrides --branch)",
+    )
+    sync_branch.add_argument(
+        "--target-branch",
+        help="GitCode target branch (overrides --branch)",
+    )
     sync_branch.set_defaults(func=cmd_sync_branch)
 
     args = parser.parse_args(argv)
