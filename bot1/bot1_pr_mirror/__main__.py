@@ -121,6 +121,7 @@ def cmd_handle(args: argparse.Namespace) -> int:
     if event is None:
         print("unsupported or invalid event", file=sys.stderr)
         return 2
+    outcome = None
     with _handler_factory(config) as handler:
         if event.is_cleanup:
             result = handler.handle(event)
