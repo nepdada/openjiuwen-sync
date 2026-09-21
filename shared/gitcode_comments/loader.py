@@ -152,7 +152,10 @@ def _fetch_pull_comments(
     pr_number: int,
     comment_type: Optional[str] = None,
 ) -> list[GitCodeComment]:
-    params: dict[str, object] = {"per_page": 100}
+    # direction=desc makes page 1 hold the NEWEST comments. Huge MRs (100+
+    # comments) would otherwise bury fresh CI updates on later pages that
+    # single-page fetches never reach, silently stalling writeback.
+    params: dict[str, object] = {"per_page": 100, "direction": "desc"}
     if comment_type:
         params["comment_type"] = comment_type
     source = f"pulls:{comment_type or 'all'}"

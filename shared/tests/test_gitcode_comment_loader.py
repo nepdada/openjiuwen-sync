@@ -112,3 +112,28 @@ def test_list_merge_request_comments_soft_fails_issue_429() -> None:
         include_issue_comments=True,
     )
     assert any(item.comment_id == "9" for item in comments)
+
+
+def test_fetch_pull_comments_requests_newest_first_direction() -> None:
+    """page 1 must hold the NEWEST comments so 100+ comment MRs stay fresh."""
+    client = MagicMock()
+    client.base_url = "https://api.gitcode.com/api/v5"
+    client.request.return_value = []
+
+    list_merge_request_comments(
+        client,
+        owner="org",
+        repo="mirror",
+        mr_number=1588,
+        include_issue_comments=False,
+    )
+
+    pull_calls = [
+        call for call in client.request.call_args_list
+        if "discussions" not in str(call.args[1])
+    ]
+    assert pull_calls, "expected pulls comments requests"
+    for call in pull_calls:
+        params = call.kwargs["params"]
+        assert params["direction"] == "desc", params
+        assert params["per_page"] == 100
