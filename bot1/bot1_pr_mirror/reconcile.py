@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
 
     config = load_config()
     owner, repo = GitHubPRClient.split_repo(args.github_repo)
-    target = config.mirror_map.resolve_github_repo(args.github_repo)
+    target = config.mirror_map.resolve(args.github_repo)
     if target is None:
         print(
             json.dumps(
