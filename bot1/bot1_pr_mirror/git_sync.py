@@ -15,6 +15,13 @@ class GitSyncError(RuntimeError):
     pass
 
 
+# Remote URLs already embed the token (x-access-token:{token}@... / oauth2:{token}@...).
+# A stale credential helper (e.g. Git Credential Manager on headless Linux) only
+# breaks auth with "No credential store has been selected." — disable it per
+# invocation. An empty ``-c credential.helper=`` resets all helpers.
+_GIT_BASE = ("git", "-c", "credential.helper=")
+
+
 class GitMirrorSync:
     def __init__(
         self,
@@ -34,7 +41,7 @@ class GitMirrorSync:
 
     def _run_once(self, args: list[str], *, cwd: Path | None = None) -> str:
         result = subprocess.run(
-            ["git", *args],
+            [*_GIT_BASE, *args],
             cwd=cwd or self._workdir,
             capture_output=True,
             text=True,

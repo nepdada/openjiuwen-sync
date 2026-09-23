@@ -17,6 +17,13 @@ class GitSyncTimeoutError(GitSyncError):
     """Raised when a git subprocess exceeds ``command_timeout_seconds``."""
 
 
+# Remote URLs already embed the token (oauth2:{token}@...). A stale credential
+# helper (e.g. Git Credential Manager on headless Linux) only breaks auth with
+# "No credential store has been selected." — disable it per-invocation. An
+# empty ``-c credential.helper=`` is the documented way to reset all helpers.
+_GIT_BASE = ("git", "-c", "credential.helper=")
+
+
 class GitCodeToGitHubSync:
     def __init__(
         self,
@@ -37,7 +44,7 @@ class GitCodeToGitHubSync:
         timeout = self._command_timeout_seconds if self._command_timeout_seconds > 0 else None
         try:
             result = subprocess.run(
-                ["git", *args],
+                [*_GIT_BASE, *args],
                 cwd=cwd or self._workdir,
                 capture_output=True,
                 text=True,
@@ -57,7 +64,7 @@ class GitCodeToGitHubSync:
         timeout = self._command_timeout_seconds if self._command_timeout_seconds > 0 else None
         try:
             result = subprocess.run(
-                ["git", "remote"],
+                [*_GIT_BASE, "remote"],
                 cwd=self._workdir,
                 capture_output=True,
                 text=True,

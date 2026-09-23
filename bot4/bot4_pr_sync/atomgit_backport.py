@@ -107,9 +107,14 @@ class _GitWorkdir:
     fork_url: str
     remotes_added: bool = field(default=False)
 
+    # Remote URLs already embed the token. A stale credential helper (e.g. Git
+    # Credential Manager on headless Linux) only breaks auth with "No credential
+    # store has been selected." — disable it per invocation.
+    _GIT_BASE = ("git", "-c", "credential.helper=")
+
     def _run(self, args: list[str]) -> str:
         result = subprocess.run(
-            ["git", *args],
+            [*self._GIT_BASE, *args],
             cwd=self.path,
             capture_output=True,
             text=True,
