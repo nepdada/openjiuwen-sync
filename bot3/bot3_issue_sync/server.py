@@ -303,13 +303,16 @@ def start_server(
                 return
             store.bump_pending_attempt(pending_id)
             if pending.source == "gitcode":
-                event = parse_gitcode_webhook(
-                    pending.payload, headers=dict(pending.headers)
-                )
-                if event is None:
-                    action = "skipped"
+                if not getattr(config, "enable_gitcode_to_github_sync", False):
+                    action = "gitcode_to_github_sync_disabled"
                 else:
-                    action = processor.process(event)
+                    event = parse_gitcode_webhook(
+                        pending.payload, headers=dict(pending.headers)
+                    )
+                    if event is None:
+                        action = "skipped"
+                    else:
+                        action = processor.process(event)
             elif pending.source == "github":
                 if reverse_processor is None:
                     action = "reverse_disabled"
@@ -425,6 +428,18 @@ def start_server(
 
             body = self._read_body()
             if body is None:
+                return
+            if kind == "gitcode" and not getattr(
+                config, "enable_gitcode_to_github_sync", False
+            ):
+                self._write_json(
+                    {
+                        "ok": True,
+                        "source": "gitcode",
+                        "action": "skipped",
+                        "reason": "gitcode_to_github_sync_disabled",
+                    }
+                )
                 return
             if kind == "github":
                 signature = self.headers.get("X-Hub-Signature-256", "")

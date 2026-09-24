@@ -98,7 +98,22 @@ def cmd_handle(args: argparse.Namespace) -> int:
     if source == "github":
         event_name = _default_github_event_name(payload, event_name)
 
-    config = load_config(require_github_app=(source != "github"))
+    # One-shot Jenkins handling is GitHub -> GitCode by default and therefore
+    # must not require a GitHub App. The legacy GitCode source checks for App
+    # credentials below only when that direction is explicitly enabled.
+    config = load_config(require_github_app=False)
+    if source == "gitcode" and not config.enable_gitcode_to_github_sync:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "source": "gitcode",
+                    "action": "skipped",
+                    "reason": "gitcode_to_github_sync_disabled",
+                }
+            )
+        )
+        return 0
     store = get_state_store(
         config.state_file,
         reload_on_save=config.state_reload_on_save,
@@ -225,7 +240,7 @@ def cmd_serve(_: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Bot 3: GitCode issues to GitHub")
+    parser = argparse.ArgumentParser(description="Bot 3: GitHub issues to GitCode")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command, handler, help_text in (
         ("serve", cmd_serve, "Run the GitCode webhook HTTP server"),

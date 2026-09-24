@@ -137,7 +137,7 @@ main() {
 
   if [[ "$event_name" == "pull_request" && -n "$payload_file" ]]; then
     case "$action" in
-      opened|synchronize|reopened|closed|edited)
+      opened|synchronize|reopened|closed|edited|labeled|unlabeled)
         log "handle webhook payload action=$action repo=${github_repo:-unknown} pr=${github_pr:-unknown}"
         exec "$PYTHON_BIN" -m bot1_pr_mirror handle "$payload_file" --delivery-id "$delivery_id"
         ;;

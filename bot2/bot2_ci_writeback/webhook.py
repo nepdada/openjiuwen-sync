@@ -487,6 +487,7 @@ class WebhookServer:
         self._reconcile_interval = reconcile_interval_seconds
         self._mirror_map = mirror_map
         self._enable_github_comment_sync = False
+        self._enable_gitcode_to_github_sync = False
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._stop = threading.Event()
         self._reconcile_thread: Optional[threading.Thread] = None
@@ -725,6 +726,16 @@ class WebhookServer:
                 body = self.rfile.read(length)
 
                 if kind == "gitcode":
+                    if not server_self._enable_gitcode_to_github_sync:
+                        self._write_json(
+                            {
+                                "ok": True,
+                                "source": "gitcode",
+                                "ignored": True,
+                                "reason": "gitcode_to_github_sync_disabled",
+                            }
+                        )
+                        return
                     token = self.headers.get("X-GitCode-Token") or self.headers.get(
                         "X-Gitlab-Token"
                     ) or ""
@@ -1079,6 +1090,9 @@ def start_webhook_server(config: Bot2Config, store: StateStore) -> WebhookServer
         mirror_map=config.mirror_map,
     )
     server._enable_github_comment_sync = config.enable_github_comment_sync  # noqa: SLF001
+    server._enable_gitcode_to_github_sync = (  # noqa: SLF001
+        config.enable_gitcode_to_github_sync
+    )
     if config.uses_github_app and config.github_app is not None:
         log(
             "bot2",

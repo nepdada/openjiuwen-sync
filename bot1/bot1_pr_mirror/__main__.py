@@ -242,7 +242,15 @@ def main(argv: list[str] | None = None) -> int:
     handle_pr.add_argument(
         "--action",
         default="synchronize",
-        choices=["opened", "synchronize", "reopened", "closed", "edited"],
+        choices=[
+            "opened",
+            "synchronize",
+            "reopened",
+            "closed",
+            "edited",
+            "labeled",
+            "unlabeled",
+        ],
         help="Action to simulate after fetching the PR",
     )
     handle_pr.add_argument("--delivery-id", default="", help="Jenkins delivery/build id")

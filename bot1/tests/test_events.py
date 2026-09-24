@@ -36,5 +36,18 @@ def test_parse_fork_pr_event() -> None:
 
 
 def test_ignores_unsupported_action() -> None:
-    payload = {"action": "labeled", "pull_request": {}, "repository": {}}
+    payload = {"action": "assigned", "pull_request": {}, "repository": {}}
     assert parse_pull_request_event(payload) is None
+
+
+def test_accepts_label_actions() -> None:
+    payload = json.loads((FIXTURES / "pull_request_opened.json").read_text())
+    payload["action"] = "labeled"
+    payload["pull_request"]["labels"] = [
+        {"name": "area/ci"},
+        {"name": "kind/bug"},
+    ]
+    event = parse_pull_request_event(payload)
+    assert event is not None
+    assert event.action == "labeled"
+    assert event.labels == ("area/ci", "kind/bug")

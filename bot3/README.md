@@ -1,5 +1,7 @@
 # Bot 3 — GitCode ↔ GitHub Issue 同步
 
+> 当前生产方向为 GitHub → GitCode，并由 Jenkins 单次脚本触发。`BOT3_ENABLE_GITCODE_TO_GITHUB_SYNC=false` 禁止 GitCode 反向写回 GitHub，`BOT3_ENABLE_REVERSE_STATE_SYNC=true` 会同步 GitHub 的关闭/重开和评论删除。
+
 把 GitCode **原生 Issue** 搬运到映射后的 GitHub 仓（创建 / 更新 / 关闭 / 重开），并同步评论、标签、优先级、Issue 类型。使用 **GitHub App** installation token（与 Bot 2 同一 App 家族，不是 PAT）。
 
 **「安全漏洞」及 private / confidential issue 不同步。**

@@ -32,6 +32,7 @@ def _config(tmp_path) -> Bot2Config:
         listen_host="127.0.0.1",
         listen_port=8081,
         webhook_secret="",
+        enable_gitcode_to_github_sync=True,
     )
 
 
@@ -739,3 +740,22 @@ def test_label_sync_leaves_cla_labels_on_github_untouched(tmp_path) -> None:
     assert all(o.reason != "label_sync" for o in outcomes)
     github.remove_label.assert_not_called()
     github.add_labels.assert_not_called()
+
+
+def test_one_way_mode_never_writes_gitcode_snapshot_back_to_github(tmp_path) -> None:
+    config = replace(
+        _config(tmp_path),
+        enable_gitcode_to_github_sync=False,
+        enable_github_comment_sync=False,
+    )
+    store = StateStore(config.state_file)
+    github = MagicMock()
+
+    with CIResultProcessor(config, store, github_client=github) as processor:
+        outcomes = processor.process_snapshot(_snapshot(CIStatus.SUCCESSFUL))
+
+    assert [outcome.reason for outcome in outcomes] == ["no_new_ci_comments"]
+    github.current_head_sha.assert_not_called()
+    github.create_pr_comment.assert_not_called()
+    github.add_labels.assert_not_called()
+    github.remove_label.assert_not_called()

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Run Bot3 from a Jenkins job. It processes one GitCode/GitHub issue webhook
-# payload directly on the Jenkins node.
+# Run Bot3's GitHub Issue/comment -> GitCode path on the Jenkins node.
+# GitCode-originated webhooks are deliberately not accepted here.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -61,15 +61,17 @@ main() {
   : "${BOT4_STATE_FILE:=${OPENJIUWEN_SYNC_DATA_ROOT}/bot4/bot4-pr-state.json}"
   : "${BOT0_STATE_FILE:=${OPENJIUWEN_SYNC_DATA_ROOT}/bot0/bot0-state.json}"
   export OPENJIUWEN_SYNC_DATA_ROOT BOT3_DATA_DIR BOT1_STATE_FILE BOT4_STATE_FILE BOT0_STATE_FILE
+  export BOT3_ENABLE_REVERSE_STATE_SYNC=true
+  export BOT3_ENABLE_GITCODE_TO_GITHUB_SYNC=false
   mkdir -p "$BOT3_DATA_DIR"
 
   local payload_file=""
   payload_file="$(payload_file_from_env "$TMP_DIR/webhook.json" || true)"
   [[ -n "$payload_file" ]] || die "WEBHOOK_PAYLOAD_FILE, WEBHOOK_PAYLOAD, GITHUB_EVENT_PATH or payload is required"
 
-  local source="${BOT3_WEBHOOK_SOURCE:-auto}"
+  local source="github"
   local event_name="${GITHUB_EVENT_NAME:-${X_GITHUB_EVENT:-}}"
-  log "handle issue webhook source=$source event=${event_name:-auto}"
+  log "handle GitHub issue webhook event=${event_name:-auto}"
   exec "$PYTHON_BIN" -m bot3_issue_sync handle "$payload_file" \
     --source "$source" \
     --github-event "$event_name"

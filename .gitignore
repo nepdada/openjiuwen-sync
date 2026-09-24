@@ -29,6 +29,7 @@ bot0/data/
 bot1/data/
 bot2/data/
 bot3/data/
+.openjiuwen-sync-data/
 **/bot*-state.json
 **/state.json
 

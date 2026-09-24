@@ -384,6 +384,7 @@ class PendingPR:
     lfs_warning_posted: bool = False
     mirror_block_reason: str = ""
     blocked_head_sha: str = ""
+    labels: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -408,6 +409,7 @@ class PendingPR:
             "lfs_warning_posted": self.lfs_warning_posted,
             "mirror_block_reason": self.mirror_block_reason,
             "blocked_head_sha": self.blocked_head_sha,
+            "labels": list(self.labels),
         }
 
     @classmethod
@@ -434,6 +436,11 @@ class PendingPR:
             lfs_warning_posted=bool(data.get("lfs_warning_posted")),
             mirror_block_reason=str(data.get("mirror_block_reason") or ""),
             blocked_head_sha=str(data.get("blocked_head_sha") or ""),
+            labels=tuple(
+                str(item).strip()
+                for item in (data.get("labels") or [])
+                if str(item).strip()
+            ),
         )
 
     def to_event(self) -> PullRequestEvent:
@@ -452,6 +459,7 @@ class PendingPR:
             pr_url=self.pr_url,
             github_user=self.github_user,
             pr_body=self.pr_body,
+            labels=self.labels,
         )
 
 

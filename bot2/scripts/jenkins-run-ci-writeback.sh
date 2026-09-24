@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Run Bot2 from a Jenkins job. For GitCode MR/comment/CI webhooks this tries to
-# target one MR; otherwise it falls back to a single full scan.
+# Run Bot2's GitHub PR comment/review -> GitCode path from a Jenkins job.
+# GitCode-originated webhooks are deliberately not accepted here.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -41,31 +41,6 @@ payload_file_from_env() {
   fi
 }
 
-extract_gitcode_pr() {
-  local file="$1"
-  [[ -n "$file" && -f "$file" ]] || return 0
-  "$PYTHON_BIN" - "$file" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    payload = json.load(fh)
-
-mr = payload.get("merge_request")
-if not isinstance(mr, dict):
-    attrs = payload.get("object_attributes")
-    if isinstance(attrs, dict) and isinstance(attrs.get("merge_request"), dict):
-        mr = attrs["merge_request"]
-
-number = ""
-if isinstance(mr, dict):
-    number = mr.get("iid") or mr.get("number") or ""
-if not number and isinstance(payload.get("pull_request"), dict):
-    number = payload["pull_request"].get("number") or ""
-print(number or "")
-PY
-}
-
 main() {
   TMP_DIR="$(mktemp -d)"
   export PYTHONPATH="${ROOT}/bot2:${ROOT}/bot1:${ROOT}/bot4:${ROOT}:${ROOT}/GitCode-API${PYTHONPATH:+:${PYTHONPATH}}"
@@ -82,31 +57,22 @@ main() {
   : "${BOT1_STATE_FILE:=${BOT1_DATA_DIR}/bot1-state.json}"
   : "${BOT2_STATE_FILE:=${BOT2_DATA_DIR}/bot2-state.json}"
   export OPENJIUWEN_SYNC_DATA_ROOT BOT1_DATA_DIR BOT2_DATA_DIR BOT1_STATE_FILE BOT2_STATE_FILE
+  export BOT2_ENABLE_GITHUB_COMMENT_SYNC=true
+  export BOT2_ENABLE_GITCODE_TO_GITHUB_SYNC=false
   mkdir -p "$BOT1_DATA_DIR" "$BOT2_DATA_DIR"
 
   local payload_file=""
   payload_file="$(payload_file_from_env "$TMP_DIR/webhook.json" || true)"
   if [[ -n "$payload_file" ]]; then
-    local source="${BOT2_WEBHOOK_SOURCE:-auto}"
+    local source="github"
     local github_event="${GITHUB_EVENT_NAME:-${GITHUB_EVENT:-${X_GITHUB_EVENT:-${HTTP_X_GITHUB_EVENT:-}}}}"
     log "handle webhook source=$source event=${github_event:-auto}"
     exec "$PYTHON_BIN" -m bot2_ci_writeback handle "$payload_file" \
       --source "$source" \
       --github-event "$github_event"
   fi
-
-  local gitcode_pr="${GITCODE_PR:-${GITCODE_MR:-}}"
-  if [[ -z "$gitcode_pr" ]]; then
-    gitcode_pr="$(extract_gitcode_pr "$payload_file" || true)"
-  fi
-
-  if [[ -n "$gitcode_pr" ]]; then
-    log "run one GitCode PR scan gitcode_pr=$gitcode_pr"
-    exec "$PYTHON_BIN" -m bot2_ci_writeback once --gitcode-pr "$gitcode_pr"
-  fi
-
-  log "run one full scan"
-  exec "$PYTHON_BIN" -m bot2_ci_writeback once
+  echo "[jenkins-bot2] ERROR: a GitHub webhook payload is required" >&2
+  exit 1
 }
 
 main "$@"

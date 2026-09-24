@@ -574,17 +574,20 @@ class CIResultProcessor:
             f"targeted {target.gitcode_owner}/{target.gitcode_repo}!{gitcode_pr}"
         )
         outcomes: list[ProcessOutcome] = []
-        # Always retry queued writebacks for this MR, even when terminal — full
-        # comment/CI sync is skipped below to avoid empty-map duplicates.
-        outcomes.extend(self._drain_pending(only_sync_key=sync_key))
+        # Pending writebacks and CLA mutations belong to the legacy
+        # GitCode -> GitHub path. They are intentionally dormant in one-way
+        # Jenkins mode.
+        if self._config.enable_gitcode_to_github_sync:
+            outcomes.extend(self._drain_pending(only_sync_key=sync_key))
         if self._skip_terminal_pr(sync_key, context=context):
             if outcomes:
                 self._store.save()
             return outcomes
 
         scanner = self._scanner_for(target)
-        cla = GitCodeClaLabelService(self._get_gitcode(target), target)
-        cla.maybe_flip_cla_label(gitcode_pr)
+        if self._config.enable_gitcode_to_github_sync:
+            cla = GitCodeClaLabelService(self._get_gitcode(target), target)
+            cla.maybe_flip_cla_label(gitcode_pr)
 
         synced = self._get_synced_comment_ids(
             target.gitcode_owner, target.gitcode_repo, gitcode_pr
@@ -904,32 +907,35 @@ class CIResultProcessor:
         meta = snapshot.metadata
         outcomes: list[ProcessOutcome] = []
 
-        terminal_writeback = False
-        for ci in snapshot.ci_results:
-            outcome = self._process_ci_result(snapshot, ci, sync_key)
-            outcomes.append(outcome)
-            if (
-                outcome.writeback_ok
-                and not outcome.skipped
-                and not outcome.stale
-                and ci.status.is_terminal
-            ):
-                terminal_writeback = True
+        if self._config.enable_gitcode_to_github_sync:
+            terminal_writeback = False
+            for ci in snapshot.ci_results:
+                outcome = self._process_ci_result(snapshot, ci, sync_key)
+                outcomes.append(outcome)
+                if (
+                    outcome.writeback_ok
+                    and not outcome.skipped
+                    and not outcome.stale
+                    and ci.status.is_terminal
+                ):
+                    terminal_writeback = True
 
-        # Label sync is independent of CI comments: GitCode may flip to
-        # ci-running (or terminal) while comments are already synced.
-        # Never let a stale ci-running snapshot undo a terminal writeback from
-        # the same pass (GitHub: added/removed both ci-failed and ci-running).
-        label_outcome = self._maybe_sync_labels(
-            snapshot,
-            sync_key,
-            suppress_running=terminal_writeback,
-        )
-        if label_outcome is not None:
-            outcomes.append(label_outcome)
+            # Legacy GitCode label/CI writeback is explicitly gated. GitHub
+            # labels are mirrored to GitCode by Bot1 instead.
+            label_outcome = self._maybe_sync_labels(
+                snapshot,
+                sync_key,
+                suppress_running=terminal_writeback,
+            )
+            if label_outcome is not None:
+                outcomes.append(label_outcome)
 
         if self._config.enable_github_comment_sync:
             outcomes.extend(self._reverse_sync_snapshot(snapshot))
+        if (
+            self._config.enable_gitcode_to_github_sync
+            and self._config.enable_github_comment_sync
+        ):
             outcomes.extend(self._resolve_sync_snapshot(snapshot))
 
         if outcomes:

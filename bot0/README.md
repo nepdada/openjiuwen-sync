@@ -1,5 +1,7 @@
 # Bot 0 — GitCode 合入 → GitHub 分支同步
 
+> 当前生产模式已切换为 GitHub → GitCode 单向 Jenkins 同步。生产仅使用 `scripts/jenkins-run-github-merge-sync.sh`；下文 GitCode → GitHub 服务说明属于迁移期兼容能力，不再部署。
+
 生产默认 **`serve`**：只听 GitCode **PR 合入 webhook**，不轮询已合入 PR。把 GitCode **target branch** 同步到 GitHub 同名分支，并按 PR 类型做 GitHub 侧收尾。
 
 如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot0 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-gitcode-merge-sync.sh`。

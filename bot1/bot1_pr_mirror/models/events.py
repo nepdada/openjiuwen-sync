@@ -5,7 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-SUPPORTED_ACTIONS = frozenset({"opened", "synchronize", "reopened", "closed", "edited"})
+SUPPORTED_ACTIONS = frozenset(
+    {
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+        "edited",
+        "labeled",
+        "unlabeled",
+    }
+)
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,7 @@
 # Bot 1 — GitHub PR → GitCode 镜像 PR
 
+> 当前生产只通过 Jenkins 单次脚本触发；`pull_request` 的 `labeled` / `unlabeled` 事件也会把 GitHub 普通标签对齐到 GitCode，并保留 GitCode CI/CLA 管理标签。
+
 监听 GitHub `pull_request`（`opened` / `synchronize` / `reopened` / `closed`），把符合条件的 PR 当前 `head_sha` 推到 GitCode，创建**镜像 PR** 供 CodeArts CI，并在 GitHub PR 关闭时清理镜像 PR / 临时分支。
 
 如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，生产不要部署 Bot1 常驻服务，直接让 Jenkins webhook job 执行 `scripts/jenkins-run-pr-mirror.sh`。

@@ -45,6 +45,7 @@ def _config(tmp_path: Path, **overrides: Any) -> Bot3Config:
         host="127.0.0.1",
         port=0,
         webhook_secret="secret",
+        enable_gitcode_to_github_sync=True,
         enable_reopen_sync=True,
         api_retry_attempts=1,
         api_timeout_seconds=5,

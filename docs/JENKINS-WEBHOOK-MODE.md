@@ -1,140 +1,136 @@
-# Jenkins Webhook Mode
+# Jenkins 单向同步模式
 
-当只有 Jenkins 节点能访问 GitHub / GitCode 外网时，不要把 Bot 服务部署到无法出网的服务器上。Webhook 入口和实际同步动作都应在 Jenkins 执行：
+生产链路固定为：
 
 ```text
-GitHub / GitCode webhook -> Jenkins job -> repo scripts -> python -m botX ...
+GitHub webhook → Jenkins Job → scripts/jenkins-run-github-sync.sh → GitCode
 ```
 
-## Bot1：GitHub PR -> GitCode 镜像 PR
+GitHub 是唯一事实源。不要再把 GitCode webhook 配置到 Jenkins，也不要在生产启动 Bot0/1/2/3 的 `serve` / `poll`。
 
-Jenkins job 中 checkout 本仓库后执行：
+## 1. Jenkins Job
 
-```bash
-python -m pip install -e GitCode-API -e bot1
-bot1/scripts/jenkins-run-pr-mirror.sh
-```
-
-脚本会自动使用 `$WORKSPACE/bot1/bot1.env`（如果存在），并自动创建默认数据目录 `$WORKSPACE/.openjiuwen-sync-data/bot1`。如果 Jenkins workspace 会被清理，建议显式指定一个 Jenkins 节点上的持久目录：
+Job checkout 本仓库后执行：
 
 ```bash
+set -Eeuo pipefail
+
+python -m pip install -e GitCode-API -e bot0 -e bot1 -e bot2 -e bot3
+
 export OPENJIUWEN_SYNC_DATA_ROOT="$JENKINS_HOME/openjiuwen-sync-data"
-bot1/scripts/jenkins-run-pr-mirror.sh
+export BOT_MIRROR_MAP="github_org/repo:gitcode_org/repo"
+export ENV_FILE="$WORKSPACE/jenkins-sync.env"
+
+bash scripts/jenkins-run-github-sync.sh
 ```
 
-推荐让 Jenkins webhook 插件把原始请求体传给 `WEBHOOK_PAYLOAD` 或保存成文件并设置 `WEBHOOK_PAYLOAD_FILE`。脚本也兼容常见变量：
+Webhook 插件需要把原始 JSON 请求体放入以下任一变量：
 
+- `WEBHOOK_PAYLOAD_FILE`
+- `WEBHOOK_PAYLOAD`
 - `GITHUB_EVENT_PATH`
 - `payload`
-- `GITHUB_REPO` + `GITHUB_PR`
-- `CHANGE_ID`
 
-还需要配置 GitCode 目标仓库，任选一种：
+事件名通过 `GITHUB_EVENT_NAME` 传入最佳；也兼容 `GITHUB_EVENT`、`X_GITHUB_EVENT`、`HTTP_X_GITHUB_EVENT`。常见 payload 可在缺少事件名时自动识别。
+
+## 2. GitHub webhook 事件
+
+Webhook 至少订阅：
+
+- Pushes
+- Pull requests
+- Issues
+- Issue comments
+- Pull request review comments
+- Pull request reviews
+- Pull request review threads
+
+路由规则：
+
+| 事件 | 脚本 | 行为 |
+|---|---|---|
+| `push` | `bot0/scripts/jenkins-run-github-merge-sync.sh` | 同步 `refs/heads/*`；忽略 tag 和删除事件 |
+| `pull_request` | `bot1/scripts/jenkins-run-pr-mirror.sh` | 处理 opened/synchronize/reopened/edited/labeled/unlabeled/closed |
+| PR `issue_comment`、Review 相关事件 | `bot2/scripts/jenkins-run-ci-writeback.sh` | 评论/Review 创建、编辑、删除及 resolve 状态同步到 GitCode |
+| `issues`、普通 Issue `issue_comment` | `bot3/scripts/jenkins-run-issue-sync.sh` | Issue、评论、标签、类型、优先级和关闭/重开同步到 GitCode |
+
+合入 PR 通常还会产生 `push` 事件。总入口也会在 `pull_request.closed + merged=true` 时执行一次分支同步作为兜底，操作是幂等的。
+
+## 3. 单向保护
+
+Jenkins 子脚本会强制设置：
 
 ```bash
-export BOT_MIRROR_MAP="rainyhorse/openJiuwen:gitcode_owner/gitcode_repo"
+BOT2_ENABLE_GITHUB_COMMENT_SYNC=true
+BOT2_ENABLE_GITCODE_TO_GITHUB_SYNC=false
+BOT3_ENABLE_REVERSE_STATE_SYNC=true
+BOT3_ENABLE_GITCODE_TO_GITHUB_SYNC=false
 ```
 
-或者在已有 `GITHUB_REPO=rainyhorse/openJiuwen` 时只配置：
+Bot2/Bot3 的命令行入口在旧方向关闭时也会跳过 GitCode 来源事件。`bot4` 和 `bot5` 不属于新的生产链路，不应配置 Job。
+
+## 4. 凭据
+
+推荐通过 Jenkins Credentials 注入文件变量：
 
 ```bash
-export GITCODE_REPO="gitcode_owner/gitcode_repo"
+GITHUB_TOKEN_FILE=/path/to/github-token
+GITCODE_TOKEN_FILE=/path/to/gitcode-token
 ```
 
-第二种写法会由脚本自动生成 `BOT_MIRROR_MAP=$GITHUB_REPO:$GITCODE_REPO`。
+也可使用 `GITHUB_TOKEN`、`GITCODE_ACCESS_TOKEN` / `GITCODE_TOKEN`。Bot1 如果把临时 PR 分支推到独立 GitCode 仓库，还需 `GITCODE_BRANCH_TOKEN`。
 
-如果 Jenkins 只能拿到 PR 号，没有完整 webhook payload，脚本会调用：
+仅执行 GitHub → GitCode Issue 同步时不需要 GitHub App 私钥；GitHub API 读取可使用 PAT。请勿把 token 或私钥提交到仓库。
+
+## 5. 仓库映射
 
 ```bash
-python -m bot1_pr_mirror handle-pr --github-repo "$GITHUB_REPO" --github-pr "$GITHUB_PR"
+export BOT_MIRROR_MAP="github_org/repo:gitcode_org/repo"
 ```
 
-也就是说，GitHub / GitCode API 和 git push 都发生在 Jenkins 节点上。
-
-若只是临时验证 Jenkins webhook 链路，GitHub PR 的 CLA Assistant 还没通过时可以显式设置：
-```bash
-export BOT1_SKIP_CLA_CHECK=1
-```
-开启后 Bot1 不再因 GitHub `license/cla` / `CLA Assistant` 状态失败而停在 `cla_not_signed`；生产环境建议保持关闭。
-
-## Bot0：GitCode 合入 -> GitHub 分支同步
+多仓用空格分隔：
 
 ```bash
-python -m pip install -e GitCode-API -e bot0
-bot0/scripts/jenkins-run-gitcode-merge-sync.sh
+export BOT_MIRROR_MAP="gh/a:gc/a gh/b:gc/b"
 ```
 
-Jenkins webhook job 推荐把 GitCode merge / push payload 传给 `WEBHOOK_PAYLOAD_FILE` 或 `WEBHOOK_PAYLOAD`。没有 payload 时，脚本会执行一次 `python -m bot0_gitcode_sync poll-once` 作为后备扫描。
-
-## Bot2：GitCode CI / 评论 -> GitHub 回写
-
-Bot2 已有单次扫描命令，可先用 Jenkins job 包装：
+Bot1 使用独立分支仓时：
 
 ```bash
-python -m pip install -e GitCode-API -e bot1 -e bot2
-bot2/scripts/jenkins-run-ci-writeback.sh
+export BOT_MIRROR_MAP="gh/a:gc/a@gc/bot1-branches-a"
 ```
 
-GitHub PR 评论、review 评论、review submitted / resolve 事件也走 Bot2，不走 Bot3。GitHub webhook 需要把 `issue_comment`、`pull_request_review_comment`、`pull_request_review`、`pull_request_review_thread` 事件触发到 Bot2 Jenkins job。
+## 6. 持久状态与并发
 
-Bot2 脚本同样会自动使用 `$WORKSPACE/bot2/bot2.env`，并创建：
+所有 Job 必须共享同一个持久根目录：
 
-```bash
-$OPENJIUWEN_SYNC_DATA_ROOT/bot1
-$OPENJIUWEN_SYNC_DATA_ROOT/bot2
-```
-
-如果传入 webhook payload，脚本会执行 `python -m bot2_ci_writeback handle <payload>` 并按 GitHub / GitCode 事件定向处理；没有 payload 时才回退到 `python -m bot2_ci_writeback once`。
-
-## Bot3：GitCode / GitHub Issue 同步
-
-```bash
-python -m pip install -e GitCode-API -e bot1 -e bot3 -e bot4
-bot3/scripts/jenkins-run-issue-sync.sh
-```
-
-脚本需要一个 issue webhook payload，并调用：
-
-```bash
-python -m bot3_issue_sync handle <payload> --source auto
-```
-
-GitHub 反向 webhook 建议同时传 `GITHUB_EVENT_NAME=issues` 或 `issue_comment`；也可设置 `BOT3_WEBHOOK_SOURCE=github` / `gitcode` 强制来源。
-
-Bot3 的 GitCode -> GitHub 方向需要配置 GitHub App：`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` 或 `GITHUB_APP_PRIVATE_KEY_FILE`。GitHub -> GitCode 反向 Jenkins job 只需要 GitCode token 与 `BOT_MIRROR_MAP`，不会强制要求 GitHub App。
-
-## Bot4：GitCode open PR -> GitHub PR
-
-```bash
-python -m pip install -e GitCode-API -e bot1 -e bot3 -e bot4
-bot4/scripts/jenkins-run-pr-sync.sh
-```
-
-脚本需要 GitCode PR webhook payload，并调用：
-
-```bash
-python -m bot4_pr_sync handle <payload>
-```
-
-## Bot5：GitCode Release -> GitHub Release
-
-Bot5 本来就是一次性进程，在 Jenkins 中可用定时 job 替代 K8s CronJob：
-
-```bash
-python -m pip install -e GitCode-API -e bot1 -e bot3 -e bot4 -e bot5
-bot5/scripts/jenkins-run-release-sync.sh
-```
-
-## 状态文件
-
-Jenkins 化之后，状态文件必须放在 Jenkins 节点可持久化的位置，例如：
-
-```bash
-$OPENJIUWEN_SYNC_DATA_ROOT/bot1/bot1-state.json
+```text
 $OPENJIUWEN_SYNC_DATA_ROOT/bot0/bot0-state.json
+$OPENJIUWEN_SYNC_DATA_ROOT/bot1/bot1-state.json
 $OPENJIUWEN_SYNC_DATA_ROOT/bot2/bot2-state.json
 $OPENJIUWEN_SYNC_DATA_ROOT/bot3/bot3-issue-state.json
-$OPENJIUWEN_SYNC_DATA_ROOT/bot4/bot4-pr-state.json
 ```
 
-如果不同 bot 互相读取 state，例如 Bot2 读取 Bot1 的镜像映射，路径要在 Jenkins job 环境变量中显式对齐。
+Bot2 读取 Bot1 的 PR 映射，Bot1 读取 Bot3 的 Issue 映射。不要把状态仅放在可能被清理的 workspace 中。
+
+同一仓库建议在 Jenkins 启用 `disableConcurrentBuilds()`。如果必须并发，至少保证同一 PR/Issue 的事件按顺序执行，否则编辑/删除事件可能先于创建事件。
+
+## 7. 分脚本调试
+
+可以绕过总入口单独重放 GitHub webhook：
+
+```bash
+GITHUB_EVENT_NAME=pull_request \
+WEBHOOK_PAYLOAD_FILE=/tmp/pull_request.json \
+bash bot1/scripts/jenkins-run-pr-mirror.sh
+
+GITHUB_EVENT_NAME=issue_comment \
+WEBHOOK_PAYLOAD_FILE=/tmp/pr_comment.json \
+bash bot2/scripts/jenkins-run-ci-writeback.sh
+
+GITHUB_EVENT_NAME=issues \
+WEBHOOK_PAYLOAD_FILE=/tmp/issues.json \
+bash bot3/scripts/jenkins-run-issue-sync.sh
+```
+
+脚本返回非零时让 Jenkins 构建失败，不要吞掉退出码；GitHub webhook 可由 Jenkins 插件或人工重放。

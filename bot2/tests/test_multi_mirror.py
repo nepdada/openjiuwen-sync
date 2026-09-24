@@ -31,6 +31,7 @@ def _config(tmp_path) -> Bot2Config:
         listen_host="127.0.0.1",
         listen_port=8081,
         webhook_secret="",
+        enable_gitcode_to_github_sync=True,
     )
 
 

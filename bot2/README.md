@@ -1,5 +1,7 @@
 # Bot 2 — PR 评论同步 + CI 回写
 
+> 当前生产只启用 GitHub → GitCode PR 评论/Review，并由 Jenkins 单次脚本触发。`BOT2_ENABLE_GITCODE_TO_GITHUB_SYNC=false` 时不会把 GitCode 评论、CI 或标签写回 GitHub；下文双向/CI 回写说明仅用于迁移兼容。
+
 生产默认 **`serve`**：GitCode / GitHub **webhook 为主**，后台 **reconcile 定时扫描兜底**（`BOT2_RECONCILE_INTERVAL_SECONDS`，默认 900s；启动后先等一个 interval 再扫）。独立的 `poll` 命令是无 webhook 时的后备，生产不用。
 
 如果只有 Jenkins 节点能访问 GitHub / GitCode 外网，不要在普通内网服务器部署 Bot2 服务；改由 Jenkins webhook job 执行 `scripts/jenkins-run-ci-writeback.sh`，脚本会调用 `python -m bot2_ci_writeback handle <payload>`，没有 payload 时回退到 `once`。

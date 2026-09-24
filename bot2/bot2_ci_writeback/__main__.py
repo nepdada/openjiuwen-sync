@@ -197,6 +197,9 @@ def cmd_handle(args: argparse.Namespace) -> int:
                 return 0
 
         if source in {"auto", "gitcode"}:
+            if not config.enable_gitcode_to_github_sync:
+                _print_skipped("gitcode_to_github_sync_disabled", source="gitcode")
+                return 0
             target = parse_gitcode_mr_target(payload)
             if target is None:
                 _print_skipped("no_mr_target", source="gitcode")
@@ -253,7 +256,7 @@ def _log_shutdown() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Bot 2: GitCode CI → GitHub writeback")
+    parser = argparse.ArgumentParser(description="Bot 2: GitHub PR comments → GitCode")
     sub = parser.add_subparsers(dest="command", required=True)
 
     poll = sub.add_parser("poll", help="Polling loop (no webhook; not used in production)")

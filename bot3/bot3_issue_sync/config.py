@@ -45,6 +45,9 @@ class Bot3Config:
     gitcode_web_refresh_token: str = ""
     enable_comment_backfill: bool = False
     enable_reverse_state_sync: bool = False
+    # Legacy GitCode -> GitHub issue path. The Jenkins architecture is
+    # GitHub-authoritative and leaves this disabled.
+    enable_gitcode_to_github_sync: bool = False
     github_webhook_secret: str = ""
     ignore_github_actors: frozenset[str] = frozenset()
     github_app_bot_login: str = ""
@@ -232,6 +235,9 @@ def load_config(
         ),
         enable_reverse_state_sync=parse_env_bool(
             os.getenv("BOT3_ENABLE_REVERSE_STATE_SYNC", ""), default=False
+        ),
+        enable_gitcode_to_github_sync=parse_env_bool(
+            os.getenv("BOT3_ENABLE_GITCODE_TO_GITHUB_SYNC", ""), default=False
         ),
         github_webhook_secret=_resolve_github_webhook_secret(),
         ignore_github_actors=frozenset(

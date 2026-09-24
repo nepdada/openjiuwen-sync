@@ -1170,6 +1170,7 @@ class PREventHandler:
             lfs_warning_posted=bool(existing.lfs_warning_posted) if existing else False,
             mirror_block_reason=block_reason,
             blocked_head_sha=blocked_sha,
+            labels=tuple(event.labels),
         )
         self._store.add_pending_pr(pending)
         log(
@@ -1311,6 +1312,7 @@ class PREventHandler:
                 github_user=event.github_user,
                 github_pr_body=self._mirror_source_body(event),
             )
+            mirror.sync_github_labels(existing.gitcode_pr_number, event.labels)
             self._ensure_pr_pair_visibility(
                 github_repo=event.github_repo,
                 github_pr=event.github_pr,
@@ -1430,6 +1432,7 @@ class PREventHandler:
                 )
 
         mirror.mark_github_mirror_label(pr_number)
+        mirror.sync_github_labels(pr_number, event.labels)
         pair_line_ok = self._ensure_pr_pair_visibility(
             github_repo=event.github_repo,
             github_pr=event.github_pr,

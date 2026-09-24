@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Run Bot0's one-shot branch mirror (GitHub -> GitCode) from a Jenkins job
-# triggered by a GitHub `pull_request.closed` webhook. When a PR is MERGED on
-# GitHub, this pushes the exact GitHub branch SHA to GitCode without creating
-# a synthetic merge commit.
+# Run Bot0's one-shot branch mirror (GitHub -> GitCode) from a Jenkins job.
+# Prefer GitHub `push` webhooks so every authoritative branch update is copied;
+# `pull_request.closed` (merged) remains supported as an idempotent fallback.
 #
 # Required env (provided by the Jenkins GitHub plugin / webhook payload):
 #   payload / WEBHOOK_PAYLOAD / WEBHOOK_PAYLOAD_FILE  — the pull_request event
@@ -70,15 +69,40 @@ main() {
     die "no webhook payload found (set payload/WEBHOOK_PAYLOAD/WEBHOOK_PAYLOAD_FILE)"
   fi
 
-  # Extract action, merged flag, repo and base branch from the pull_request payload.
-  local action merged repo base_branch pr_number
-  action="$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str(d.get("action") or ""))' "$payload_file")"
-  merged="$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if ((d.get("pull_request") or {}).get("merged")) else "false")' "$payload_file")"
-  repo="${GITHUB_REPO:-$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("repository") or {}).get("full_name")) or "")' "$payload_file")}"
-  base_branch="$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("pull_request") or {}).get("base") or {}).get("ref") or "master")' "$payload_file")"
-  pr_number="$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("pull_request") or {}).get("number")) or 0)' "$payload_file")"
+  local event_name action merged repo base_branch pr_number deleted ref
+  event_name="${GITHUB_EVENT_NAME:-${GITHUB_EVENT:-${X_GITHUB_EVENT:-${HTTP_X_GITHUB_EVENT:-}}}}"
+  if [[ -z "$event_name" ]]; then
+    event_name="$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print("pull_request" if isinstance(d.get("pull_request"),dict) else ("push" if d.get("ref") else ""))' "$payload_file")"
+  fi
+  action="$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str(d.get("action") or ""))' "$payload_file")"
+  merged="$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if ((d.get("pull_request") or {}).get("merged")) else "false")' "$payload_file")"
+  repo="${GITHUB_REPO:-$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("repository") or {}).get("full_name")) or "")' "$payload_file")}"
+  base_branch="$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("pull_request") or {}).get("base") or {}).get("ref") or "")' "$payload_file")"
+  pr_number="$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("pull_request") or {}).get("number")) or 0)' "$payload_file")"
+  ref="$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str(d.get("ref") or ""))' "$payload_file")"
+  deleted="$($PYTHON_BIN -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("deleted") else "false")' "$payload_file")"
+
+  if [[ "$event_name" == "push" ]]; then
+    if [[ "$deleted" == "true" || "$ref" != refs/heads/* ]]; then
+      log "skip push ref=$ref deleted=$deleted"
+      printf '{"ok": true, "action": "skipped", "reason": "non_branch_or_deleted_push"}\n'
+      exit 0
+    fi
+    base_branch="${ref#refs/heads/}"
+    [[ -n "$repo" ]] || die "could not resolve repository full_name from push payload"
+    log "mirroring GitHub push $repo:$base_branch to GitCode"
+    exec "$PYTHON_BIN" -m bot0_gitcode_sync sync-branch \
+      --github-repo "$repo" \
+      --branch "$base_branch"
+  fi
 
   log "handle GitHub pull_request webhook action=$action merged=$merged repo=$repo pr=$pr_number base=$base_branch"
+
+  if [[ "$event_name" != "pull_request" ]]; then
+    log "skip unsupported GitHub event=$event_name"
+    printf '{"ok": true, "action": "skipped", "reason": "unsupported_event"}\n'
+    exit 0
+  fi
 
   if [[ "$action" != "closed" ]]; then
     log "skip: only closed events carry the merge decision"

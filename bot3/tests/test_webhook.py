@@ -47,6 +47,7 @@ def running_server(tmp_path: Path):
         host="127.0.0.1",
         port=0,
         webhook_secret="",
+        enable_gitcode_to_github_sync=True,
         webhook_max_concurrent=4,
         webhook_queue_max_size=50,
         pending_drain_interval_seconds=0,
@@ -102,6 +103,43 @@ def test_unsupported_webhook_returns_skipped_without_processing(running_server) 
     assert processor.events == []
 
 
+def test_gitcode_webhook_is_disabled_before_processing(tmp_path: Path) -> None:
+    processor = _Processor()
+    config = SimpleNamespace(
+        host="127.0.0.1",
+        port=0,
+        webhook_secret="",
+        enable_gitcode_to_github_sync=False,
+        webhook_max_concurrent=2,
+        webhook_queue_max_size=10,
+        pending_drain_interval_seconds=0,
+    )
+    store = StateStore(tmp_path / "state.json")
+    server = start_server(config, store, processor)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, payload = _request(
+            server,
+            "POST",
+            "/gitcode/webhook",
+            json.dumps({"action": "open"}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert payload == {
+            "ok": True,
+            "source": "gitcode",
+            "action": "skipped",
+            "reason": "gitcode_to_github_sync_disabled",
+        }
+        assert processor.events == []
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
 def test_healthz_returns_ok(running_server) -> None:
     server, _processor, _store = running_server
 
@@ -129,6 +167,7 @@ def test_bad_webhook_secret_returns_unauthorized(tmp_path: Path) -> None:
         host="127.0.0.1",
         port=0,
         webhook_secret="shared-secret",
+        enable_gitcode_to_github_sync=True,
         webhook_max_concurrent=2,
         webhook_queue_max_size=10,
         pending_drain_interval_seconds=0,

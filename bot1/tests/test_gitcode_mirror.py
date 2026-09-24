@@ -270,6 +270,46 @@ def test_mark_github_mirror_label() -> None:
     )
 
 
+def test_sync_github_labels_preserves_gitcode_managed_labels() -> None:
+    client = MagicMock()
+    client.pulls.list_labels.return_value = [
+        {"name": "github-mirror"},
+        {"name": "openJiuwen-cla/yes"},
+        {"name": "old-human-label"},
+    ]
+    client.labels.list.return_value = [{"name": "kind/bug"}]
+    mirror = _service(client)
+
+    mirror.sync_github_labels(12, ("kind/bug", "area/ci"))
+
+    client.labels.create.assert_called_once_with(
+        name="area/ci",
+        color="#ededed",
+        owner="org",
+        repo="mirror",
+    )
+    client.pulls.replace_labels.assert_called_once_with(
+        number=12,
+        labels=["github-mirror", "openJiuwen-cla/yes", "kind/bug", "area/ci"],
+        owner="org",
+        repo="mirror",
+    )
+
+
+def test_sync_github_labels_skips_unchanged_set() -> None:
+    client = MagicMock()
+    client.pulls.list_labels.return_value = [
+        {"name": "github-mirror"},
+        {"name": "kind/bug"},
+    ]
+    client.labels.list.return_value = [{"name": "kind/bug"}]
+    mirror = _service(client)
+
+    mirror.sync_github_labels(12, ("kind/bug",))
+
+    client.pulls.replace_labels.assert_not_called()
+
+
 def test_create_mirror_pr_does_not_assign_testers() -> None:
     client = MagicMock()
     client.pulls.create.return_value = MagicMock(number=9, iid=9)

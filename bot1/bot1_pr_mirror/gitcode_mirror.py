@@ -38,6 +38,15 @@ from shared.utils.sha import normalize_sha
 
 GITCODE_CLA_YES_LABEL = "openJiuwen-cla/yes"
 GITHUB_MIRROR_LABEL = "github-mirror"
+DEFAULT_GITHUB_LABEL_COLOR = "#ededed"
+
+# These labels are owned by the mirror/CI/CLA plumbing on GitCode.  A GitHub
+# label webhook must not remove them when it aligns the user-managed label set.
+GITCODE_MANAGED_LABEL_PREFIXES = (
+    "openJiuwen-cla/",
+    "mindspore-cla/",
+    "ci-pipeline",
+)
 _DUPLICATE_OPEN_MR_RE = re.compile(r"!(\d+)")
 
 
@@ -884,6 +893,94 @@ class GitCodeMirrorService:
             log("bot1", f"labeled mirror PR #{pr_number} with {GITHUB_MIRROR_LABEL}")
         except GitCodeAPIError as exc:
             log("bot1", f"add_labels warning for PR #{pr_number}: {exc}")
+
+    @staticmethod
+    def _label_name(label: object) -> str:
+        if isinstance(label, str):
+            return label.strip()
+        if isinstance(label, dict):
+            return str(label.get("name") or label.get("title") or "").strip()
+        return str(getattr(label, "name", "") or getattr(label, "title", "")).strip()
+
+    @staticmethod
+    def _gitcode_managed_label(name: str) -> bool:
+        return name == GITHUB_MIRROR_LABEL or any(
+            name.startswith(prefix) for prefix in GITCODE_MANAGED_LABEL_PREFIXES
+        )
+
+    def sync_github_labels(self, pr_number: int, labels: tuple[str, ...]) -> None:
+        """Align GitHub-owned PR labels onto the GitCode mirror PR.
+
+        GitCode requires repository labels to exist before they can be attached.
+        Missing definitions are created best-effort. GitCode-only CI/CLA labels
+        and the mirror marker are preserved, while ordinary labels follow the
+        GitHub snapshot exactly.
+        """
+        desired_user = tuple(
+            dict.fromkeys(name.strip() for name in labels if name.strip())
+        )
+        try:
+            attached = {
+                name
+                for item in self._client.pulls.list_labels(
+                    number=pr_number,
+                    owner=self._mr_owner,
+                    repo=self._mr_repo,
+                )
+                if (name := self._label_name(item))
+            }
+        except GitCodeAPIError as exc:
+            log("bot1", f"list labels warning for PR #{pr_number}: {exc}")
+            return
+
+        try:
+            defined = {
+                name
+                for item in self._client.labels.list(
+                    owner=self._mr_owner,
+                    repo=self._mr_repo,
+                )
+                if (name := self._label_name(item))
+            }
+        except GitCodeAPIError as exc:
+            log("bot1", f"list repository labels warning for PR #{pr_number}: {exc}")
+            defined = set()
+
+        for name in desired_user:
+            if name in defined:
+                continue
+            try:
+                self._client.labels.create(
+                    name=name,
+                    color=DEFAULT_GITHUB_LABEL_COLOR,
+                    owner=self._mr_owner,
+                    repo=self._mr_repo,
+                )
+                defined.add(name)
+            except GitCodeAPIError as exc:
+                # A concurrent job may have created it. Attaching below is the
+                # authoritative check, so keep going on create conflicts/errors.
+                log(
+                    "bot1",
+                    f"create label warning {name!r} for PR #{pr_number}: {exc}",
+                )
+
+        preserved = sorted(
+            name for name in attached if self._gitcode_managed_label(name)
+        )
+        desired = list(dict.fromkeys([*preserved, GITHUB_MIRROR_LABEL, *desired_user]))
+        if attached == set(desired):
+            return
+        try:
+            self._client.pulls.replace_labels(
+                number=pr_number,
+                labels=desired,
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+            )
+            log("bot1", f"synced GitHub labels to mirror PR #{pr_number}: {desired}")
+        except GitCodeAPIError as exc:
+            log("bot1", f"replace labels warning for PR #{pr_number}: {exc}")
 
     def mark_cla_yes_label(self, pr_number: int) -> None:
         try:
