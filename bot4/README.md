@@ -4,7 +4,7 @@
 
 1. 把 GitCode PR head 推到 GitHub fork 分支 `sync/pr-{n}`
 2. 在 upstream 创建或更新 GitHub PR
-3. 两侧正文写入 `bot4-pr-sync-meta`，GitHub PR 打 `sync-managed`
+3. 两侧正文写入 `bot4-pr-sync-meta`（GitHub 侧不打标签——GitHub 标签只读）
 
 `BOT_MIRROR_MAP` 必须是 **`upstream@fork:gitcode`**。
 

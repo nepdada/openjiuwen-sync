@@ -13,7 +13,7 @@ This system keeps **GitHub** and **GitCode** repositories aligned so that:
 Six single-purpose bots cooperate. They do **not** call each other over RPC. Coordination happens through:
 
 1. **Structured metadata** in mirror / sync PR bodies (`bot1-mirror-meta`, `bot4-pr-sync-meta`).
-2. **Labels** (`ci-*`, `merged`, `sync-managed`, …).
+2. **Labels** (`ci-*`, …) — written to **GitCode only**; GitHub labels are read-only upstream state.
 3. **Read-only mounts of peer state JSON** on shared PVCs (issue/PR link rewrite, Bot1/Bot4 registries) — still no shared mutable business DB.
 
 | Bot | Direction | Responsibility |
@@ -251,7 +251,7 @@ Bot 0 does **not** parse whether GitCode used squash vs merge commit beyond the 
 **Package:** `bot4/bot4_pr_sync/` · **Mode:** `serve` + issue-link poller.
 
 - Eligibility: open, **`openJiuwen-cla/yes`**, not conflicted; map form **`upstream@fork:gitcode`**. Backport PRs typically get `cla/no` → `cla/yes` from **Bot 2** first.
-- Push fork branch `sync/pr-{n}`, open/update GitHub PR, label `sync-managed`, write `bot4-pr-sync-meta`.
+- Push fork branch `sync/pr-{n}`, open/update GitHub PR, write `bot4-pr-sync-meta`. (No `sync-managed` label — GitHub labels are read-only.)
 - Unmerged close → close GH PR, delete fork branch, clear mapping.
 - Merged → clear Bot4 mapping only; **Bot 0** owns post-merge code sync and fork cleanup.
 - Optional **bidirectional issue links** (`BOT4_ENABLE_ISSUE_LINK_SYNC`) via Bot3 registry; poller cadence (default 600s), same PR queue as webhooks; tombstones via `shared.issue_links`.

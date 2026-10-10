@@ -38,11 +38,11 @@ Bot 0 **不**处理 GitHub→GitCode、CodeArts CI 触发。
 ### C. 未被 Bot 4 搬运过的已合入原生 PR（无 Bot1 / Bot4 meta，`BOT0_EXPORT_GITCODE_NATIVE_PR=true`）
 
 1. 向 **GitHub fork 仓** push export 分支（默认 **PR head**，head 已在 base 里时 fallback **merge commit**）
-2. 在 upstream 创建 PR（使用 GitCode PR 原标题），打 `check-successful` 标签
+2. 在 upstream 创建 PR（使用 GitCode PR 原标题）
 3. 调用 GitHub API merge 该导出 PR（`BOT0_NATIVE_PR_MERGE_METHOD`，默认 `merge`）
 4. 可选：删除 fork 上的 export 分支（`BOT0_DELETE_EXPORTED_BRANCH_AFTER_MERGE`）
 5. 同上 code sync
-6. 评论 + `merged` 标签；若 `BOT0_COMMENT_SYNC_ENABLED=true`，入队后台评论同步
+6. 评论；若 `BOT0_COMMENT_SYNC_ENABLED=true`，入队后台评论同步（GitHub 侧不打标签——GitHub 标签只读）
 
 原生导出失败默认 **不阻塞** code sync（`BOT0_EXPORT_NATIVE_PR_NON_FATAL=true`）。
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -113,7 +114,7 @@ def test_handler_syncs_and_closes_github_pr(tmp_path: Path, monkeypatch: pytest.
     assert result.github_pr == 42
     handler._github.create_pr_comment.assert_called_once()
     handler._github.close_pull_request.assert_called_once_with("openJiuwen-ai/test-sync", 42)
-    handler._github.add_labels.assert_called_once_with("openJiuwen-ai/test-sync", 42, ["merged"])
+    handler._github.add_labels.assert_not_called()
     assert store.is_processed(event.dedup_key)
 
 
@@ -148,7 +149,7 @@ def test_handler_uses_webhook_description_without_api(tmp_path: Path) -> None:
     assert result.github_pr == 42
     handler._gitcode.pulls.get.assert_not_called()
     handler._github.close_pull_request.assert_called_once()
-    handler._github.add_labels.assert_called_once()
+    handler._github.add_labels.assert_not_called()
 
 
 def test_handler_idempotent_on_retry(tmp_path: Path) -> None:
@@ -309,28 +310,6 @@ def test_comment_with_retry_does_not_retry_on_404(tmp_path: Path) -> None:
     handler._github.create_pr_comment.assert_called_once()
 
 
-def test_add_merged_label_with_retry_retries_transient_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = _config(tmp_path)
-    handler = MergeEventHandler(config, StateStore(config.state_file))
-    attempts = {"count": 0}
-
-    def add_labels(*args: object, **kwargs: object) -> list[str]:
-        attempts["count"] += 1
-        if attempts["count"] == 1:
-            raise _github_status_error(429, "rate limited")
-        return ["merged"]
-
-    handler._github.add_labels = MagicMock(side_effect=add_labels)  # type: ignore[method-assign]
-    monkeypatch.setattr("shared.retry.time.sleep", lambda _seconds: None)
-
-    handler._add_merged_label_with_retry(_mirror_ref())
-
-    assert attempts["count"] == 2
-
-
 def test_close_pr_if_open_retries_transient_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -394,19 +373,11 @@ def test_post_sync_deletes_bot4_fork_sync_branch(
         "sync/pr-70",
     )
     fork_client.close.assert_called_once()
-    handler._github.add_labels.assert_any_call(
-        "openJiuwen-ai/test-sync",
-        70,
-        ["merged"],
-    )
-    handler._github.add_labels.assert_any_call(
-        "openJiuwen-ai/test-sync",
-        70,
-        ["check-successful"],
-    )
+    handler._github.add_labels.assert_not_called()
 
 
-def test_post_sync_skips_check_successful_for_bot1_mirror(tmp_path: Path) -> None:
+def test_post_sync_never_labels_github(tmp_path: Path) -> None:
+    """Bot0 must not write labels to GitHub at all (GitHub is label-read-only)."""
     config = _config(tmp_path)
     handler = MergeEventHandler(config, StateStore(config.state_file))
     handler._github.create_pr_comment = MagicMock(return_value=1)  # type: ignore[method-assign]
@@ -415,12 +386,11 @@ def test_post_sync_skips_check_successful_for_bot1_mirror(tmp_path: Path) -> Non
     handler._github.add_labels = MagicMock(return_value=["merged"])  # type: ignore[method-assign]
 
     handler._post_sync_github_actions(_mirror_ref())
-
-    handler._github.add_labels.assert_called_once_with(
-        "openJiuwen-ai/test-sync",
-        42,
-        ["merged"],
+    handler._post_sync_github_actions(
+        replace(_mirror_ref(), is_bot4=True, github_branch="sync/pr-42")
     )
+
+    handler._github.add_labels.assert_not_called()
 
 
 def test_delete_bot4_sync_branch_noop_without_github_branch(
@@ -482,7 +452,7 @@ def test_merge_mode_merges_before_push_and_skips_close(tmp_path: Path) -> None:
         fallback_merge_method="merge",
     )
     handler._github.close_pull_request.assert_not_called()
-    handler._github.add_labels.assert_called_once()
+    handler._github.add_labels.assert_not_called()
 
 
 def test_merge_mode_skips_merge_when_already_merged(tmp_path: Path) -> None:

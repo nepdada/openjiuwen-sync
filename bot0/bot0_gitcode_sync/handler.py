@@ -536,46 +536,9 @@ class MergeEventHandler:
 
     def _post_sync_github_actions(self, mirror_ref: GitHubMirrorRef) -> None:
         self._comment_with_retry(mirror_ref)
-        if self._config.merge_github_pr:
-            self._add_merged_label_with_retry(mirror_ref)
-        else:
+        if not self._config.merge_github_pr:
             self._close_pr_if_open(mirror_ref)
-            self._add_merged_label_with_retry(mirror_ref)
-        if mirror_ref.is_bot4:
-            self._add_bot4_check_successful_label(mirror_ref)
         self._delete_bot4_sync_branch_if_present(mirror_ref)
-
-    def _add_bot4_check_successful_label(self, mirror_ref: GitHubMirrorRef) -> None:
-        """Label Bot4 GitHub PRs with check-successful after GitCode merge (best-effort)."""
-        label = (self._config.native_pr_mirror_label or "").strip()
-        if not label:
-            return
-
-        def _add() -> None:
-            self._github.add_labels(
-                mirror_ref.github_repo,
-                mirror_ref.github_pr,
-                [label],
-            )
-
-        try:
-            retry_call(
-                _add,
-                max_attempts=self._config.api_retry_attempts,
-                should_retry=is_transient_github_error,
-            )
-            log(
-                "bot0",
-                f"labeled {label!r} on bot4 github "
-                f"{mirror_ref.github_repo}#{mirror_ref.github_pr}",
-            )
-        except Exception:
-            log(
-                "bot0",
-                f"failed to add label {label!r} on bot4 github "
-                f"{mirror_ref.github_repo}#{mirror_ref.github_pr}\n"
-                f"{traceback.format_exc()}",
-            )
 
     def _delete_bot4_sync_branch_if_present(self, mirror_ref: GitHubMirrorRef) -> None:
         """Delete Bot4 fork head ``sync/pr-*`` after GitCode merge (best-effort)."""
@@ -691,36 +654,6 @@ class MergeEventHandler:
             log(
                 "bot0",
                 f"comment failed for {mirror_ref.github_repo}#{mirror_ref.github_pr}\n"
-                f"{traceback.format_exc()}",
-            )
-
-    def _add_merged_label_with_retry(self, mirror_ref: GitHubMirrorRef) -> None:
-        label = self._config.merged_label
-        if not label:
-            return
-
-        def _add() -> None:
-            self._github.add_labels(
-                mirror_ref.github_repo,
-                mirror_ref.github_pr,
-                [label],
-            )
-
-        try:
-            retry_call(
-                _add,
-                max_attempts=self._config.api_retry_attempts,
-                should_retry=is_transient_github_error,
-            )
-            log(
-                "bot0",
-                f"labeled {label!r} on github {mirror_ref.github_repo}#{mirror_ref.github_pr}",
-            )
-        except Exception:
-            log(
-                "bot0",
-                f"failed to add label {label!r} on "
-                f"{mirror_ref.github_repo}#{mirror_ref.github_pr}\n"
                 f"{traceback.format_exc()}",
             )
 

@@ -367,19 +367,6 @@ class PrSyncProcessor:
             return ProcessResult(action="skipped", reason="github_pr_failed")
 
         try:
-            labels_on_pr = self._github.list_issue_labels(github_repo, github_pr)
-            if self._config.sync_managed_label not in labels_on_pr:
-                self._github.add_labels(
-                    github_repo, github_pr, [self._config.sync_managed_label]
-                )
-        except httpx.HTTPStatusError as exc:
-            log(
-                "bot4",
-                f"label sync-managed failed {github_repo}#{github_pr}: "
-                f"{GitHubSyncClient.http_error_detail(exc)}",
-            )
-
-        try:
             self._write_gitcode_meta(
                 event=event,
                 mr=mr,
