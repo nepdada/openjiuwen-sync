@@ -457,7 +457,7 @@ main() {
   : "${GITCODE_API:=https://api.gitcode.com/api/v5}"
   : "${GITCODE_PUSH_HOST:=gitcode.com}"
   : "${BOT1_FETCH_PR_HEAD:=auto}"
-  : "${BOT1_MARK_CI_RUNNING:=true}"
+  : "${BOT1_MARK_CI_RUNNING:=false}"
   : "${BOT1_WRITE_GITHUB_PAIR_LINE:=false}"
 
   [[ -n "${GITHUB_TOKEN:-}" ]] || die "GITHUB_TOKEN is required"

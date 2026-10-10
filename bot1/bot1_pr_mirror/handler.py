@@ -198,25 +198,6 @@ class PREventHandler:
             gitcode_testers=self._config.gitcode_testers,
         )
 
-    def _mark_github_ci_running(self, event: PullRequestEvent) -> None:
-        try:
-            def _run(token: str) -> None:
-                with GitHubPRClient(
-                    token,
-                    timeout=self._config.github_api_timeout_seconds,
-                ) as client:
-                    client.mark_ci_running(event.github_repo, event.github_pr)
-
-            call_github_with_retry(
-                self._config,
-                _run,
-                log_label=f"github ci-running {event.state_key}",
-                github_repo=event.github_repo,
-            )
-            log("bot1", f"labeled {event.state_key} ci-running on GitHub")
-        except Exception as exc:
-            log("bot1", f"github ci-running label warning for {event.state_key}: {exc}")
-
     def _git_syncer(self, event: PullRequestEvent, target: MirrorTarget) -> GitMirrorSync:
         if self._git_sync is not None:
             return self._git_sync
@@ -1450,7 +1431,6 @@ class PREventHandler:
                 "BOT1_TRIGGER_CODEARTS_CI=0 — skipping pulls.request_test; "
                 "assuming CodeArts pipeline starts on mirror MR create",
             )
-        self._mark_github_ci_running(event)
 
         snapshots = list(existing.snapshots) if existing else []
         if not any(normalize_sha(s.head_sha) == head_sha for s in snapshots):
