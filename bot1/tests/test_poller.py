@@ -739,7 +739,8 @@ def test_poller_waits_on_github_transient_error(tmp_path: Path) -> None:
     assert store.get_pending_pr("acme/demo#123") is not None
 
 
-def test_poller_syncs_conflicted_label_for_pending_pr(tmp_path: Path) -> None:
+def test_poller_no_longer_labels_conflicted(tmp_path: Path) -> None:
+    """Bot1 must not touch the GitHub conflicted label at all (removed action)."""
     config = _config(tmp_path)
     store = JsonFileStateStore(config.state_file)
     store.add_pending_pr(_pending_from_opened())
@@ -761,7 +762,6 @@ def test_poller_syncs_conflicted_label_for_pending_pr(tmp_path: Path) -> None:
             "labels": [],
         }
         github = mock_client_cls.return_value.__enter__.return_value
-        github.sync_conflicted_label.return_value = "added"
         PendingMirrorPoller(
             config,
             store_factory=lambda: store,
@@ -769,105 +769,9 @@ def test_poller_syncs_conflicted_label_for_pending_pr(tmp_path: Path) -> None:
             scanner=_noop_scanner(),
         ).run_once()
 
-    github.sync_conflicted_label.assert_called_once()
-
-
-def test_poller_syncs_conflicted_label_for_active_sync_without_pending(tmp_path: Path) -> None:
-    config = _config(tmp_path)
-    store = JsonFileStateStore(config.state_file)
-    store.upsert_sync(
-        MirrorSyncRecord(
-            state_key="acme/demo#123",
-            github_pr=123,
-            github_repo="acme/demo",
-            mirror_branch="github-pr-123",
-            base_branch="main",
-            gitcode_owner="gc-org",
-            gitcode_repo="demo-mirror",
-            status="active",
-        )
-    )
-
-    with patch("bot1_pr_mirror.poller.GitHubPRClient") as mock_client_cls:
-        github = mock_client_cls.return_value.__enter__.return_value
-        github.get_pull_request.return_value = {
-            "state": "open",
-            "mergeable_state": "dirty",
-            "labels": [],
-        }
-        github.sync_conflicted_label.return_value = "added"
-        outcomes = PendingMirrorPoller(
-        config, store_factory=lambda: store, scanner=_noop_scanner()
-    ).run_once()
-
-    assert outcomes == []
-    github.get_pull_request.assert_called_once_with("acme", "demo", 123)
-    github.sync_conflicted_label.assert_called_once()
-
-
-def test_poller_skips_conflicted_label_maintenance_for_just_mirrored_pr(
-    tmp_path: Path,
-) -> None:
-    """Successful mirror already syncs conflicted in pending; do not re-GET."""
-    config = _config(tmp_path)
-    store = JsonFileStateStore(config.state_file)
-    pending = _pending_from_opened()
-    store.add_pending_pr(pending)
-    handler = MagicMock(spec=PREventHandler)
-    handler.__enter__.return_value = handler
-    handler.__exit__.return_value = None
-
-    def _execute_and_activate(event):
-        store.upsert_sync(
-            MirrorSyncRecord(
-                state_key=pending.state_key,
-                github_pr=pending.github_pr,
-                github_repo=pending.github_repo,
-                mirror_branch="github-pr-123",
-                base_branch="main",
-                gitcode_owner="gc-org",
-                gitcode_repo="demo-mirror",
-                status="active",
-            )
-        )
-        return ProcessResult(
-            action=event.action,
-            state_key=event.state_key,
-            skipped=False,
-            reason="synced",
-            head_sha=event.head_sha,
-            mirror_branch=f"github-pr-{event.github_pr}",
-            gitcode_pr_number=42,
-        )
-
-    handler.execute_sync.side_effect = _execute_and_activate
-
-    with patch("bot1_pr_mirror.poller.GitHubPRGate") as mock_gate_cls, patch(
-        "bot1_pr_mirror.poller.GitHubPRClient"
-    ) as mock_client_cls:
-        gate = _mock_open_gate(mock_gate_cls)
-        gate.is_ready_for_mirror.return_value = {"ready": True, "reason": "ready"}
-        gate.get_pr.return_value = {
-            **_open_pr_payload(),
-            "mergeable_state": "clean",
-            "labels": [],
-        }
-        github = mock_client_cls.return_value.__enter__.return_value
-        github.sync_conflicted_label.return_value = "none"
-        outcomes = PendingMirrorPoller(
-            config,
-            store_factory=lambda: store,
-            handler_factory=lambda: handler,
-            scanner=_noop_scanner(),
-        ).run_once()
-
-    assert len(outcomes) == 1
-    assert outcomes[0].status == "mirrored"
-    assert store.get_pending_pr(pending.state_key) is None
-    assert store.get_sync(pending.state_key) is not None
-    # Pending path syncs once with the gate PR; maintenance must not re-fetch.
-    github.sync_conflicted_label.assert_called_once()
-    github.get_pull_request.assert_not_called()
+    github.sync_conflicted_label.assert_not_called()
+    github.add_labels.assert_not_called()
+    github.remove_label.assert_not_called()
 
 
 def test_serve_poller_cleans_closed_active_syncs(tmp_path: Path) -> None:

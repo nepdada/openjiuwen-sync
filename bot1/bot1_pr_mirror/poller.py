@@ -145,10 +145,6 @@ class PendingMirrorPoller:
                     )
 
         pending_after = store.list_pending_prs()
-        # Use the pre-process pending snapshot so PRs that mirrored (and left
-        # the queue) this cycle are not conflicted-label'd again; they already
-        # ran `_sync_conflicted_label_safe` inside `_process_pending`.
-        self._sync_conflicted_labels_for_synced_prs(store, pending_list)
         self._reconcile_issue_links_for_active_syncs(store, pending_after)
         # Serve mode has no GitHub open-PR scan; reclaim active syncs whose GH
         # PR closed so retention prune can age them out after cleanup.
@@ -174,63 +170,7 @@ class PendingMirrorPoller:
         except Exception:
             log("bot1", f"state prune failed\n{traceback.format_exc()}")
 
-    def _sync_conflicted_label_safe(
-        self,
-        github_repo: str,
-        github_pr: int,
-        pr: dict,
-    ) -> None:
-        try:
-            def _run(token: str) -> str:
-                with GitHubPRClient(
-                    token,
-                    timeout=self._config.github_api_timeout_seconds,
-                ) as client:
-                    return client.sync_conflicted_label(github_repo, github_pr, pr)
-
-            action = call_github_with_retry(
-                self._config,
-                _run,
-                log_label=f"conflicted label {github_repo}#{github_pr}",
-                github_repo=github_repo,
-            )
-            if action != "none":
-                log(
-                    "bot1",
-                    f"conflicted label {action} on {github_repo}#{github_pr} "
-                    f"(mergeable_state={pr.get('mergeable_state')})",
-                )
-        except httpx.HTTPStatusError as exc:
-            if exc.response is not None and exc.response.status_code == 404:
-                return
-            log("bot1", f"conflicted label sync warning for {github_repo}#{github_pr}: {exc}")
-        except httpx.RequestError as exc:
-            log(
-                "bot1",
-                f"conflicted label sync request error for {github_repo}#{github_pr}: {exc}",
-            )
-        except Exception as exc:
-            log("bot1", f"conflicted label sync warning for {github_repo}#{github_pr}: {exc}")
-
-    def _sync_conflicted_labels_for_synced_prs(
-        self,
-        store: StateStore,
-        pending_list: list[PendingPR],
-    ) -> None:
-        pending_keys = {item.state_key for item in pending_list}
-        active_records = [
-            record
-            for record in store.list_active_syncs()
-            if record.state_key not in pending_keys
-            and self._config.resolve_mirror(record.github_repo) is not None
-        ]
-        if not active_records:
-            return
-
-        for record in active_records:
-            self._sync_conflicted_label_for_record(record)
-
-    def _reconcile_issue_links_for_active_syncs(
+    def _process_pending(
         self,
         store: StateStore,
         pending_list: list[PendingPR],
@@ -329,47 +269,70 @@ class PendingMirrorPoller:
         self._active_sync_cleanup_cursor = (start + len(selected)) % total
         return outcomes
 
-    def _sync_conflicted_label_for_record(
+    def _reconcile_issue_links_for_active_syncs(
         self,
-        record: MirrorSyncRecord,
+        store: StateStore,
+        pending_list: list[PendingPR],
     ) -> None:
-        owner, repo = _split_github_repo(record.github_repo)
-        try:
-            def _run(token: str) -> tuple[str, dict]:
-                with GitHubPRClient(
-                    token,
-                    timeout=self._config.github_api_timeout_seconds,
-                ) as client:
-                    pr = client.get_pull_request(owner, repo, record.github_pr)
-                    if pr.get("state") != "open":
-                        return "none", pr
-                    action = client.sync_conflicted_label(
-                        record.github_repo,
-                        record.github_pr,
-                        pr,
-                    )
-                    return action, pr
+        """Reconcile issue links on a slower cadence than the main pending poll.
 
-            action, pr = call_github_with_retry(
-                self._config,
-                _run,
-                log_label=f"conflicted label {record.state_key}",
-                github_repo=record.github_repo,
-            )
-            if action != "none":
-                log(
-                    "bot1",
-                    f"conflicted label {action} on {record.state_key} "
-                    f"(mergeable_state={pr.get('mergeable_state')})",
-                )
-        except httpx.HTTPStatusError as exc:
-            if exc.response is not None and exc.response.status_code == 404:
-                return
-            log("bot1", f"conflicted label sync warning for {record.state_key}: {exc}")
-        except httpx.RequestError as exc:
-            log("bot1", f"conflicted label check request error for {record.state_key}: {exc}")
-        except Exception as exc:
-            log("bot1", f"conflicted label sync warning for {record.state_key}: {exc}")
+        Main poll keeps processing new PRs; this path only runs when the
+        reconcile interval elapses, processes at most ``batch_size`` active
+        mirrors (round-robin), and backs off on GitCode 429.
+        """
+        now = time.time()
+        if now < self._issue_link_reconcile_backoff_until:
+            return
+        interval = self._config.issue_link_reconcile_interval_seconds
+        if interval > 0 and (now - self._issue_link_reconcile_last_at) < interval:
+            return
+
+        pending_keys = {item.state_key for item in pending_list}
+        records = sorted(
+            (
+                record
+                for record in store.list_active_syncs()
+                if record.state_key not in pending_keys
+                and record.gitcode_pr_number is not None
+                and self._config.resolve_mirror(record.github_repo) is not None
+            ),
+            key=lambda item: item.state_key,
+        )
+        if not records:
+            return
+
+        batch_size = max(1, self._config.issue_link_reconcile_batch_size)
+        total = len(records)
+        start = self._issue_link_reconcile_cursor % total
+        selected = [records[(start + offset) % total] for offset in range(min(batch_size, total))]
+
+        self._issue_link_reconcile_last_at = now
+        processed = 0
+        with self._handler_factory() as handler:
+            for record in selected:
+                try:
+                    handler.reconcile_issue_links(record)
+                except Exception as exc:
+                    if is_gitcode_rate_limited(exc):
+                        backoff = max(
+                            1,
+                            self._config.issue_link_reconcile_429_backoff_seconds,
+                        )
+                        self._issue_link_reconcile_backoff_until = now + backoff
+                        log(
+                            "bot1",
+                            f"issue-link reconcile rate-limited on {record.state_key}; "
+                            f"backing off {backoff}s",
+                        )
+                        processed += 1
+                        break
+                    log(
+                        "bot1",
+                        f"issue-link reconcile warning for {record.state_key}: {exc}",
+                    )
+                processed += 1
+
+        self._issue_link_reconcile_cursor = (start + processed) % total
 
     def _process_pending(
         self,
@@ -436,8 +399,6 @@ class PendingMirrorPoller:
                     status="waiting",
                     reason=LFS_BLOCK_REASON,
                 )
-
-            self._sync_conflicted_label_safe(pending.github_repo, pending.github_pr, pr)
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code if exc.response is not None else 0
             if status_code == 404:

@@ -134,11 +134,10 @@ Variants:
 2. Idempotency: same `state_key` + `head_sha` + open PR → refresh meta only (`already_synced`).
 3. Readiness gate (`github_pr_gate.py`): mergeable, CLA, required checks; else enqueue **pending** retry.
 4. Optional external branch-repo fork; push `github-pr-{N}-{sha7}`; create/reuse mirror PR with metadata; optional `request_test`.
-5. Label GitHub PR `ci-running` (clear terminal `ci-*` first); persist `MirrorSyncRecord` + snapshots.
+5. Persist `MirrorSyncRecord` + snapshots. (GitHub `ci-running` / `conflicted` labeling removed — GitHub label state is owned by Bot 2 writeback only.)
 
 ### Extra capabilities
 
-- **`conflicted` label sync** — ignore `mergeable_state=unknown` to avoid flapping.
 - **Bidirectional issue links** — fenced Related Issues + closing links via Bot3 mappings; **tombstones** preserve intentional unlinks; pending when Bot3 map missing. Reconcile timer (default 600s, batch + 429 backoff) is separate from the main pending poll.
 - **Active-sync cleanup** (serve mode): reclaim syncs whose GitHub PR closed while status stayed `active`.
 - Durable webhook accept when concurrency is saturated (`BOT1_WEBHOOK_MAX_CONCURRENT`).
@@ -335,7 +334,6 @@ Credentials are file-mounted Secrets (tokens / GitHub App PEMs). Image updates n
 
 | Symptom | Likely cause | Where |
 |---------|--------------|-------|
-| `conflicted` label flap | `mergeable_state=unknown` | Bot 1 conflicted sync (ignores unknown) |
 | GitHub stuck `ci-running` while GitCode terminal | stale running snapshot after terminal writeback | Bot 2 label sync |
 | CI never on GitHub | missing meta / stale head_sha | Bot 2 validator |
 | Double writeback / double mirror | replicas > 1 or overlapping studio maps on shared PVC | Deploy + `BOT_MIRROR_MAP` |
