@@ -61,8 +61,19 @@ main() {
 
   local event_name
   event_name="${GITHUB_EVENT_NAME:-${GITHUB_EVENT:-${X_GITHUB_EVENT:-${HTTP_X_GITHUB_EVENT:-}}}}"
+  local infer_expr
+  infer_expr="'pull_request_review_thread' if isinstance(d.get('thread'),dict) else ('pull_request_review' if isinstance(d.get('review'),dict) and isinstance(d.get('pull_request'),dict) else ('pull_request_review_comment' if isinstance(d.get('comment'),dict) and isinstance(d.get('pull_request'),dict) else ('issue_comment' if isinstance(d.get('issue'),dict) and isinstance(d.get('comment'),dict) else ('issues' if isinstance(d.get('issue'),dict) else ('push' if d.get('ref') else '')))))"
   if [[ -z "$event_name" ]]; then
-    event_name="$(payload_value "$payload_file" "'pull_request_review_thread' if isinstance(d.get('thread'),dict) else ('pull_request_review' if isinstance(d.get('review'),dict) and isinstance(d.get('pull_request'),dict) else ('pull_request_review_comment' if isinstance(d.get('comment'),dict) and isinstance(d.get('pull_request'),dict) else ('issue_comment' if isinstance(d.get('issue'),dict) and isinstance(d.get('comment'),dict) else ('issues' if isinstance(d.get('issue'),dict) else ('pull_request' if isinstance(d.get('pull_request'),dict) else ('push' if d.get('ref') else ''))))))")"
+    event_name="$(payload_value "$payload_file" "$infer_expr")"
+  elif [[ ! "$event_name" =~ ^(push|pull_request|issue_comment|issues|pull_request_review|pull_request_review_comment|pull_request_review_thread)$ ]]; then
+    # Webhook relays sometimes forward the payload action (created/opened/...)
+    # instead of the X-GitHub-Event header. Re-derive issue/PR/review events
+    # from the payload; branch/tag creation payloads stay skipped.
+    local ref_type
+    ref_type="$(payload_value "$payload_file" "str(d.get('ref_type') or '')")"
+    if [[ -z "$ref_type" ]]; then
+      event_name="$(payload_value "$payload_file" "$infer_expr")"
+    fi
   fi
   export GITHUB_EVENT_NAME="$event_name"
   log "dispatch event=$event_name"
