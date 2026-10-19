@@ -1180,7 +1180,7 @@ class LabelsResource(SyncResource):
             "POST",
             self._client._repo_path("labels", owner=owner, repo=repo),
             Label,
-            json={"name": name, "color": color},
+            data={"name": name, "color": color},
         )
 
     def update(
@@ -1205,7 +1205,7 @@ class LabelsResource(SyncResource):
             "PATCH",
             self._client._repo_path("labels", original_name, owner=owner, repo=repo),
             Label,
-            json={"name": name, "color": color},
+            data={"name": name, "color": color},
         )
 
     def delete(self, *, name: str, owner: Optional[str] = None, repo: Optional[str] = None) -> None:
@@ -2548,7 +2548,7 @@ class AsyncLabelsResource(AsyncResource):
             "POST",
             self._client._repo_path("labels", owner=owner, repo=repo),
             Label,
-            json={"name": name, "color": color},
+            data={"name": name, "color": color},
         )
 
     async def update(
@@ -2573,7 +2573,7 @@ class AsyncLabelsResource(AsyncResource):
             "PATCH",
             self._client._repo_path("labels", original_name, owner=owner, repo=repo),
             Label,
-            json={"name": name, "color": color},
+            data={"name": name, "color": color},
         )
 
     async def delete(self, *, name: str, owner: Optional[str] = None, repo: Optional[str] = None) -> None:

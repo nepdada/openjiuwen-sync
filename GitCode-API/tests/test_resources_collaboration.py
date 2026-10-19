@@ -125,3 +125,67 @@ def test_pull_review_and_test_requests_return_none_for_no_content(sync_client_fa
     finally:
         client.close()
         http_client.close()
+
+
+def test_labels_create_sends_form_data_not_json(sync_client_factory) -> None:
+    """GitCode POST /repos/{owner}/{repo}/labels expects formData (docs: name*/color*)."""
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["content_type"] = request.headers.get("content-type", "")
+        captured["body"] = request.content.decode("utf-8")
+        return httpx.Response(201, json={"name": "pr-check-pass", "color": "#0e8a16"})
+
+    client, _ = sync_client_factory(handler)
+    client.labels.create(name="pr-check-pass", color="#0e8a16", owner="org", repo="demo")
+
+    assert "application/x-www-form-urlencoded" in captured["content_type"]
+    assert "name=pr-check-pass" in captured["body"]
+    assert "color=" in captured["body"]
+
+
+def test_labels_update_sends_form_data_not_json(sync_client_factory) -> None:
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["content_type"] = request.headers.get("content-type", "")
+        captured["body"] = request.content.decode("utf-8")
+        return httpx.Response(200, json={"name": "renamed", "color": "#fff"})
+
+    client, _ = sync_client_factory(handler)
+    client.labels.update(original_name="old", name="renamed", color="#fff", owner="org", repo="demo")
+
+    assert "application/x-www-form-urlencoded" in captured["content_type"]
+    assert "name=renamed" in captured["body"]
+
+
+@pytest.mark.asyncio
+async def test_async_labels_create_sends_form_data_not_json(async_client_factory) -> None:
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["content_type"] = request.headers.get("content-type", "")
+        captured["body"] = request.content.decode("utf-8")
+        return httpx.Response(201, json={"name": "pr-check-pass", "color": "#0e8a16"})
+
+    client, _ = async_client_factory(handler)
+    await client.labels.create(name="pr-check-pass", color="#0e8a16", owner="org", repo="demo")
+
+    assert "application/x-www-form-urlencoded" in captured["content_type"]
+    assert "name=pr-check-pass" in captured["body"]
+
+
+@pytest.mark.asyncio
+async def test_async_labels_update_sends_form_data_not_json(async_client_factory) -> None:
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["content_type"] = request.headers.get("content-type", "")
+        captured["body"] = request.content.decode("utf-8")
+        return httpx.Response(200, json={"name": "renamed", "color": "#fff"})
+
+    client, _ = async_client_factory(handler)
+    await client.labels.update(original_name="old", name="renamed", color="#fff", owner="org", repo="demo")
+
+    assert "application/x-www-form-urlencoded" in captured["content_type"]
+    assert "name=renamed" in captured["body"]
