@@ -160,12 +160,21 @@ def test_processor_snapshot_fallback_former_github_name() -> None:
     processor = CIResultProcessor(
         config, MagicMock(), gitcode_client=MagicMock(), github_client=MagicMock()
     )
-    snapshot = MagicMock()
-    snapshot.metadata.github_repo = "openJiuwen-ai/old-sync"
-    snapshot.metadata.github_pr = 44
+    # Branch-name probe (scan of MR #44) returns a MR whose head branch is NOT
+    # the mirror branch for PR 44 — the probe must reject it and let the
+    # registry fallback resolve the renamed mapping to MR 33.
+    probe_snapshot = MagicMock()
+    probe_snapshot.source_branch = "feature/renamed-not-mirror"
+    probe_snapshot.metadata.github_repo = "openJiuwen-ai/test-sync"
+    probe_snapshot.metadata.github_pr = 44
+    fallback_snapshot = MagicMock()
+    fallback_snapshot.metadata.github_repo = "openJiuwen-ai/old-sync"
+    fallback_snapshot.metadata.github_pr = 44
     scanner = MagicMock()
     scanner.list_tracked_open_pr_numbers.return_value = [33]
-    scanner.scan_pr.return_value = snapshot
+    scanner.scan_pr.side_effect = lambda n: (
+        probe_snapshot if n == 44 else fallback_snapshot
+    )
     processor._scanner_for = MagicMock(return_value=scanner)  # type: ignore[method-assign]
     target = MirrorTarget("openJiuwen", "test-sync")
     found = processor._lookup_gitcode_pr_for_github(

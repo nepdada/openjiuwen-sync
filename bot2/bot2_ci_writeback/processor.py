@@ -509,6 +509,17 @@ class CIResultProcessor:
         if bot4_mr is not None:
             return bot4_mr
 
+        # Deterministic branch-name probe: Bot1 names mirror branches
+        # ``github-pr-{N}`` after the GitHub PR, so the GitCode MR number is
+        # the GitHub PR number. One cheap GET validates existence (and that
+        # the head branch actually matches) without scanning the registry.
+        # This also covers registry write races right after Bot1 mirrors.
+        probed = self._lookup_gitcode_pr_via_branch_name(
+            target, github_pr, github_repo=github_repo
+        )
+        if probed is not None:
+            return probed
+
         # Fallback: inspect tracked open MRs on this mirror target only.
         scanner = self._scanner_for(target)
         for pr_number in scanner.list_tracked_open_pr_numbers():
@@ -523,6 +534,40 @@ class CIResultProcessor:
             ):
                 return pr_number
         return None
+
+    def _lookup_gitcode_pr_via_branch_name(
+        self,
+        target: MirrorTarget,
+        github_pr: int,
+        *,
+        github_repo: str,
+    ) -> Optional[int]:
+        """Probe ``github-pr-{N}`` directly: Bot1's deterministic branch name."""
+        scanner = self._scanner_for(target)
+        snapshot = scanner.scan_pr(github_pr)
+        if snapshot is None:
+            return None
+        # The GitCode MR number only equals the GitHub PR number when its head
+        # branch is genuinely the mirror branch for this PR (Bot1 creates one
+        # branch per GitHub PR). Repos with pre-existing MR numbers (renames,
+        # manual mirrors) diverge — verify instead of assuming.
+        if snapshot.source_branch != f"github-pr-{github_pr}":
+            return None
+        if snapshot.metadata.github_pr != github_pr:
+            return None
+        if not self._config.mirror_map.same_github(
+            snapshot.metadata.github_repo, github_repo
+        ):
+            # Metadata repo is canonicalized by the scanner; a different repo
+            # means the MR belongs to another GitHub PR — do not guess.
+            return None
+        log(
+            "bot2",
+            f"resolved gitcode MR via branch name probe: "
+            f"{target.gitcode_owner}/{target.gitcode_repo}!{github_pr} "
+            f"(github_pr={github_pr})",
+        )
+        return github_pr
 
     def _lookup_gitcode_pr_via_bot4_meta(
         self,
