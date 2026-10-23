@@ -168,14 +168,23 @@ def cmd_handle_pr(args: argparse.Namespace) -> int:
         delivery_id=args.delivery_id or f"jenkins-{github_repo}#{github_pr}",
         repository={"full_name": github_repo},
     )
+    outcome = None
     with _handler_factory(config) as handler:
         if event.is_cleanup:
             result = handler.handle(event)
         else:
             result = handler.enqueue_sync(event)
+            # One-shot Jenkins mode has no resident poller: drain the whole
+            # pending queue on every trigger so PRs left queued by earlier
+            # failed runs (e.g. transient SSL errors) still get retried.
             poller = PendingMirrorPoller(config, github_scan=False)
-            poller.process_state_key(event.state_key)
+            poller.run_once(log_waiting=False)
+            outcome = poller.process_state_key(event.state_key)
     print(json.dumps(result.__dict__, indent=2, ensure_ascii=False))
+    # Surface real sync failures to Jenkins: the PR stays queued for later
+    # retries, but the build must go red so the failure is noticed.
+    if outcome is not None and outcome.status in {"waiting", "error"}:
+        return 1
     return 0
 
 
