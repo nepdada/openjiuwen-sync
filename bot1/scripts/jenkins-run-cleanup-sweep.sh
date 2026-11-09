@@ -11,6 +11,7 @@ set -Eeuo pipefail
 #   bash bot1/scripts/jenkins-run-cleanup-sweep.sh --dry-run
 #   bash bot1/scripts/jenkins-run-cleanup-sweep.sh
 #   bash bot1/scripts/jenkins-run-cleanup-sweep.sh --github-repo gh_org/repo
+#   bash bot1/scripts/jenkins-run-cleanup-sweep.sh --scan-mirrors --dry-run
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python}"

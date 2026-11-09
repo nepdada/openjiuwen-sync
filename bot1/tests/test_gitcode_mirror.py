@@ -626,3 +626,36 @@ def test_list_open_mirror_prs_handles_non_list_response() -> None:
     mirror = _service(client)
 
     assert mirror.list_open_mirror_prs(github_pr=1) == []
+
+
+def test_list_all_open_mirror_metas_paginates_and_parses() -> None:
+    meta1351 = (
+        "<!-- bot1-mirror-meta -->\n"
+        "github_pr: 1351\n"
+        "head_sha: 995284fef3bee6328d815c6beec08f7d1c6c3ee0\n"
+        "base_repo: mindspore-ai/hyper-parallel\n"
+        "base_ref: master\n"
+        "<!-- /bot1-mirror-meta -->"
+    )
+    meta2000 = (
+        "<!-- bot1-mirror-meta -->\n"
+        "github_pr: 2000\n"
+        "head_sha: 1111111111111111111111111111111111111111\n"
+        "base_repo: mindspore-ai/hyper-parallel\n"
+        "base_ref: master\n"
+        "<!-- /bot1-mirror-meta -->"
+    )
+    page1 = [_pull(i, "no meta") for i in range(100)]
+    page2 = [_pull(1872, meta1351, source_branch="github-pr-1351"), _pull(2001, meta2000)]
+
+    client = MagicMock()
+    client.pulls.list.side_effect = [page1, page2]
+
+    mirror = _service(client)
+
+    metas = mirror.list_all_open_mirror_metas()
+
+    assert metas == [
+        (1872, 1351, "995284fef3bee6328d815c6beec08f7d1c6c3ee0"),
+        (2001, 2000, "1111111111111111111111111111111111111111"),
+    ]

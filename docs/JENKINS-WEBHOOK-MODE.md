@@ -144,4 +144,8 @@ bash bot1/scripts/jenkins-run-cleanup-sweep.sh --dry-run                  # 预�
 bash bot1/scripts/jenkins-run-cleanup-sweep.sh --github-repo gh_org/repo  # 执行清理
 ```
 
-扫描 Bot1 状态中的 active 记录，对 GitHub 端已关闭的 PR 重放标准 `closed` 清理（关镜像 MR + 删镜像分支），幂等。
+扫描 Bot1 状态中的 active 记录，对 GitHub 端已关闭的 PR 重放标准 `closed` 清理（关镜像 MR + 删镜像分支），幂等。若 state 记录已丢失（如状态目录被重建），加 `--scan-mirrors` 直接翻页扫描 GitCode 上带 bot1 元数据的 open 镜像 MR 并反查 GitHub 状态清理：
+
+```bash
+bash bot1/scripts/jenkins-run-cleanup-sweep.sh --scan-mirrors --dry-run
+```

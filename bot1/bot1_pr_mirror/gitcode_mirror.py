@@ -196,6 +196,25 @@ class GitCodeMirrorService:
             matches.append((int(number), branch, meta.head_sha))
         return matches
 
+    def list_all_open_mirror_metas(self) -> list[tuple[int, int, str]]:
+        """Return all open mirror PRs carrying bot1 metadata.
+
+        Yields ``(gitcode_pr_number, github_pr, head_sha)`` regardless of
+        GitHub-side state — callers decide what is dangling. Mirrors without
+        parseable metadata are skipped.
+        """
+        results: list[tuple[int, int, str]] = []
+        for pull in self._iter_open_mirror_pulls():
+            body = _pull_text(pull, "body", "description")
+            meta = parse_mirror_body(body)
+            if meta is None:
+                continue
+            number = getattr(pull, "number", None) or getattr(pull, "iid", None)
+            if number is None:
+                continue
+            results.append((int(number), int(meta.github_pr), meta.head_sha))
+        return results
+
     def find_open_mirror_pr(
         self,
         *,
