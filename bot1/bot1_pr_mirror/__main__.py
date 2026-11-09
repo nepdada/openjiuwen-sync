@@ -217,6 +217,8 @@ def cmd_cleanup_sweep(args: argparse.Namespace) -> int:
     argv = []
     if args.github_repo:
         argv.extend(["--github-repo", args.github_repo])
+    if getattr(args, "scan_mirrors", False):
+        argv.append("--scan-mirrors")
     if args.dry_run:
         argv.append("--dry-run")
     return sweep_main(argv)
@@ -311,6 +313,11 @@ def main(argv: list[str] | None = None) -> int:
         "--github-repo",
         default="",
         help="Limit sweep to one mapped github org/repo (default: all mapped repos)",
+    )
+    cleanup_sweep.add_argument(
+        "--scan-mirrors",
+        action="store_true",
+        help="Scan open GitCode mirror MRs (bot1 metadata) instead of state records",
     )
     cleanup_sweep.add_argument(
         "--dry-run",
