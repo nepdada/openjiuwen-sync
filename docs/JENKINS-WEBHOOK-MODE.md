@@ -140,8 +140,8 @@ bash bot3/scripts/jenkins-run-issue-sync.sh
 webhook 丢失（如 `pull_request.closed` 未送达或事件名推断失败）会留下"GitHub PR 已合入/关闭，但 GitCode 镜像 MR 仍 open"的悬挂镜像，与刚同步的 base 分支显示冲突。可用 Bot1 的清理扫描兜底（可手动或定时触发）：
 
 ```bash
-python -m bot1_pr_mirror.cleanup-sweep --dry-run                      # 预览所有映射仓
-python -m bot1_pr_mirror.cleanup-sweep --github-repo gh_org/repo     # 执行清理
+python -m bot1_pr_mirror cleanup-sweep --dry-run                      # 预览所有映射仓
+python -m bot1_pr_mirror cleanup-sweep --github-repo gh_org/repo     # 执行清理
 ```
 
 扫描 Bot1 状态中的 active 记录，对 GitHub 端已关闭的 PR 重放标准 `closed` 清理（关镜像 MR + 删镜像分支），幂等。
