@@ -210,6 +210,18 @@ def cmd_state_canonicalize(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cleanup_sweep(args: argparse.Namespace) -> int:
+    """Close mirror MRs whose GitHub PR is already closed (dangling-mirror sweep)."""
+    from bot1_pr_mirror.cleanup_sweep import main as sweep_main
+
+    argv = []
+    if args.github_repo:
+        argv.extend(["--github-repo", args.github_repo])
+    if args.dry_run:
+        argv.append("--dry-run")
+    return sweep_main(argv)
+
+
 def cmd_query(args: argparse.Namespace) -> int:
     config = load_config()
     store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
@@ -290,6 +302,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Report only, do not write state",
     )
     state_canonicalize.set_defaults(func=cmd_state_canonicalize)
+
+    cleanup_sweep = sub.add_parser(
+        "cleanup-sweep",
+        help="Close mirror MRs left open after their GitHub PR closed/merged",
+    )
+    cleanup_sweep.add_argument(
+        "--github-repo",
+        default="",
+        help="Limit sweep to one mapped github org/repo (default: all mapped repos)",
+    )
+    cleanup_sweep.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report dangling mirrors without closing them",
+    )
+    cleanup_sweep.set_defaults(func=cmd_cleanup_sweep)
 
     query = sub.add_parser("query", help="Query sync state (for Bot 2)")
     query.add_argument("--github-repo", help="e.g. org/repo")

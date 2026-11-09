@@ -62,7 +62,7 @@ main() {
   local event_name
   event_name="${GITHUB_EVENT_NAME:-${GITHUB_EVENT:-${X_GITHUB_EVENT:-${HTTP_X_GITHUB_EVENT:-}}}}"
   local infer_expr
-  infer_expr="'pull_request_review_thread' if isinstance(d.get('thread'),dict) else ('pull_request_review' if isinstance(d.get('review'),dict) and isinstance(d.get('pull_request'),dict) else ('pull_request_review_comment' if isinstance(d.get('comment'),dict) and isinstance(d.get('pull_request'),dict) else ('issue_comment' if isinstance(d.get('issue'),dict) and isinstance(d.get('comment'),dict) else ('issues' if isinstance(d.get('issue'),dict) else ('push' if d.get('ref') else '')))))"
+  infer_expr="'pull_request_review_thread' if isinstance(d.get('thread'),dict) else ('pull_request_review' if isinstance(d.get('review'),dict) and isinstance(d.get('pull_request'),dict) else ('pull_request_review_comment' if isinstance(d.get('comment'),dict) and isinstance(d.get('pull_request'),dict) else ('issue_comment' if isinstance(d.get('issue'),dict) and isinstance(d.get('comment'),dict) else ('pull_request' if isinstance(d.get('pull_request'),dict) else ('issues' if isinstance(d.get('issue'),dict) else ('push' if d.get('ref') else ''))))))"
   if [[ -z "$event_name" ]]; then
     event_name="$(payload_value "$payload_file" "$infer_expr")"
   elif [[ ! "$event_name" =~ ^(push|pull_request|issue_comment|issues|pull_request_review|pull_request_review_comment|pull_request_review_thread)$ ]]; then

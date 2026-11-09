@@ -163,19 +163,28 @@ class GitCodeMirrorService:
     def _uses_external_branch_repo(self) -> bool:
         return (self._branch_owner, self._branch_repo) != (self._mr_owner, self._mr_repo)
 
+    def _iter_open_mirror_pulls(self):
+        """Yield open GitCode pulls across all pages (100 per page)."""
+        page = 1
+        while True:
+            pulls = self._client.pulls.list(
+                owner=self._mr_owner,
+                repo=self._mr_repo,
+                state="open",
+                page=page,
+                per_page=100,
+            )
+            if not isinstance(pulls, list) or not pulls:
+                return
+            yield from pulls
+            if len(pulls) < 100:
+                return
+            page += 1
+
     def list_open_mirror_prs(self, *, github_pr: int) -> list[tuple[int, str, str]]:
         """Return open mirror PRs as ``(number, source_branch, head_sha)``."""
-        pulls = self._client.pulls.list(
-            owner=self._mr_owner,
-            repo=self._mr_repo,
-            state="open",
-            per_page=100,
-        )
-        if not isinstance(pulls, list):
-            return []
-
         matches: list[tuple[int, str, str]] = []
-        for pull in pulls:
+        for pull in self._iter_open_mirror_pulls():
             body = _pull_text(pull, "body", "description")
             meta = parse_mirror_body(body)
             if meta is None or meta.github_pr != github_pr:
@@ -220,20 +229,11 @@ class GitCodeMirrorService:
 
     def _find_open_mirror_pr_by_branch(self, *, mirror_branch: str) -> Optional[int]:
         """Match open MRs by source branch when description metadata is missing."""
-        pulls = self._client.pulls.list(
-            owner=self._mr_owner,
-            repo=self._mr_repo,
-            state="open",
-            per_page=100,
-        )
-        if not isinstance(pulls, list):
-            return None
-
         expected_refs = {mirror_branch}
         if self._uses_external_branch_repo:
             expected_refs.add(f"{self._branch_owner}:{mirror_branch}")
 
-        for pull in pulls:
+        for pull in self._iter_open_mirror_pulls():
             raw_branch = str(getattr(pull, "source_branch", None) or "")
             branch = _branch_name_from_ref(raw_branch)
             if raw_branch not in expected_refs and branch != mirror_branch:

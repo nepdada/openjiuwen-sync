@@ -1549,12 +1549,32 @@ class PREventHandler:
                 if snapshot.gitcode_pr_number is not None:
                     pr_numbers.add(snapshot.gitcode_pr_number)
 
-        for pr_number, branch, _sha in mirror.list_open_mirror_prs(github_pr=event.github_pr):
-            pr_numbers.add(pr_number)
-            branches.add(branch)
+        try:
+            for pr_number, branch, _sha in mirror.list_open_mirror_prs(github_pr=event.github_pr):
+                pr_numbers.add(pr_number)
+                branches.add(branch)
+        except Exception as exc:
+            # GitCode scan failure (e.g. 429) must not skip cleanup entirely:
+            # fall back to the state snapshots collected above so known mirror
+            # MRs/branches still get closed.
+            log(
+                "bot1",
+                f"open mirror PR scan failed for {event.state_key}; "
+                f"cleaning state snapshots only: {exc}",
+            )
 
+        closed: list[int] = []
         for pr_number in sorted(pr_numbers):
-            mirror.close_mirror_pr(pr_number)
+            try:
+                mirror.close_mirror_pr(pr_number)
+                closed.append(pr_number)
+            except Exception as exc:
+                log("bot1", f"mirror PR close warning for #{pr_number}: {exc}")
+        if closed:
+            log(
+                "bot1",
+                f"closed mirror PRs {closed} for {event.state_key}",
+            )
 
         if not self._config.skip_git_sync:
             for branch in sorted(branches):

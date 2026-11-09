@@ -574,3 +574,55 @@ def test_close_mirror_pr_ignores_already_closed() -> None:
     mirror = _service(client)
 
     mirror.close_mirror_pr(8733068)
+
+
+def _pull(number: int, body: str, source_branch: str = "") -> MagicMock:
+    pull = MagicMock()
+    pull.number = number
+    pull.iid = number
+    pull.body = body
+    pull.source_branch = source_branch
+    return pull
+
+
+def test_list_open_mirror_prs_paginates_beyond_first_page() -> None:
+    meta = (
+        "<!-- bot1-mirror-meta -->\n"
+        "github_pr: 1351\n"
+        "head_sha: 995284fef3bee6328d815c6beec08f7d1c6c3ee0\n"
+        "base_repo: mindspore-ai/hyper-parallel\n"
+        "base_ref: master\n"
+        "<!-- /bot1-mirror-meta -->"
+    )
+    page1 = [_pull(i, "no meta") for i in range(100)]
+    page2 = [_pull(1872, meta, source_branch="github-pr-1351")]
+
+    client = MagicMock()
+    client.pulls.list.side_effect = [page1, page2]
+
+    mirror = _service(client)
+
+    matches = mirror.list_open_mirror_prs(github_pr=1351)
+
+    assert matches == [(1872, "github-pr-1351", "995284fef3bee6328d815c6beec08f7d1c6c3ee0")]
+    assert client.pulls.list.call_args_list[0].kwargs["page"] == 1
+    assert client.pulls.list.call_args_list[1].kwargs["page"] == 2
+
+
+def test_list_open_mirror_prs_stops_after_partial_page() -> None:
+    client = MagicMock()
+    client.pulls.list.side_effect = [[_pull(1, "x")]]
+
+    mirror = _service(client)
+
+    assert mirror.list_open_mirror_prs(github_pr=1) == []
+    assert client.pulls.list.call_count == 1
+
+
+def test_list_open_mirror_prs_handles_non_list_response() -> None:
+    client = MagicMock()
+    client.pulls.list.return_value = {"open": 5}
+
+    mirror = _service(client)
+
+    assert mirror.list_open_mirror_prs(github_pr=1) == []
