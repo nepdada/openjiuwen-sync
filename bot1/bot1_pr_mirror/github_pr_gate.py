@@ -28,11 +28,13 @@ class GitHubPRGate:
         *,
         timeout: float = 60.0,
         skip_cla_check: bool = False,
+        skip_checks_gate: bool = False,
     ) -> None:
         self._owner = owner
         self._repo = repo
         self._pr_number = pr_number
         self._skip_cla_check = bool(skip_cla_check)
+        self._skip_checks_gate = bool(skip_checks_gate)
         self._http = httpx.Client(
             base_url="https://api.github.com",
             timeout=timeout,
@@ -171,19 +173,20 @@ class GitHubPRGate:
     def is_ready_for_mirror(self, pr: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         data = pr if pr is not None else self.get_pr()
 
-        if data.get("mergeable") is None:
-            return {"ready": False, "reason": "mergeable_unknown"}
+        if not self._skip_checks_gate:
+            if data.get("mergeable") is None:
+                return {"ready": False, "reason": "mergeable_unknown"}
 
-        if data.get("mergeable") is False:
-            return {"ready": False, "reason": "not_mergeable"}
+            if data.get("mergeable") is False:
+                return {"ready": False, "reason": "not_mergeable"}
 
-        if data.get("mergeable_state") == "dirty":
-            return {"ready": False, "reason": "mergeable_state_dirty"}
+            if data.get("mergeable_state") == "dirty":
+                return {"ready": False, "reason": "mergeable_state_dirty"}
 
         if not self._skip_cla_check and not self.is_cla_passed(data):
             return {"ready": False, "reason": "cla_not_signed"}
 
-        if not self.are_all_checks_green(
+        if not self._skip_checks_gate and not self.are_all_checks_green(
             data,
             ignore_cla_statuses=self._skip_cla_check,
         ):

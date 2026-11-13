@@ -1181,6 +1181,7 @@ class PREventHandler:
                 token,
                 timeout=self._config.github_api_timeout_seconds,
                 skip_cla_check=self._config.skip_cla_check,
+                skip_checks_gate=self._config.skip_checks_gate,
             ) as gate:
                 return gate.is_ready_for_mirror()
 

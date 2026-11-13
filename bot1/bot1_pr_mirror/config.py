@@ -98,6 +98,10 @@ class Bot1Config:
     cla_recheck_after_seconds: int = 600
     # Jenkins/test escape hatch: mirror without requiring GitHub CLA status.
     skip_cla_check: bool = False
+    # Jenkins/test escape hatch: mirror as soon as the PR exists, skipping the
+    # CI-checks and mergeability gates (CLA gate still applies). Merge conflicts
+    # surface later on the GitCode MR instead of blocking the mirror.
+    skip_checks_gate: bool = False
 
     @property
     def bot0_state_file(self) -> Optional[Path]:
@@ -312,6 +316,7 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         webhook_secret=webhook_secret,
         skip_git_sync=_env_bool("BOT1_SKIP_GIT_SYNC", False),
         skip_cla_check=_env_bool("BOT1_SKIP_CLA_CHECK", False),
+        skip_checks_gate=_env_bool("BOT1_SKIP_CHECKS_GATE", False),
         pending_poll_interval_seconds=int(os.getenv("BOT1_PENDING_POLL_INTERVAL_SECONDS", "60")),
         pending_retry_interval_seconds=int(os.getenv("BOT1_PENDING_RETRY_INTERVAL_SECONDS", "120")),
         state_prune_retention_days=int(os.getenv("BOT1_STATE_PRUNE_RETENTION_DAYS", "5")),
