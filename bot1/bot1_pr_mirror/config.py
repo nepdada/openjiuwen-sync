@@ -102,6 +102,11 @@ class Bot1Config:
     # CI-checks and mergeability gates (CLA gate still applies). Merge conflicts
     # surface later on the GitCode MR instead of blocking the mirror.
     skip_checks_gate: bool = False
+    # A merged GitHub PR's mirror MR is marked merged by GitCode itself once
+    # Bot0's base-branch push lands. Cleanup polls this long for that before it
+    # falls back to closing the MR.
+    merged_verify_timeout_seconds: float = 30.0
+    merged_verify_interval_seconds: float = 3.0
 
     @property
     def bot0_state_file(self) -> Optional[Path]:
@@ -317,6 +322,8 @@ def load_config(*, env_dir: Optional[Path] = None) -> Bot1Config:
         skip_git_sync=_env_bool("BOT1_SKIP_GIT_SYNC", False),
         skip_cla_check=_env_bool("BOT1_SKIP_CLA_CHECK", False),
         skip_checks_gate=_env_bool("BOT1_SKIP_CHECKS_GATE", False),
+        merged_verify_timeout_seconds=float(os.getenv("BOT1_MERGED_VERIFY_TIMEOUT_SECONDS", "30")),
+        merged_verify_interval_seconds=float(os.getenv("BOT1_MERGED_VERIFY_INTERVAL_SECONDS", "3")),
         pending_poll_interval_seconds=int(os.getenv("BOT1_PENDING_POLL_INTERVAL_SECONDS", "60")),
         pending_retry_interval_seconds=int(os.getenv("BOT1_PENDING_RETRY_INTERVAL_SECONDS", "120")),
         state_prune_retention_days=int(os.getenv("BOT1_STATE_PRUNE_RETENTION_DAYS", "5")),

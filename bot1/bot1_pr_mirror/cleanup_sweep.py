@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import replace
 
 import httpx
 
@@ -285,7 +286,10 @@ def main(argv: list[str] | None = None) -> int:
         repos = [args.github_repo]
 
     store = JsonFileStateStore(config.state_file, mirror_map=config.mirror_map)
-    with PREventHandler(config, store) as handler:
+    # Swept PRs were merged long ago; GitCode's auto-merge window has passed, so
+    # check the mirror MR state once instead of waiting for it.
+    sweep_config = replace(config, merged_verify_timeout_seconds=0.0)
+    with PREventHandler(sweep_config, store) as handler:
         if args.scan_mirrors:
             report, closed_count = _sweep_open_mirrors(
                 config, repos, handler, args.dry_run

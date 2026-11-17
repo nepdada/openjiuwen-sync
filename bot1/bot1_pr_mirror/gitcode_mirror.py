@@ -269,7 +269,8 @@ class GitCodeMirrorService:
                 return int(number)
         return None
 
-    def is_mirror_pr_open(self, pr_number: int) -> bool:
+    def get_mirror_pr_state(self, pr_number: int) -> str:
+        """Return ``open``, ``merged``, ``closed`` or ``missing`` for a mirror PR."""
         try:
             pull = self._client.pulls.get(
                 number=pr_number,
@@ -278,7 +279,7 @@ class GitCodeMirrorService:
             )
         except GitCodeAPIError as exc:
             if exc.status_code == 404:
-                return False
+                return "missing"
             raise
 
         if isinstance(pull, dict):
@@ -291,10 +292,37 @@ class GitCodeMirrorService:
             merged_flag = _pull_attr(pull, "merged")
 
         if _field_is_set(merged_at) or merged_flag in {True, 1, "1", "true"}:
-            return False
-        if state in {"merged", "merge", "closed", "close"}:
-            return False
-        return state in {"", "open", "opened", "active", "locked"}
+            return "merged"
+        if state in {"merged", "merge"}:
+            return "merged"
+        if state in {"", "open", "opened", "active", "locked"}:
+            return "open"
+        return "closed"
+
+    def is_mirror_pr_open(self, pr_number: int) -> bool:
+        return self.get_mirror_pr_state(pr_number) == "open"
+
+    def wait_until_merged(
+        self,
+        pr_number: int,
+        *,
+        timeout_seconds: float,
+        interval_seconds: float,
+    ) -> str:
+        """Return the mirror PR state, polling while it is still ``open``.
+
+        GitCode marks a mirror MR merged on its own, a few seconds after a push
+        to the target branch contains all of the MR's commits (Bot0's base
+        sync). That marking is asynchronous, so a merged GitHub PR gets up to
+        ``timeout_seconds`` to show up as merged before the caller closes it.
+        """
+        deadline = time.monotonic() + max(timeout_seconds, 0.0)
+        while True:
+            state = self.get_mirror_pr_state(pr_number)
+            remaining = deadline - time.monotonic()
+            if state != "open" or remaining <= 0:
+                return state
+            time.sleep(min(max(interval_seconds, 0.1), remaining))
 
     def _mirror_pr_fields(
         self,

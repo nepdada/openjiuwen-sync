@@ -50,6 +50,9 @@ def _config(tmp_path: Path) -> Bot1Config:
         github_api_timeout_seconds=60.0,
         github_api_retry_attempts=3,
         bot3_state_file=None,
+        # The mocked GitCode MR stays "open" forever; do not poll for a merge.
+        merged_verify_timeout_seconds=0.0,
+        merged_verify_interval_seconds=0.1,
     )
 
 
@@ -674,3 +677,144 @@ def test_create_mirror_pr_retries_after_missing_branch_error(
     assert git_sync.push_pr_head_to_mirror_branch.call_count == 2
     create_kwargs = gitcode.pulls.create.call_args.kwargs
     assert create_kwargs["head"] == "openjiuwen-sync:github-pr-123"
+
+
+def _run_closed_after_sync(
+    tmp_path: Path,
+    opened_event,
+    closed_event,
+    *,
+    mirror_pull: dict,
+    **config_overrides,
+):
+    """Sync one mirror MR, then deliver ``closed_event`` while GitCode reports ``mirror_pull``."""
+    config = replace(_config(tmp_path), skip_git_sync=False, **config_overrides)
+    store = JsonFileStateStore(config.state_file)
+    git_sync = MagicMock(spec=GitMirrorSync)
+    git_sync.fetch_pr_head_sha.return_value = opened_event.head_sha
+    gitcode = _mock_gitcode_client()
+    gitcode.branches.get.side_effect = GitCodeAPIError("not found", status_code=404)
+
+    with patch("bot1_pr_mirror.handler.GitHubPRClient"):
+        with PREventHandler(config, store, git_sync=git_sync, gitcode_client=gitcode) as handler:
+            handler.execute_sync(opened_event)
+            gitcode.pulls.update.reset_mock()
+            gitcode.pulls.get.reset_mock()
+            gitcode.pulls.get.return_value = mirror_pull
+            result = handler.handle(closed_event)
+    return result, gitcode, git_sync, store
+
+
+def _close_calls(gitcode: MagicMock) -> list:
+    return [c for c in gitcode.pulls.update.call_args_list if c.kwargs.get("state") == "closed"]
+
+
+def test_closed_merged_pr_keeps_mirror_pr_merged(
+    tmp_path: Path, opened_event, closed_event, mirror_gate_ready
+) -> None:
+    assert closed_event.merged is True
+
+    result, gitcode, git_sync, store = _run_closed_after_sync(
+        tmp_path, opened_event, closed_event, mirror_pull={"state": "merged"}
+    )
+
+    assert result.reason == "cleaned"
+    assert _close_calls(gitcode) == []
+    deleted = {call.args[0] for call in git_sync.delete_mirror_branch.call_args_list}
+    assert deleted == {mirror_branch_name(opened_event.github_pr)}
+    record = store.find_by_github_pr("acme/demo", 123)
+    assert record is not None
+    assert record.status == "cleaned"
+
+def test_closed_merged_pr_waits_for_gitcode_auto_merge(
+    tmp_path: Path, opened_event, closed_event, mirror_gate_ready, monkeypatch
+) -> None:
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", lambda _s: None)
+    config = replace(
+        _config(tmp_path),
+        skip_git_sync=False,
+        merged_verify_timeout_seconds=60.0,
+        merged_verify_interval_seconds=1.0,
+    )
+    store = JsonFileStateStore(config.state_file)
+    git_sync = MagicMock(spec=GitMirrorSync)
+    git_sync.fetch_pr_head_sha.return_value = opened_event.head_sha
+    gitcode = _mock_gitcode_client()
+    gitcode.branches.get.side_effect = GitCodeAPIError("not found", status_code=404)
+
+    with patch("bot1_pr_mirror.handler.GitHubPRClient"):
+        with PREventHandler(config, store, git_sync=git_sync, gitcode_client=gitcode) as handler:
+            handler.execute_sync(opened_event)
+            gitcode.pulls.update.reset_mock()
+            gitcode.pulls.get.reset_mock()
+            gitcode.pulls.get.side_effect = [
+                {"state": "open"},
+                {"state": "open"},
+                {"state": "merged"},
+            ]
+            result = handler.handle(closed_event)
+
+    assert result.reason == "cleaned"
+    assert gitcode.pulls.get.call_count == 3
+    assert _close_calls(gitcode) == []
+
+
+def test_closed_merged_pr_closes_mirror_pr_that_never_merges(
+    tmp_path: Path, opened_event, closed_event, mirror_gate_ready
+) -> None:
+    result, gitcode, git_sync, store = _run_closed_after_sync(
+        tmp_path,
+        opened_event,
+        closed_event,
+        mirror_pull={"state": "open"},
+        merged_verify_timeout_seconds=0.0,
+    )
+
+    assert result.reason == "cleaned"
+    close_calls = _close_calls(gitcode)
+    assert len(close_calls) == 1
+    assert close_calls[0].kwargs["number"] == 42
+    deleted = {call.args[0] for call in git_sync.delete_mirror_branch.call_args_list}
+    assert deleted == {mirror_branch_name(opened_event.github_pr)}
+    record = store.find_by_github_pr("acme/demo", 123)
+    assert record is not None
+    assert record.status == "cleaned"
+
+
+def test_closed_without_merge_closes_mirror_pr_without_polling(
+    tmp_path: Path, opened_event, closed_event, mirror_gate_ready
+) -> None:
+    unmerged = replace(closed_event, merged=False)
+
+    result, gitcode, _git_sync, _store = _run_closed_after_sync(
+        tmp_path,
+        opened_event,
+        unmerged,
+        mirror_pull={"state": "merged"},
+        merged_verify_timeout_seconds=60.0,
+    )
+
+    assert result.reason == "cleaned"
+    assert len(_close_calls(gitcode)) == 1
+    gitcode.pulls.get.assert_not_called()
+
+
+def test_closed_merged_pr_closes_mirror_pr_when_state_check_fails(
+    tmp_path: Path, opened_event, closed_event, mirror_gate_ready
+) -> None:
+    config = replace(_config(tmp_path), skip_git_sync=False)
+    store = JsonFileStateStore(config.state_file)
+    git_sync = MagicMock(spec=GitMirrorSync)
+    git_sync.fetch_pr_head_sha.return_value = opened_event.head_sha
+    gitcode = _mock_gitcode_client()
+    gitcode.branches.get.side_effect = GitCodeAPIError("not found", status_code=404)
+
+    with patch("bot1_pr_mirror.handler.GitHubPRClient"):
+        with PREventHandler(config, store, git_sync=git_sync, gitcode_client=gitcode) as handler:
+            handler.execute_sync(opened_event)
+            gitcode.pulls.update.reset_mock()
+            gitcode.pulls.get.side_effect = GitCodeAPIError("rate limited", status_code=429)
+            result = handler.handle(closed_event)
+
+    assert result.reason == "cleaned"
+    assert len(_close_calls(gitcode)) == 1

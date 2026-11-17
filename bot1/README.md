@@ -63,7 +63,10 @@ sequenceDiagram
         end
         B1->>ST: snapshots[] + last_head_sha
     else closed
-        B1->>GC: close all mirror PRs
+        opt merged=true
+            B1->>GC: pulls.get 轮询，确认镜像 PR 已被 GitCode 标为 merged
+        end
+        B1->>GC: close 未合入的镜像 PR（合入的保持 merged）
         B1->>GIT: delete all snapshot branches
     end
 ```
@@ -77,6 +80,16 @@ sequenceDiagram
 
 镜像 PR 的 **target 分支**取自 GitHub PR 的 base branch。描述里嵌入 `bot1-mirror-meta`，供 Bot 0 / Bot 2 反查。
 
+### GitHub PR 合入后的镜像 PR 状态
+
+GitCode 更新接口只支持 `open` / `closed`，不能直接设为「已合入」。镜像 PR 显示为已合入，靠的是 GitCode 自己的自动判定：目标分支收到一次包含该 PR 全部提交的 push（即 Bot 0 把 GitHub base 分支同步过来）后，几秒内会把 PR 自动标成 merged。因此：
+
+1. 总入口 `scripts/jenkins-run-github-sync.sh` 在 `pull_request.closed + merged=true` 时先跑 Bot 0 分支同步，再跑 Bot 1；
+2. Bot 1 清理时，对 `merged=true` 的事件先轮询镜像 PR 状态（最多 `BOT1_MERGED_VERIFY_TIMEOUT_SECONDS`，每 `BOT1_MERGED_VERIFY_INTERVAL_SECONDS` 一次）。已是 merged 的不再关闭；
+3. 超时仍是 open（Bot 0 未同步或延迟，或 squash / rebase 合入使提交 SHA 不同）的，照旧关闭，并在日志里输出 `WARNING: GitHub PR ... was merged but mirror PRs [...] were not merged on GitCode`。
+
+GitHub 端「Create a merge commit」合入才能被自动标记；squash / rebase 合入后镜像 PR 仍会是 closed。`cleanup-sweep` 处理的是早已合入的 PR，只检查一次，不等待。
+
 ## 配置要点
 
 凭据：GitHub App 或 `GITHUB_TOKEN` / `GITHUB_TOKEN_FILE`；GitCode `GITCODE_TOKEN_FILE`。外部 branch 仓用 `GITCODE_BRANCH_TOKEN`。
@@ -87,6 +100,8 @@ sequenceDiagram
 | `BOT1_SKIP_BOT0_EXPORT_PRS` | 跳过 Bot 0 导出 PR | `true` |
 | `BOT1_SKIP_BOT4_SYNC_PRS` | 跳过 Bot 4 `sync-managed` PR | `true` |
 | `BOT1_TRIGGER_CODEARTS_CI` | 是否显式 `request_test` | `0`（流水线监听 PR 创建时不必开） |
+| `BOT1_MERGED_VERIFY_TIMEOUT_SECONDS` | PR 合入后等待镜像 PR 变为 merged 的最长秒数；`0` 只检查一次 | `30` |
+| `BOT1_MERGED_VERIFY_INTERVAL_SECONDS` | 上述轮询间隔（秒） | `3` |
 | `BOT1_DATA_DIR` | 状态 + git 缓存 | `/data/bot1` |
 | `BOT1_LISTEN_PORT` | webhook 端口 | `8080` |
 

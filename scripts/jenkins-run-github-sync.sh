@@ -83,14 +83,24 @@ main() {
       exec bash "${ROOT}/bot0/scripts/jenkins-run-github-merge-sync.sh"
       ;;
     pull_request)
-      bash "${ROOT}/bot1/scripts/jenkins-run-pr-mirror.sh"
       local action merged
       action="$(payload_value "$payload_file" "str(d.get('action') or '')")"
       merged="$(payload_value "$payload_file" "'true' if (d.get('pull_request') or {}).get('merged') else 'false'")"
       if [[ "$action" == "closed" && "$merged" == "true" ]]; then
-        log "run merged-PR branch fallback"
-        bash "${ROOT}/bot0/scripts/jenkins-run-github-merge-sync.sh"
+        # Bot0 must push the merged base branch to GitCode before Bot1 closes the
+        # mirror MR: GitCode marks the MR "merged" itself once a push to the target
+        # branch contains all of its commits. Bot1 then verifies that state and only
+        # closes MRs that did not become merged. A Bot0 failure must not skip cleanup.
+        local bot0_rc=0
+        log "sync merged base branch before mirror cleanup"
+        bash "${ROOT}/bot0/scripts/jenkins-run-github-merge-sync.sh" || bot0_rc=$?
+        if [[ "$bot0_rc" -ne 0 ]]; then
+          log "WARNING: Bot0 base sync failed rc=$bot0_rc; mirror MR will be closed instead of merged"
+        fi
+        bash "${ROOT}/bot1/scripts/jenkins-run-pr-mirror.sh"
+        exit "$bot0_rc"
       fi
+      bash "${ROOT}/bot1/scripts/jenkins-run-pr-mirror.sh"
       ;;
     issue_comment)
       local is_pr

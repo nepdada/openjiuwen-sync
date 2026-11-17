@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -1486,6 +1487,31 @@ class PREventHandler:
             ci_triggered=ci_triggered,
         )
 
+    def _mirror_pr_merged_on_gitcode(
+        self,
+        mirror: GitCodeMirrorService,
+        pr_number: int,
+        *,
+        deadline: float,
+    ) -> bool:
+        """Confirm a mirror MR of a merged GitHub PR is merged on GitCode.
+
+        Waits for GitCode's own auto-merge, which fires when Bot0's base-branch
+        push contains the MR's commits. Returns False when the MR is still open
+        after the timeout, closed, or missing, so the caller closes it as before.
+        """
+        try:
+            state = mirror.wait_until_merged(
+                pr_number,
+                timeout_seconds=deadline - time.monotonic(),
+                interval_seconds=self._config.merged_verify_interval_seconds,
+            )
+        except Exception as exc:
+            log("bot1", f"merged-state check failed for mirror PR #{pr_number}: {exc}")
+            return False
+        log("bot1", f"mirror PR #{pr_number} state on GitCode after GitHub merge: {state}")
+        return state == "merged"
+
     def _handle_cleanup(self, event: PullRequestEvent) -> ProcessResult:
         self._store.remove_pending_pr(event.state_key)
         head_sha = normalize_sha(event.head_sha)
@@ -1565,17 +1591,38 @@ class PREventHandler:
             )
 
         closed: list[int] = []
+        merged: list[int] = []
+        # One shared budget so several leftover mirror MRs cannot stack timeouts.
+        verify_deadline = time.monotonic() + self._config.merged_verify_timeout_seconds
         for pr_number in sorted(pr_numbers):
+            if event.merged and self._mirror_pr_merged_on_gitcode(
+                mirror, pr_number, deadline=verify_deadline
+            ):
+                merged.append(pr_number)
+                continue
             try:
                 mirror.close_mirror_pr(pr_number)
                 closed.append(pr_number)
             except Exception as exc:
                 log("bot1", f"mirror PR close warning for #{pr_number}: {exc}")
+        if merged:
+            log(
+                "bot1",
+                f"mirror PRs {merged} for {event.state_key} already merged on GitCode; left as merged",
+            )
         if closed:
             log(
                 "bot1",
                 f"closed mirror PRs {closed} for {event.state_key}",
             )
+            if event.merged:
+                log(
+                    "bot1",
+                    f"WARNING: GitHub PR {event.state_key} was merged but mirror PRs {closed} "
+                    f"were not merged on GitCode after "
+                    f"{self._config.merged_verify_timeout_seconds:g}s; closed instead "
+                    f"(Bot0 base sync missing, or a squash/rebase merge)",
+                )
 
         if not self._config.skip_git_sync:
             for branch in sorted(branches):

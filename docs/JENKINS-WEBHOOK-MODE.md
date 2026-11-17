@@ -56,6 +56,8 @@ Webhook 至少订阅：
 
 合入 PR 通常还会产生 `push` 事件。总入口也会在 `pull_request.closed + merged=true` 时执行一次分支同步作为兜底，操作是幂等的。
 
+`pull_request.closed + merged=true` 时执行顺序是 **Bot0 分支同步 → Bot1 镜像清理**。GitCode 在目标分支收到包含镜像 MR 全部提交的 push 后会自动把该 MR 标为「已合入」，所以必须先同步分支；Bot1 随后轮询确认镜像 MR 已是 merged（`BOT1_MERGED_VERIFY_TIMEOUT_SECONDS`，默认 30 秒），只关闭没有变成 merged 的 MR 并输出 WARNING。Bot0 失败不会跳过 Bot1，但构建最终以 Bot0 的退出码失败。squash / rebase 合入不会被自动标记，镜像 MR 仍显示 closed。
+
 ## 3. 单向保护
 
 Jenkins 子脚本会强制设置：

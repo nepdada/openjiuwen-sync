@@ -1,5 +1,7 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 from gitcode_api._exceptions import GitCodeHTTPStatusError
 
 from bot1_pr_mirror.gitcode_mirror import (
@@ -561,6 +563,107 @@ def test_is_mirror_pr_open() -> None:
 
     client.pulls.get.side_effect = GitCodeHTTPStatusError("missing", status_code=404)
     assert mirror.is_mirror_pr_open(17) is False
+
+
+@pytest.mark.parametrize(
+    ("pull", "expected"),
+    [
+        ({"state": "open"}, "open"),
+        ({"state": "opened"}, "open"),
+        ({"state": "closed"}, "closed"),
+        ({"state": "merged"}, "merged"),
+        ({"state": "closed", "merged_at": "2026-11-16T08:00:00+08:00"}, "merged"),
+        ({"state": "closed", "merged": True}, "merged"),
+        ({"state": "closed", "merged_at": None, "merged": False}, "closed"),
+        (SimpleNamespace(state="merged", merged_at=None, merged=None), "merged"),
+        (SimpleNamespace(state="open", merged_at=None, merged=None), "open"),
+    ],
+)
+def test_get_mirror_pr_state(pull, expected) -> None:
+    client = MagicMock()
+    client.pulls.get.return_value = pull
+
+    assert _service(client).get_mirror_pr_state(17) == expected
+
+
+def test_get_mirror_pr_state_missing_on_404() -> None:
+    client = MagicMock()
+    client.pulls.get.side_effect = GitCodeHTTPStatusError("missing", status_code=404)
+
+    assert _service(client).get_mirror_pr_state(17) == "missing"
+
+
+def test_get_mirror_pr_state_raises_other_errors() -> None:
+    client = MagicMock()
+    client.pulls.get.side_effect = GitCodeHTTPStatusError("busy", status_code=429)
+
+    with pytest.raises(GitCodeHTTPStatusError):
+        _service(client).get_mirror_pr_state(17)
+
+
+def test_wait_until_merged_polls_until_state_changes(monkeypatch) -> None:
+    clock = {"now": 100.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", fake_sleep)
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.monotonic", lambda: clock["now"])
+    client = MagicMock()
+    client.pulls.get.side_effect = [{"state": "open"}, {"state": "open"}, {"state": "merged"}]
+
+    state = _service(client).wait_until_merged(17, timeout_seconds=30, interval_seconds=3)
+
+    assert state == "merged"
+    assert client.pulls.get.call_count == 3
+    assert sleeps == [3, 3]
+
+
+def test_wait_until_merged_gives_up_after_timeout(monkeypatch) -> None:
+    clock = {"now": 100.0}
+
+    def fake_sleep(seconds: float) -> None:
+        clock["now"] += seconds
+
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", fake_sleep)
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.monotonic", lambda: clock["now"])
+    client = MagicMock()
+    client.pulls.get.return_value = {"state": "open"}
+
+    state = _service(client).wait_until_merged(17, timeout_seconds=10, interval_seconds=3)
+
+    assert state == "open"
+    # polls at t=0, 3, 6, 9 and a last short wait to the 10s deadline
+    assert client.pulls.get.call_count == 5
+    assert clock["now"] == pytest.approx(110.0)
+
+
+def test_wait_until_merged_checks_once_without_timeout(monkeypatch) -> None:
+    sleep = MagicMock()
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", sleep)
+    client = MagicMock()
+    client.pulls.get.return_value = {"state": "open"}
+
+    state = _service(client).wait_until_merged(17, timeout_seconds=0, interval_seconds=3)
+
+    assert state == "open"
+    assert client.pulls.get.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_wait_until_merged_returns_closed_without_polling(monkeypatch) -> None:
+    sleep = MagicMock()
+    monkeypatch.setattr("bot1_pr_mirror.gitcode_mirror.time.sleep", sleep)
+    client = MagicMock()
+    client.pulls.get.return_value = {"state": "closed"}
+
+    state = _service(client).wait_until_merged(17, timeout_seconds=30, interval_seconds=3)
+
+    assert state == "closed"
+    assert client.pulls.get.call_count == 1
+    sleep.assert_not_called()
 
 
 def test_close_mirror_pr_ignores_already_closed() -> None:

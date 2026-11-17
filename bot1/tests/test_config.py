@@ -213,3 +213,25 @@ def test_load_config_requires_github_auth(tmp_path: Path, monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="GitHub auth required"):
         load_config(env_dir=tmp_path)
+
+
+def test_merged_verify_defaults_and_env_override(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "gh")
+    monkeypatch.setenv("GITCODE_ACCESS_TOKEN", "gc")
+    monkeypatch.setenv("GITCODE_OWNER", "org")
+    monkeypatch.setenv("GITCODE_REPO", "repo")
+    monkeypatch.delenv("BOT1_MERGED_VERIFY_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("BOT1_MERGED_VERIFY_INTERVAL_SECONDS", raising=False)
+
+    config = load_config(env_dir=tmp_path)
+
+    assert config.merged_verify_timeout_seconds == 30.0
+    assert config.merged_verify_interval_seconds == 3.0
+
+    monkeypatch.setenv("BOT1_MERGED_VERIFY_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("BOT1_MERGED_VERIFY_INTERVAL_SECONDS", "5")
+
+    config = load_config(env_dir=tmp_path)
+
+    assert config.merged_verify_timeout_seconds == 90.0
+    assert config.merged_verify_interval_seconds == 5.0
